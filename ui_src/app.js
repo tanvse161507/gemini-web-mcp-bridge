@@ -1,0 +1,2410 @@
+import {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+} from "@modelcontextprotocol/ext-apps";
+import { Marked } from "marked";
+
+const ICON_SPARK = `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2l2.2 6.8L21 11l-6.8 2.2L12 20l-2.2-6.8L3 11l6.8-2.2L12 2z"/></svg>`;
+const ICON_LOCK = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>`;
+const ICON_ALERT = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>`;
+const ICON_FOLDER = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>`;
+const ICON_FILE = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>`;
+const ICON_TERMINAL = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>`;
+const ICON_GIT = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M6 21V9a9 9 0 0 0 9 9"/></svg>`;
+const ICON_CHEVRON = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>`;
+const ICON_COPY = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`;
+const ICON_CHECK = `<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>`;
+const ICON_REFRESH = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>`;
+const ICON_TRASH = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>`;
+const ICON_SEND = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>`;
+const ICON_BOT = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="10" rx="2"/><circle cx="12" cy="5" r="2"/><path d="M12 7v4"/><line x1="8" y1="16" x2="8" y2="16"/><line x1="16" y1="16" x2="16" y2="16"/></svg>`;
+const ICON_SEND_FILE = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><path d="M12 18v-6"/><polyline points="9 15 12 12 15 15"/></svg>`;
+const ICON_SLIDERS = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>`;
+const ICON_CLOSE = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`;
+const ICON_LINK = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`;
+const ICON_BRAIN = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 2a2.5 2.5 0 0 1 2.45 2H12a3 3 0 0 1 3 3v1a2 2 0 0 1 2 2 2 2 0 0 1 1 1.73V14a3 3 0 0 1-2.5 2.96V19a2 2 0 0 1-2 2h-1.5a2 2 0 0 1-2-2v-1H10v1a2 2 0 0 1-2 2H6.5a2 2 0 0 1-2-2v-2.04A3 3 0 0 1 2 14v-2.27A2 2 0 0 1 3 10a2 2 0 0 1 2-2V7a3 3 0 0 1 3-3h.05A2.5 2.5 0 0 1 9.5 2z"/></svg>`;
+const ICON_SEARCH = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>`;
+const ICON_INFO = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>`;
+const ICON_TIP = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18h6"/><path d="M10 22h4"/><path d="M12 2a7 7 0 0 0-4 12.7c.6.5 1 1.2 1.2 2h5.6c.2-.8.6-1.5 1.2-2A7 7 0 0 0 12 2z"/></svg>`;
+
+const MODELS = [
+  { id: "auto", name: "Tự động", short: "Tự động", locked: false },
+  { id: "gemini-helium", name: "Helium", short: "Helium", locked: false },
+  { id: "gemini-neon", name: "Neon", short: "Neon", locked: false },
+  { id: "gemini-carbon", name: "Carbon (Khóa)", short: "Carbon", locked: true },
+];
+
+const EFFORTS = [
+  { id: "low", label: "Thấp", desc: "Nhanh" },
+  { id: "medium", label: "Trung bình", desc: "Cân bằng" },
+  { id: "high", label: "Cao", desc: "Kỹ lưỡng" },
+];
+
+const CALLOUT_META = {
+  NOTE: { cls: "callout-note", label: "Note", icon: ICON_INFO },
+  TIP: { cls: "callout-tip", label: "Tip", icon: ICON_TIP },
+  IMPORTANT: { cls: "callout-important", label: "Important", icon: ICON_SPARK },
+  WARNING: { cls: "callout-warning", label: "Warning", icon: ICON_ALERT },
+  CAUTION: { cls: "callout-caution", label: "Caution", icon: ICON_ALERT },
+};
+
+const state = {
+  status: "loading",
+  authSource: "",
+  error: "",
+  usageSummary: {
+    tier_label: "Google Gemini Web",
+    current_5h: {},
+    weekly: {},
+    ai_credits_remaining: null,
+  },
+  quotas: {},
+  prefs: {
+    selected_model: "auto",
+    thinking_level: "high",
+    attach_pill: false,
+    sync_transcript: true,
+  },
+  pinnedConversationId: "",
+  pinSource: "",
+  lastHostCid: "",
+  pinStatus: "unpinned",
+  ambiguousCandidates: [],
+  syncTranscript: true,
+  recentConversations: [],
+  activeConversation: null,
+  sessionContext: {
+    workspace_roots: [],
+    active_document: "",
+    cursor_line: null,
+    artifacts: [],
+    recent_steps: [],
+    tasks: [],
+  },
+  hasTranscriptFeature: false,
+  lastUpdated: "",
+  messages: [],
+  pendingAttachments: [],
+  busyChat: false,
+  busyStage: "",
+  busyStartedAt: 0,
+  busyTimer: null,
+  activeJobId: "",
+  busyRefresh: false,
+  autoHealedOnce: false,
+  hostCaps: {},
+  toastTimer: null,
+  settingsOpen: false,
+  drawerOpen: false,
+  drawerTab: "artifacts",
+  inspectorLoading: false,
+  inspectorError: "",
+  inspectorPreview: null,
+  dirEntries: [],
+  dirPath: ".",
+  dirRoot: "",
+  searchQuery: "",
+  searchMatches: null,
+  atPickerOpen: false,
+  atFilter: "",
+  atReplaceStart: -1,
+  cachedFiles: [],
+  cachedFilesCid: "",
+  restoredRefreshCid: "",
+  hostMode: null,
+  sidebar: { projects: [], conversations: [] },
+  degradedModels: [],
+  mirrorMode: true,
+  lastMirrorKey: "",
+  syncingHost: false,
+};
+
+const app = new App({ name: "Gemini Web", version: "2.0.0" }, {});
+const _codeBlockStore = [];
+
+function el(id) {
+  return document.getElementById(id);
+}
+
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function showToast(msg, isError = false) {
+  const t = el("toast");
+  if (!t) return;
+  t.textContent = msg;
+  t.className = "toast show" + (isError ? " toast-error" : "");
+  if (state.toastTimer) clearTimeout(state.toastTimer);
+  state.toastTimer = setTimeout(() => {
+    t.className = "toast";
+  }, 2600);
+}
+
+function modelMeta(modelId) {
+  return MODELS.find((m) => m.id === modelId) || MODELS[0];
+}
+
+function effortMeta(level) {
+  return EFFORTS.find((e) => e.id === level) || EFFORTS[2];
+}
+
+function leafName(p) {
+  const parts = String(p || "").replace(/\\/g, "/").split("/").filter(Boolean);
+  return parts[parts.length - 1] || String(p || "");
+}
+
+function formatResetVi(isoStr, mode = "time") {
+  if (!isoStr) return "Chưa có dữ liệu";
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return String(isoStr);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  if (mode === "time") return `Đặt lại lúc ${hh}:${mm}`;
+  const dd = String(d.getDate()).padStart(2, "0");
+  const mo = d.getMonth() + 1;
+  return `Đặt lại ${dd} thg ${mo} lúc ${hh}:${mm}`;
+}
+
+function ringColor(pct) {
+  if (pct == null) return "#64748b";
+  if (pct >= 50) return "#22c55e";
+  if (pct >= 15) return "#f59e0b";
+  return "#ef4444";
+}
+
+function renderRing(pct) {
+  const r = 12;
+  const c = 2 * Math.PI * r;
+  const clamped = pct == null ? 0 : Math.max(0, Math.min(100, pct));
+  const offset = c * (1 - clamped / 100);
+  const color = ringColor(pct);
+  return `
+    <svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true">
+      <circle cx="15" cy="15" r="${r}" fill="none" stroke="rgba(148,163,184,0.22)" stroke-width="3" />
+      <circle cx="15" cy="15" r="${r}" fill="none" stroke="${color}" stroke-width="3"
+        stroke-linecap="round"
+        stroke-dasharray="${c.toFixed(2)}"
+        stroke-dashoffset="${offset.toFixed(2)}"
+        transform="rotate(-90 15 15)" />
+    </svg>
+  `;
+}
+
+const SAFE_DATA_IMG_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=]+$/i;
+
+const mdRenderer = new Marked({
+  gfm: true,
+  breaks: true,
+  renderer: {
+    html(token) {
+      return escapeHtml(token?.text ?? token?.raw ?? "");
+    },
+    image(token) {
+      const href = String(token?.href ?? "").trim();
+      let alt = String(token?.text ?? "");
+      if (token?.tokens && this.parser?.parseInline && this.parser?.textRenderer) {
+        alt = this.parser.parseInline(token.tokens, this.parser.textRenderer);
+      }
+      if (SAFE_DATA_IMG_RE.test(href)) {
+        return `<img class="md-inline-img" src="${escapeHtml(href)}" alt="${escapeHtml(alt)}" />`;
+      }
+      if (/^https?:\/\//i.test(href)) {
+        const label = alt || href;
+        return `<a href="#" class="md-link" data-ext-link="${escapeHtml(href)}" title="${escapeHtml(href)}">[Image: ${escapeHtml(label)}]</a>`;
+      }
+      return `<span class="md-img-placeholder">[Image: ${escapeHtml(alt || "blocked")}]</span>`;
+    },
+    link(token) {
+      const href = String(token?.href ?? "").trim();
+      const label = this.parser?.parseInline
+        ? this.parser.parseInline(token.tokens || [])
+        : escapeHtml(token?.text ?? href);
+      if (/^https?:\/\//i.test(href)) {
+        return `<a href="#" class="md-link" data-ext-link="${escapeHtml(href)}" title="${escapeHtml(href)}">${label}</a>`;
+      }
+      return label;
+    },
+    code(token) {
+      const rawCode = token?.text ?? "";
+      const lang = (token?.lang || "text").trim().split(/\s+/)[0] || "text";
+      const idx = _codeBlockStore.length;
+      _codeBlockStore.push(rawCode);
+      return `<div class="code-card"><div class="code-header"><span class="code-lang-wrap">${ICON_TERMINAL}<span>${escapeHtml(lang)}</span></span><button type="button" class="code-copy-btn" data-code-copy="${idx}" title="Sao chép code">${ICON_COPY}<span>Copy</span></button></div><pre><code>${escapeHtml(rawCode)}</code></pre></div>`;
+    },
+    codespan(token) {
+      return `<code class="inline-code">${escapeHtml(token?.text ?? "")}</code>`;
+    },
+    checkbox(token) {
+      const checked = Boolean(token?.checked);
+      return `<span class="task-checkbox${checked ? " checked" : ""}" role="checkbox" aria-checked="${checked ? "true" : "false"}">${checked ? ICON_CHECK : ""}</span>`;
+    },
+    blockquote(token) {
+      const bodyHtml = this.parser ? this.parser.parse(token?.tokens || []) : escapeHtml(token?.text ?? "");
+      const mParagraph = bodyHtml.match(
+        /^\s*<p>\s*\[!(NOTE|TIP|WARNING|IMPORTANT|CAUTION)\](?:<br\s*\/?>|\s)*<\/p>\s*([\s\S]*)$/i
+      );
+      let kind = "";
+      let restHtml = "";
+      if (mParagraph) {
+        kind = mParagraph[1].toUpperCase();
+        restHtml = mParagraph[2] || "";
+      } else {
+        const mInline = bodyHtml.match(
+          /^\s*<p>\s*\[!(NOTE|TIP|WARNING|IMPORTANT|CAUTION)\](?:<br\s*\/?>|\s)+([\s\S]*)$/i
+        );
+        if (mInline) {
+          kind = mInline[1].toUpperCase();
+          restHtml = "<p>" + (mInline[2] || "");
+        }
+      }
+      if (kind && CALLOUT_META[kind]) {
+        const meta = CALLOUT_META[kind];
+        return `<div class="callout ${meta.cls}"><div class="callout-header">${meta.icon}<span>${escapeHtml(meta.label)}</span></div><div class="callout-body">${restHtml}</div></div>`;
+      }
+      return `<blockquote>${bodyHtml}</blockquote>`;
+    },
+  },
+});
+
+function renderMarkdown(text) {
+  try {
+    return mdRenderer.parse(String(text ?? ""));
+  } catch {
+    return escapeHtml(text ?? "").replace(/\n/g, "<br>");
+  }
+}
+
+function formatMessageHtml(text) {
+  return escapeHtml(text ?? "").replace(/\n/g, "<br>");
+}
+
+function parseStructured(result) {
+  if (!result) return null;
+  if (result.structuredContent && typeof result.structuredContent === "object") {
+    return result.structuredContent;
+  }
+  const textBlock = Array.isArray(result.content)
+    ? result.content.find((b) => b && b.type === "text" && b.text)
+    : null;
+  if (textBlock) {
+    try {
+      const parsed = JSON.parse(textBlock.text);
+      if (parsed && typeof parsed === "object") return parsed;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function extractHostCid(ctx) {
+  if (!ctx || typeof ctx !== "object") return "";
+  const cand =
+    ctx.conversationId ||
+    ctx["com.google.antigravity/conversationId"] ||
+    ctx["com.google.antigravity/context"]?.conversationId ||
+    "";
+  return typeof cand === "string" && /^[0-9a-fA-F-]{8,64}$/.test(cand.trim())
+    ? cand.trim()
+    : "";
+}
+
+async function saveViewPin() {
+  try {
+    const vsCap = app.getHostCapabilities?.()?.viewState;
+    if (vsCap && !vsCap.readOnly) {
+      await app.setViewState({
+        version: 1,
+        pinnedConversationId: state.pinnedConversationId || "",
+        pinSource: state.pinSource || "",
+        syncTranscript: Boolean(state.syncTranscript),
+      });
+    }
+  } catch {}
+}
+
+function applyPayload(payload, { fromPinnedFetch = false } = {}) {
+  if (!payload || typeof payload !== "object") return;
+  if (payload.status) state.status = payload.status;
+  if (typeof payload.auth_source === "string") state.authSource = payload.auth_source;
+  if (typeof payload.error === "string") state.error = payload.error;
+  else if (payload.status === "connected") state.error = "";
+
+  if (payload.usage_summary && typeof payload.usage_summary === "object") {
+    state.usageSummary = payload.usage_summary;
+  }
+  if (payload.quotas && typeof payload.quotas === "object") {
+    state.quotas = payload.quotas;
+  }
+  if (payload.prefs && typeof payload.prefs === "object") {
+    state.prefs = { ...state.prefs, ...payload.prefs };
+    if (typeof payload.prefs.sync_transcript === "boolean" && !state.pinnedConversationId) {
+      state.syncTranscript = payload.prefs.sync_transcript;
+    }
+  }
+
+  const incomingHostCid =
+    typeof payload.host_conversation_id === "string"
+      ? payload.host_conversation_id.trim()
+      : "";
+  if (incomingHostCid) {
+    state.lastHostCid = incomingHostCid;
+  }
+  const effectiveHostCid = incomingHostCid || state.lastHostCid;
+  const hostSuperseded =
+    Boolean(effectiveHostCid) &&
+    effectiveHostCid !== state.pinnedConversationId &&
+    state.pinSource !== "manual";
+  const preserveRestoredPin =
+    !fromPinnedFetch &&
+    state.syncTranscript &&
+    Boolean(state.pinnedConversationId) &&
+    (state.pinSource === "viewState" || state.pinSource === "manual") &&
+    !payload.active_conversation &&
+    (payload.pin_status === "ambiguous" || payload.pin_status === "unpinned") &&
+    !hostSuperseded;
+
+  if (!preserveRestoredPin) {
+    if (payload.session_context && typeof payload.session_context === "object") {
+      state.sessionContext = payload.session_context;
+    }
+    if (typeof payload.pin_status === "string") {
+      state.pinStatus = payload.pin_status;
+    }
+    if (Array.isArray(payload.ambiguous_candidates)) {
+      state.ambiguousCandidates = payload.ambiguous_candidates;
+    }
+  }
+
+  if (Array.isArray(payload.recent_conversations)) {
+    state.hasTranscriptFeature = true;
+    state.recentConversations = payload.recent_conversations;
+
+    if (
+      incomingHostCid &&
+      ["", "host", "auto_unique", "viewState"].includes(state.pinSource)
+    ) {
+      state.pinnedConversationId = incomingHostCid;
+      state.pinSource = "host";
+      saveViewPin();
+    } else if (!state.pinnedConversationId) {
+      if (payload.active_conversation?.id) {
+        state.pinnedConversationId = payload.active_conversation.id;
+        state.pinSource =
+          payload.pin_source === "auto_unique" ? "auto_unique" : payload.pin_source || "auto_unique";
+        saveViewPin();
+      } else {
+        state.pinnedConversationId = "";
+      }
+    }
+
+    if (
+      state.pinnedConversationId &&
+      payload.active_conversation?.id === state.pinnedConversationId
+    ) {
+      state.activeConversation = payload.active_conversation;
+      state.pinStatus = "pinned";
+    } else if (state.pinnedConversationId) {
+      const matched = state.recentConversations.find((c) => c.id === state.pinnedConversationId);
+      if (matched) {
+        state.activeConversation = matched;
+        if (preserveRestoredPin) state.pinStatus = "pinned";
+      } else if (!preserveRestoredPin) {
+        state.activeConversation = null;
+      }
+    } else {
+      state.activeConversation = null;
+    }
+  }
+
+  if (!preserveRestoredPin) {
+    if (!state.syncTranscript) {
+      if (Array.isArray(payload.chat_history) && !state.busyChat) {
+        state.messages = payload.chat_history;
+      }
+    } else if (
+      state.pinnedConversationId &&
+      payload.active_conversation?.id === state.pinnedConversationId
+    ) {
+      if (Array.isArray(payload.chat_history) && !state.busyChat) {
+        state.messages = payload.chat_history;
+      }
+    } else if (state.pinStatus === "ambiguous" || state.pinStatus === "unpinned") {
+      if (!state.busyChat) state.messages = [];
+    }
+  } else if (!state.busyRefresh && state.restoredRefreshCid !== state.pinnedConversationId) {
+    state.restoredRefreshCid = state.pinnedConversationId;
+    setTimeout(() => refreshStatus(false), 0);
+  }
+
+  if (payload.updated_at) {
+    state.lastUpdated = payload.updated_at;
+  } else if (payload.status === "connected") {
+    state.lastUpdated = "Vừa cập nhật";
+  }
+
+  if (Array.isArray(payload.degraded_models)) {
+    state.degradedModels = payload.degraded_models;
+  }
+
+  const hasWeekly = typeof state.usageSummary?.weekly?.left_pct === "number";
+  if (hasWeekly) {
+    state.autoHealedOnce = false;
+  } else if (state.status === "connected" && !state.autoHealedOnce && !state.busyRefresh) {
+    state.autoHealedOnce = true;
+    setTimeout(() => refreshStatus(true), 50);
+  }
+  render();
+
+  if (payload.active_job?.job_id && payload.active_job.status === "running" && !state.busyChat) {
+    attachToRunningJob(payload.active_job.job_id, payload.active_job.stage);
+  }
+}
+
+function buildPillText() {
+  const m = modelMeta(state.prefs.selected_model);
+  const e = effortMeta(state.prefs.thinking_level);
+  return {
+    label: `Gemini Web · ${m.short} (${e.label})`,
+    text: `[CHẾ ĐỘ GEMINI WEB ĐANG BẬT] Với yêu cầu này, hãy ưu tiên gọi MCP tool \`gemini_web_ask\` (server \`gemini-web\`, truyền \`model="panel"\`) để Gemini Web thực hiện phần suy luận / thiết kế / viết code dài bằng quota Gemini Web trước (cấu hình hiện tại: ${m.name}, Thinking: ${e.label}), sau đó bạn mới dùng kết quả đó để ghi file hoặc chạy lệnh trong workspace.`,
+  };
+}
+
+async function syncComposerPill(enable) {
+  if (!state.hostCaps?.updateModelContext) return;
+  try {
+    if (enable) {
+      const { label, text } = buildPillText();
+      await app.updateModelContext({
+        content: [
+          {
+            type: "text",
+            text,
+            _meta: {
+              "com.google.antigravity/ui": {
+                label,
+                description: "Tự động đẩy phần suy luận/viết code nặng sang Google Gemini Web MCP",
+              },
+            },
+          },
+        ],
+      });
+    } else {
+      await app.updateModelContext({ content: [] });
+    }
+  } catch (err) {
+    showToast("Không thể cập nhật pill ô chat: " + (err?.message || err), true);
+  }
+}
+
+function callTool(name, args, timeoutMs = 30000) {
+  return app.callServerTool({ name, arguments: args }, { timeout: timeoutMs });
+}
+
+function updateBusyIndicator() {
+  const txtEl = el("busyStatusText");
+  if (!txtEl) return;
+  const elapsed = state.busyStartedAt
+    ? Math.max(0, Math.floor((Date.now() - state.busyStartedAt) / 1000))
+    : 0;
+  const baseStage = state.busyStage || "Đang đọc ngữ cảnh & suy luận trên Gemini Web...";
+  txtEl.textContent = elapsed > 0 ? `${baseStage} (${elapsed}s)` : baseStage;
+}
+
+function startBusyTimer() {
+  stopBusyTimer();
+  state.busyTimer = setInterval(() => {
+    if (!state.busyChat) {
+      stopBusyTimer();
+      return;
+    }
+    updateBusyIndicator();
+  }, 1000);
+}
+
+function stopBusyTimer() {
+  if (state.busyTimer) {
+    clearInterval(state.busyTimer);
+    state.busyTimer = null;
+  }
+}
+
+function execCommandCopyFallback(str) {
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = str;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "-9999px";
+    ta.style.left = "-9999px";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.focus?.();
+    ta.select?.();
+    ta.setSelectionRange?.(0, str.length);
+    const ok = Boolean(document.execCommand?.("copy"));
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+async function copyTextSafe(text, triggerBtn = null, successMsg = "Đã sao chép vào clipboard") {
+  const val = String(text ?? "");
+  let copied = false;
+
+  // Tier 1: Browser Clipboard API (may be blocked by iframe Permissions-Policy)
+  try {
+    if (typeof navigator !== "undefined" && navigator?.clipboard?.writeText) {
+      await navigator.clipboard.writeText(val);
+      copied = true;
+    }
+  } catch {}
+
+  // Tier 2 + Tier 3: DOM execCommand fallback + native OS clipboard via MCP Server
+  if (!copied) {
+    const domOk = execCommandCopyFallback(val);
+    try {
+      const res = await callTool("app_copy_clipboard", { text: val }, 10000);
+      const p = parseStructured(res);
+      copied = Boolean(p?.ok) || domOk;
+    } catch {
+      copied = domOk;
+    }
+  }
+
+  if (copied) {
+    showToast(successMsg);
+    if (triggerBtn) {
+      const origHtml = triggerBtn.innerHTML;
+      triggerBtn.innerHTML = `${ICON_CHECK}<span>Đã chép</span>`;
+      setTimeout(() => {
+        try {
+          triggerBtn.innerHTML = origHtml;
+        } catch {}
+      }, 1600);
+    }
+  } else {
+    showToast("Không thể sao chép tự động — hãy Refresh MCP gemini-web", true);
+  }
+  return copied;
+}
+
+async function cancelActiveChat() {
+  const jid = state.activeJobId;
+  state.activeJobId = "";
+  if (jid) {
+    try {
+      await callTool("app_cancel_direct_chat", { job_id: jid }, 15000);
+    } catch {}
+    showToast("Đã dừng yêu cầu");
+  }
+}
+
+function applyDirectChatPayload(payload) {
+  if (Array.isArray(payload.recent_conversations)) {
+    state.hasTranscriptFeature = true;
+    state.recentConversations = payload.recent_conversations;
+  }
+  if (payload.active_conversation?.id) {
+    state.activeConversation = payload.active_conversation;
+    state.pinStatus = "pinned";
+  }
+  const msgEntry = {
+    role: "assistant",
+    text: payload.reply || "",
+    thoughts: payload.thoughts || null,
+    citations: Array.isArray(payload.citations) ? payload.citations : [],
+    inspected_items: Array.isArray(payload.inspected_items) ? payload.inspected_items : [],
+    attachments: Array.isArray(payload.attachments) ? payload.attachments : [],
+    model: payload.model || state.prefs.selected_model,
+    thinking: payload.thinking_level || state.prefs.thinking_level,
+    elapsed: payload.elapsed_sec,
+    synced_turns: payload.synced_turns || 0,
+    conv_short_id: payload.active_conversation?.short_id || "",
+    images: Array.isArray(payload.images) ? payload.images : [],
+  };
+  if (payload.fallback_from) {
+    msgEntry.fallback_from = payload.fallback_from;
+    showToast(
+      `Model ${modelMeta(payload.fallback_from).short} đang phản hồi chậm trên Google Web, đã tự chuyển sang Tự động`
+    );
+  }
+  state.messages.push(msgEntry);
+}
+
+async function savePrefs(partial, updatePillIfActive = true) {
+  const next = { ...state.prefs, ...partial };
+  state.prefs = next;
+  render();
+  try {
+    const res = await callTool(
+      "app_save_prefs",
+      {
+        selected_model: next.selected_model,
+        thinking_level: next.thinking_level,
+        attach_pill: Boolean(next.attach_pill),
+        sync_transcript: Boolean(state.syncTranscript),
+      },
+      20000
+    );
+    const payload = parseStructured(res);
+    if (payload?.prefs) {
+      state.prefs = { ...state.prefs, ...payload.prefs };
+    }
+    if (updatePillIfActive && state.prefs.attach_pill) {
+      await syncComposerPill(true);
+    }
+    render();
+  } catch (err) {
+    showToast("Lỗi lưu tùy chọn: " + (err?.message || err), true);
+  }
+}
+
+async function selectTabConversation(cid, pinSource = "manual", silent = false) {
+  try {
+    const res = await callTool(
+      "app_select_conversation",
+      {
+        conversation_id: cid,
+        sync_transcript: Boolean(state.syncTranscript),
+      },
+      20000
+    );
+    const payload = parseStructured(res);
+    if (payload) {
+      state.hasTranscriptFeature = true;
+      state.recentConversations = payload.recent_conversations || [];
+      state.pinStatus = payload.pin_status || (payload.active_conversation ? "pinned" : "unpinned");
+      state.ambiguousCandidates = Array.isArray(payload.ambiguous_candidates)
+        ? payload.ambiguous_candidates
+        : [];
+      if (payload.session_context && typeof payload.session_context === "object") {
+        state.sessionContext = payload.session_context;
+      }
+
+      if (state.syncTranscript && payload.active_conversation?.id) {
+        state.pinnedConversationId = payload.active_conversation.id;
+        state.pinSource = pinSource;
+        state.activeConversation = payload.active_conversation;
+        state.messages = Array.isArray(payload.chat_history) ? payload.chat_history : [];
+        state.pendingAttachments = [];
+        state.cachedFiles = [];
+        state.cachedFilesCid = "";
+        state.inspectorPreview = null;
+        state.dirPath = ".";
+        state.dirRoot = "";
+        state.dirEntries = [];
+        await saveViewPin();
+        if (!silent) showToast(`Đã ghim phiên #${payload.active_conversation.short_id}`);
+      } else if (!state.syncTranscript) {
+        state.activeConversation = null;
+        state.messages = Array.isArray(payload.chat_history) ? payload.chat_history : [];
+        await saveViewPin();
+      } else {
+        state.pinnedConversationId = "";
+        state.activeConversation = null;
+        state.messages = [];
+        if (!silent && payload.error) showToast(payload.error, true);
+      }
+      if (Array.isArray(payload.degraded_models)) {
+        state.degradedModels = payload.degraded_models;
+      }
+      render();
+      scrollChatToBottom();
+      if (payload.active_job?.job_id && payload.active_job.status === "running" && !state.busyChat) {
+        attachToRunningJob(payload.active_job.job_id, payload.active_job.stage);
+      }
+    }
+  } catch (err) {
+    showToast("Lỗi chọn phiên: " + (err?.message || err), true);
+  }
+}
+
+async function syncHost() {
+  if (state.syncingHost || state.busyChat) return;
+  if (typeof document !== "undefined" && document.hidden) return;
+  state.syncingHost = true;
+  try {
+    const res = await callTool(
+      "app_sync_host",
+      {
+        conversation_id: state.syncTranscript ? state.pinnedConversationId || "" : "",
+      },
+      20000
+    );
+    const payload = parseStructured(res);
+    if (!payload?.ok) return;
+    const prevSidebar = JSON.stringify(state.sidebar);
+    const prevDegraded = state.degradedModels.join(",");
+    state.sidebar = payload.sidebar || { projects: [], conversations: [] };
+    if (Array.isArray(payload.degraded_models)) {
+      state.degradedModels = payload.degraded_models;
+    }
+    const hm = payload.host_mode || null;
+    const degradedKey = state.degradedModels.join(",");
+    const key = hm ? `${state.pinnedConversationId}|${hm.raw_model}|${hm.step_index}|${degradedKey}` : "";
+    const modeChanged = key !== state.lastMirrorKey;
+    state.hostMode = hm;
+    state.lastMirrorKey = key;
+    if (hm && state.mirrorMode && modeChanged && !state.busyChat) {
+      const isDegraded =
+        Boolean(hm.upstream_degraded) || state.degradedModels.includes(hm.panel_model);
+      const wantModel = isDegraded ? "auto" : hm.panel_model;
+      const wantThinking = hm.panel_thinking;
+      if (state.prefs.selected_model !== wantModel || state.prefs.thinking_level !== wantThinking) {
+        await savePrefs({ selected_model: wantModel, thinking_level: wantThinking }, true);
+      }
+    }
+    if (modeChanged || prevDegraded !== degradedKey || prevSidebar !== JSON.stringify(state.sidebar)) {
+      renderHostModeBar();
+      renderComposerToolbar();
+      if (state.drawerOpen) renderDrawer();
+    }
+  } catch {
+  } finally {
+    state.syncingHost = false;
+  }
+}
+
+async function followHostTracking() {
+  const hostCid = extractHostCid(app.getHostContext?.()) || state.lastHostCid || "";
+  state.pinSource = "";
+  if (hostCid) {
+    state.pinnedConversationId = hostCid;
+    state.pinSource = "host";
+    await saveViewPin();
+    await selectTabConversation(hostCid, "host");
+    showToast("Đã bật lại theo dõi phiên từ Host");
+  } else {
+    state.pinnedConversationId = "";
+    await saveViewPin();
+    await refreshStatus(false);
+    showToast("Đã bật chế độ theo dõi Host");
+  }
+}
+
+async function refreshStatus(force = true) {
+  if (state.busyRefresh) return;
+  state.busyRefresh = true;
+  const sentCid = state.pinnedConversationId || "";
+  if (sentCid) state.restoredRefreshCid = sentCid;
+  render();
+  try {
+    const res = await callTool(
+      "app_get_status",
+      {
+        force_refresh: Boolean(force),
+        conversation_id: sentCid,
+        sync_transcript: Boolean(state.syncTranscript),
+      },
+      45000
+    );
+    const payload = parseStructured(res);
+    if (payload) {
+      applyPayload(payload, { fromPinnedFetch: Boolean(sentCid) });
+      if (force) showToast("Đã làm mới trạng thái & quota Gemini Web");
+    }
+  } catch (err) {
+    state.status = "error";
+    state.error = err?.message || String(err);
+    showToast("Không thể làm mới trạng thái", true);
+  } finally {
+    state.busyRefresh = false;
+    render();
+  }
+}
+
+async function pollDirectChatJob(jobId) {
+  let transientErrs = 0;
+  let finalPayload = null;
+  while (state.activeJobId === jobId) {
+    await new Promise((r) => setTimeout(r, 900));
+    if (state.activeJobId !== jobId) break;
+    let pollRes;
+    try {
+      pollRes = await callTool("app_poll_direct_chat", { job_id: jobId }, 20000);
+      transientErrs = 0;
+    } catch (pollErr) {
+      transientErrs += 1;
+      if (transientErrs >= 3) throw pollErr;
+      continue;
+    }
+    if (state.activeJobId !== jobId) break;
+    const pollPayload = parseStructured(pollRes);
+    if (pollPayload?.status === "running") {
+      state.busyStage = pollPayload.stage || state.busyStage;
+      updateBusyIndicator();
+      continue;
+    }
+    finalPayload = pollPayload;
+    break;
+  }
+
+  if (state.activeJobId === jobId) {
+    state.activeJobId = "";
+  }
+
+  if (finalPayload && !finalPayload.cancelled && finalPayload.status !== "cancelled") {
+    if (finalPayload.ok) {
+      applyDirectChatPayload(finalPayload);
+    } else {
+      if (Array.isArray(finalPayload.ambiguous_candidates)) {
+        state.ambiguousCandidates = finalPayload.ambiguous_candidates;
+        state.pinStatus = finalPayload.pin_status || "ambiguous";
+      }
+      state.messages.push({
+        role: "assistant",
+        error: true,
+        text: finalPayload.error || "Không nhận được phản hồi từ Gemini Web.",
+      });
+    }
+  }
+}
+
+async function attachToRunningJob(jobId, initialStage = "") {
+  if (!jobId || state.busyChat) return;
+  state.busyChat = true;
+  state.activeJobId = jobId;
+  state.busyStage = initialStage || "Đang tiếp tục theo dõi tiến trình...";
+  state.busyStartedAt = Date.now();
+  startBusyTimer();
+  render();
+  scrollChatToBottom();
+  try {
+    await pollDirectChatJob(jobId);
+  } catch (err) {
+    state.messages.push({
+      role: "assistant",
+      error: true,
+      text: "Mất kết nối khi theo dõi tiến trình: " + (err?.message || String(err)),
+    });
+  } finally {
+    stopBusyTimer();
+    state.busyChat = false;
+    state.busyStage = "";
+    state.busyStartedAt = 0;
+    state.activeJobId = "";
+    render();
+    scrollChatToBottom();
+  }
+}
+
+async function sendDirectChat() {
+  const input = el("promptInput");
+  if (!input || state.busyChat) return;
+  const text = input.value.trim();
+  if (!text) return;
+
+  const attachmentsPayload = state.pendingAttachments.map((a) => ({
+    kind: a.kind,
+    target: a.target,
+    root: a.root || "",
+  }));
+
+  const requestId =
+    "req_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 8);
+
+  input.value = "";
+  autoGrow(input);
+  state.atPickerOpen = false;
+  state.messages.push({
+    role: "user",
+    text,
+    ts: Date.now(),
+    attachments: state.pendingAttachments.map((a) => ({ ...a })),
+  });
+  state.pendingAttachments = [];
+  state.busyChat = true;
+  state.busyStage = "Đang chuẩn bị ngữ cảnh...";
+  state.busyStartedAt = Date.now();
+  state.activeJobId = "";
+  startBusyTimer();
+  render();
+  scrollChatToBottom();
+
+  const chatArgs = {
+    message: text,
+    model: state.prefs.selected_model,
+    thinking_level: state.prefs.thinking_level,
+    sync_transcript: Boolean(state.syncTranscript),
+    conversation_id: state.syncTranscript ? state.pinnedConversationId || "" : "",
+    attachments: attachmentsPayload,
+    request_id: requestId,
+  };
+
+  try {
+    let startRes = null;
+    let useLegacySync = false;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        startRes = await callTool("app_start_direct_chat", chatArgs, 30000);
+        break;
+      } catch (startErr) {
+        const em = String(startErr?.message || startErr || "");
+        if (/not found|method not found|-32601|unknown tool/i.test(em)) {
+          useLegacySync = true;
+          break;
+        }
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 400));
+          continue;
+        }
+        throw startErr;
+      }
+    }
+
+    if (useLegacySync) {
+      state.busyStage = "Đang suy luận trên Gemini Web...";
+      updateBusyIndicator();
+      const { request_id: _omitReqId, ...legacyArgs } = chatArgs;
+      const legacyRes = await callTool("app_direct_chat", legacyArgs, 240000);
+      const legacyPayload = parseStructured(legacyRes);
+      if (legacyPayload?.ok) {
+        applyDirectChatPayload(legacyPayload);
+      } else {
+        if (Array.isArray(legacyPayload?.ambiguous_candidates)) {
+          state.ambiguousCandidates = legacyPayload.ambiguous_candidates;
+          state.pinStatus = legacyPayload.pin_status || "ambiguous";
+        }
+        state.messages.push({
+          role: "assistant",
+          error: true,
+          text: legacyPayload?.error || "Không nhận được phản hồi từ Gemini Web.",
+        });
+      }
+    } else {
+      const startPayload = parseStructured(startRes);
+      if (!startPayload?.ok || !startPayload.job_id) {
+        if (Array.isArray(startPayload?.ambiguous_candidates)) {
+          state.ambiguousCandidates = startPayload.ambiguous_candidates;
+          state.pinStatus = startPayload.pin_status || "ambiguous";
+        }
+        state.messages.push({
+          role: "assistant",
+          error: true,
+          text: startPayload?.error || "Không thể khởi chạy yêu cầu tới Gemini Web.",
+        });
+      } else {
+        const jobId = startPayload.job_id;
+        state.activeJobId = jobId;
+        state.busyStage = startPayload.stage || "Đang đọc ngữ cảnh & suy luận trên Gemini Web...";
+        updateBusyIndicator();
+        await pollDirectChatJob(jobId);
+      }
+    }
+  } catch (err) {
+    const rawMsg = err?.message || String(err);
+    const timeoutHint = /timed out/i.test(rawMsg)
+      ? "\n(Gợi ý: Mở ... → MCP Servers → Refresh gemini-web 1 lần để nạp cơ chế xử lý bất đồng bộ chống timeout mới nhất.)"
+      : "";
+    state.messages.push({
+      role: "assistant",
+      error: true,
+      text: "Lỗi kết nối MCP Server: " + rawMsg + timeoutHint,
+    });
+  } finally {
+    stopBusyTimer();
+    state.busyChat = false;
+    state.busyStage = "";
+    state.busyStartedAt = 0;
+    state.activeJobId = "";
+    render();
+    scrollChatToBottom();
+  }
+}
+
+async function sendTaskToAgent() {
+  const input = el("promptInput");
+  if (!input) return;
+  const text = input.value.trim();
+  if (!text) {
+    showToast("Nhập yêu cầu trước khi giao Agent", true);
+    return;
+  }
+  const m = modelMeta(state.prefs.selected_model);
+  const e = effortMeta(state.prefs.thinking_level);
+  const cidNote = state.pinnedConversationId
+    ? `, truyền \`conversation_id="${state.pinnedConversationId}"\``
+    : "";
+  try {
+    const res = await app.sendMessage({
+      role: "user",
+      content: [
+        {
+          type: "text",
+          text: `Dùng tool \`gemini_web_ask\` (server \`gemini-web\`, truyền \`model="panel"\` — ${m.name}, Thinking: ${e.label}${cidNote}) để thiết kế/giải quyết yêu cầu sau bằng quota Gemini Web trước, rồi áp dụng kết quả vào workspace:\n\n${text}`,
+        },
+      ],
+    });
+    if (res?.isError) {
+      showToast("Host từ chối gửi tin nhắn vào cuộc trò chuyện", true);
+    } else {
+      input.value = "";
+      autoGrow(input);
+      showToast("Đã gửi yêu cầu sang Agent Antigravity");
+    }
+  } catch (err) {
+    showToast("Lỗi gửi Agent: " + (err?.message || err), true);
+  }
+}
+
+async function forwardReplyToAgent(replyText) {
+  if (!state.hostCaps?.message) return;
+  try {
+    const res = await app.sendMessage({
+      role: "user",
+      content: [
+        {
+          type: "text",
+          text: `Dưới đây là kết quả/code do Google Gemini Web thiết kế sẵn. Hãy áp dụng trực tiếp vào workspace (kiểm tra file đích rồi ghi/chỉnh sửa):\n\n${replyText}`,
+        },
+      ],
+    });
+    if (res?.isError) {
+      showToast("Không thể chuyển sang cuộc trò chuyện", true);
+    } else {
+      showToast("Đã chuyển kết quả cho Agent ghi file");
+    }
+  } catch (err) {
+    showToast("Lỗi chuyển Agent: " + (err?.message || err), true);
+  }
+}
+
+async function resetChat() {
+  if (state.activeJobId) {
+    await cancelActiveChat();
+  }
+  state.messages = [];
+  render();
+  try {
+    await callTool(
+      "app_reset_chat",
+      {
+        conversation_id: state.syncTranscript ? state.pinnedConversationId || "" : "",
+        sync_transcript: Boolean(state.syncTranscript),
+      },
+      20000
+    );
+    showToast("Đã xóa phiên chat trực tiếp");
+  } catch {
+    showToast("Đã xóa lịch sử hiển thị");
+  }
+}
+
+async function bindWorkspace(wsDir) {
+  if (!state.pinnedConversationId) {
+    showToast("Cần ghim phiên trước khi gắn workspace", true);
+    return;
+  }
+  state.inspectorLoading = true;
+  state.inspectorError = "";
+  renderDrawer();
+  try {
+    const res = await callTool(
+      "app_bind_workspace",
+      {
+        conversation_id: state.pinnedConversationId,
+        workspace_dir: wsDir,
+      },
+      45000
+    );
+    const payload = parseStructured(res);
+    if (payload?.ok) {
+      if (payload.session_context) state.sessionContext = payload.session_context;
+      state.cachedFiles = [];
+      state.cachedFilesCid = "";
+      state.dirPath = ".";
+      state.dirRoot = "";
+      state.dirEntries = [];
+      showToast(wsDir ? "Đã gắn workspace cho phiên" : "Đã xóa ghi đè workspace");
+      if (state.drawerTab === "files") {
+        await inspectSession("dir", ".", "", "");
+      }
+    } else {
+      state.inspectorError = payload?.error || "Không thể cập nhật workspace";
+      showToast(state.inspectorError, true);
+    }
+  } catch (err) {
+    state.inspectorError = err?.message || String(err);
+    showToast(state.inspectorError, true);
+  } finally {
+    state.inspectorLoading = false;
+    renderTopBar();
+    renderDrawer();
+  }
+}
+
+async function inspectSession(kind, target = "", query = "", root = "") {
+  if (!state.pinnedConversationId) return null;
+  state.inspectorLoading = true;
+  state.inspectorError = "";
+  renderDrawer();
+  try {
+    const res = await callTool(
+      "app_inspect_session_context",
+      {
+        conversation_id: state.pinnedConversationId,
+        kind,
+        target,
+        query,
+        root,
+      },
+      45000
+    );
+    const payload = parseStructured(res);
+    if (!payload?.ok) {
+      state.inspectorError = payload?.error || `Không thể đọc ${kind}`;
+      return payload;
+    }
+    if (kind === "dir") {
+      state.dirPath = payload.path || ".";
+      state.dirRoot = payload.root || root || "";
+      state.dirEntries = Array.isArray(payload.entries) ? payload.entries : [];
+      state.searchMatches = null;
+      if (target === "." && !root) {
+        state.cachedFiles = state.dirEntries.filter((e) => e.type === "file");
+        state.cachedFilesCid = state.pinnedConversationId;
+      }
+    } else if (kind === "search") {
+      state.searchMatches = Array.isArray(payload.matches) ? payload.matches : [];
+    } else if (["artifact", "step", "task", "file", "git_status", "git_diff"].includes(kind)) {
+      state.inspectorPreview = {
+        kind,
+        title:
+          kind === "file"
+            ? `${payload.root ? payload.root + "/" : ""}${payload.path} (L${payload.start_line}-${payload.end_line}/${payload.total_lines})`
+            : kind === "step"
+              ? `Step #${payload.step_index} (${payload.source || "log"})`
+              : kind === "git_status"
+                ? `Git Status (${(payload.roots || []).join(", ")})`
+                : kind === "git_diff"
+                  ? `Git Diff ${payload.path || payload.root || ""}`
+                  : payload.name || target,
+        content: payload.content || "(trống)",
+        truncated: Boolean(payload.truncated),
+      };
+    }
+    return payload;
+  } catch (err) {
+    state.inspectorError = err?.message || String(err);
+    return null;
+  } finally {
+    state.inspectorLoading = false;
+    renderDrawer();
+  }
+}
+
+async function ensureAtPickerFiles() {
+  const cid = state.pinnedConversationId;
+  if (!cid || !state.syncTranscript) return;
+  if (state.cachedFilesCid === cid && state.cachedFiles.length > 0) return;
+  try {
+    const res = await callTool(
+      "app_inspect_session_context",
+      {
+        conversation_id: cid,
+        kind: "dir",
+        target: ".",
+        query: "",
+        root: "",
+      },
+      45000
+    );
+    const payload = parseStructured(res);
+    if (payload?.ok && Array.isArray(payload.entries)) {
+      state.cachedFiles = payload.entries.filter((e) => e.type === "file");
+      state.cachedFilesCid = cid;
+      if (state.atPickerOpen) renderAtPicker();
+    }
+  } catch {}
+}
+
+function addPendingAttachment(item) {
+  if (!item || !item.kind || !item.target) return;
+  const exists = state.pendingAttachments.some(
+    (a) => a.kind === item.kind && a.target === item.target && (a.root || "") === (item.root || "")
+  );
+  if (exists) {
+    showToast("Tài liệu này đã được đính kèm");
+    return;
+  }
+  if (state.pendingAttachments.length >= 5) {
+    showToast("Tối đa 5 mục đính kèm mỗi lượt", true);
+    return;
+  }
+  state.pendingAttachments.push({
+    kind: item.kind,
+    target: item.target,
+    root: item.root || "",
+    label: item.label || item.target,
+  });
+  renderComposerAttachments();
+}
+
+function scrollChatToBottom() {
+  requestAnimationFrame(() => {
+    const list = el("chatList");
+    if (list) list.scrollTop = list.scrollHeight;
+  });
+}
+
+function autoGrow(textarea) {
+  textarea.style.height = "auto";
+  textarea.style.height = Math.min(140, Math.max(38, textarea.scrollHeight)) + "px";
+}
+
+function renderQuotaRow(title, win, resetMode) {
+  const hasPct = typeof win?.left_pct === "number";
+  const pctText = hasPct ? `${win.left_pct}%` : "—";
+  const resetText = formatResetVi(win?.reset_at, resetMode);
+  const barWidth = hasPct ? Math.max(0, Math.min(100, win.left_pct)) : 0;
+  const color = ringColor(hasPct ? win.left_pct : null);
+  return `
+    <div class="quota-row">
+      <div class="quota-meta">
+        <div class="quota-title">${escapeHtml(title)}</div>
+        <div class="quota-reset">${escapeHtml(resetText)}</div>
+        <div class="bar-track"><div class="bar-fill" style="width:${barWidth}%;background:${color}"></div></div>
+      </div>
+      <div class="quota-right">
+        <span class="quota-pct">${escapeHtml(pctText)}</span>
+        ${renderRing(hasPct ? win.left_pct : null)}
+      </div>
+    </div>
+  `;
+}
+
+function renderQuotaFooter() {
+  const parts = [];
+  if (state.authSource) {
+    const src = state.authSource.toLowerCase();
+    if (src.includes("firefox")) parts.push("Firefox Auto-Cookie");
+    else if (src.includes("edge")) parts.push("Edge Auto-Cookie");
+    else if (src.includes("chrome")) parts.push("Chrome Auto-Cookie");
+    else parts.push(state.authSource);
+  }
+  const q = state.quotas || {};
+  const bucketLabels = [];
+  for (const [k, v] of Object.entries(q)) {
+    if (v && typeof v.remaining === "number" && typeof v.total === "number") {
+      const label = k.includes("11") ? "Flash" : k.includes("4") ? "Pro" : k;
+      bucketLabels.push(`${label} ${v.remaining}/${v.total}`);
+    }
+  }
+  if (bucketLabels.length) parts.push(`Credits: ${bucketLabels.join(" · ")}`);
+  if (state.lastUpdated) parts.push(state.lastUpdated);
+  return parts.map(escapeHtml).join(" · ") || "Sẵn sàng";
+}
+
+function renderTopBar() {
+  const topBar = el("topBar");
+  if (!topBar) return;
+
+  const isConnected = state.status === "connected";
+  const dotCls = isConnected ? "dot-ok" : state.status === "loading" ? "dot-wait" : "dot-err";
+  const dotTitle = isConnected ? "Đã kết nối" : state.error || "Chưa kết nối";
+
+  const ac = state.activeConversation;
+  const isPinned = Boolean(state.syncTranscript && ac && ac.id === state.pinnedConversationId);
+  const wsRoots = state.sessionContext?.workspace_roots || [];
+  const artifactsCount =
+    (state.sessionContext?.artifacts?.length || 0) + wsRoots.length;
+
+  let pillCls = "session-pill";
+  let pillIcon = ICON_LOCK;
+  let pillText = "Chọn phiên";
+  let wsBadgeHtml = "";
+
+  if (!state.syncTranscript) {
+    pillIcon = ICON_TERMINAL;
+    pillText = "Chat độc lập";
+  } else if (isPinned) {
+    pillCls += " pinned";
+    pillIcon = ICON_LOCK;
+    pillText = `#${ac.short_id} · ${ac.title}`;
+    if (wsRoots.length > 0) {
+      wsBadgeHtml = `<span class="ws-mini-badge" title="${escapeHtml(wsRoots.join(", "))}">${escapeHtml(leafName(wsRoots[0]))}${wsRoots.length > 1 ? ` +${wsRoots.length - 1}` : ""}</span>`;
+    }
+  } else {
+    pillCls += " warn";
+    pillIcon = ICON_ALERT;
+    pillText = state.pinStatus === "ambiguous" ? "Chọn phiên (trùng)" : "Chọn phiên";
+  }
+
+  const weeklyPct = state.usageSummary?.weekly?.left_pct;
+  const tierShort = (state.usageSummary?.tier_label || "Gemini")
+    .replace(/Google\s+AI\s+/i, "")
+    .replace(/Google\s+/i, "");
+  const quotaLabel =
+    typeof weeklyPct === "number" ? `${tierShort} · ${weeklyPct}%` : tierShort;
+
+  const showFollowHost = state.syncTranscript && state.pinSource === "manual";
+
+  topBar.innerHTML = `
+    <div class="brand">
+      <span class="brand-logo">${ICON_SPARK}</span>
+      <span class="brand-title">Gemini Web</span>
+      <span id="statusDot" class="dot ${dotCls}" title="${escapeHtml(dotTitle)}"></span>
+    </div>
+    <button type="button" id="btnSessionPill" class="${pillCls}" title="Mở Context Inspector & thông tin phiên">
+      ${pillIcon}
+      <span class="session-pill-text">${escapeHtml(pillText)}</span>
+      ${wsBadgeHtml}
+    </button>
+    <div class="topbar-actions">
+      ${showFollowHost ? `<button type="button" id="btnFollowHost" class="top-btn top-btn-follow" title="Bật lại tự động chuyển phiên theo Host">${ICON_LINK}<span>Theo dõi Host</span></button>` : ""}
+      <button type="button" id="btnContextDrawer" class="top-btn ${state.drawerOpen ? "active" : ""}" title="Context Inspector">
+        ${ICON_FOLDER}
+        <span class="count-badge">${artifactsCount}</span>
+      </button>
+      <button type="button" id="btnSettingsPopover" class="top-btn ${state.settingsOpen ? "active" : ""}" title="Quota & Cài đặt">
+        <span>${escapeHtml(quotaLabel)}</span>
+        ${ICON_SLIDERS}
+      </button>
+    </div>
+  `;
+
+  el("btnSessionPill").onclick = () => {
+    state.drawerOpen = !state.drawerOpen;
+    state.settingsOpen = false;
+    renderDrawer();
+    renderSettingsPopover();
+    renderTopBar();
+  };
+  el("btnContextDrawer").onclick = () => {
+    state.drawerOpen = !state.drawerOpen;
+    state.settingsOpen = false;
+    renderDrawer();
+    renderSettingsPopover();
+    renderTopBar();
+  };
+  el("btnSettingsPopover").onclick = (ev) => {
+    ev.stopPropagation();
+    state.settingsOpen = !state.settingsOpen;
+    renderSettingsPopover();
+    renderTopBar();
+  };
+  const btnFollow = el("btnFollowHost");
+  if (btnFollow) {
+    btnFollow.onclick = () => followHostTracking();
+  }
+}
+
+function renderBanners() {
+  const errBox = el("errorBanner");
+  if (errBox) {
+    if (state.error) {
+      errBox.style.display = "flex";
+      errBox.innerHTML = `${ICON_ALERT}<span>${escapeHtml(state.error)}</span>`;
+    } else {
+      errBox.style.display = "none";
+      errBox.innerHTML = "";
+    }
+  }
+
+  const ambBox = el("ambiguityBanner");
+  if (!ambBox) return;
+  const needPicker =
+    state.syncTranscript &&
+    state.hasTranscriptFeature &&
+    (state.pinStatus === "ambiguous" ||
+      state.pinStatus === "unpinned" ||
+      !state.activeConversation);
+
+  if (!needPicker) {
+    ambBox.style.display = "none";
+    ambBox.innerHTML = "";
+    return;
+  }
+
+  const candidates =
+    state.pinStatus === "ambiguous" && state.ambiguousCandidates.length > 0
+      ? state.ambiguousCandidates
+      : state.recentConversations.slice(0, 6);
+
+  const headText =
+    state.pinStatus === "ambiguous"
+      ? "Phát hiện nhiều phiên đang hoạt động — chọn đúng phiên để ghim"
+      : "Chưa ghim phiên Antigravity — chọn phiên để cấp quyền đọc chỉ-đọc";
+
+  ambBox.style.display = "flex";
+  ambBox.innerHTML = `
+    <div class="ambiguity-head">
+      <span class="ambiguity-head-left">${ICON_ALERT}<span>${escapeHtml(headText)}</span></span>
+      <button type="button" id="btnStandaloneMode" class="top-btn">Chat độc lập</button>
+    </div>
+    <p class="ambiguity-desc">Gemini Web chỉ đọc đúng dữ liệu của phiên bạn chọn nhằm tránh rò rỉ chéo giữa các phiên.</p>
+    <div class="candidate-list">
+      ${
+        candidates.length
+          ? candidates
+              .map(
+                (c) => `
+          <button type="button" class="candidate-item" data-pick-cid="${escapeHtml(c.id)}">
+            <div class="candidate-top">
+              <span class="candidate-id">#${escapeHtml(c.short_id)}</span>
+              <span class="candidate-title">${escapeHtml(c.title)}</span>
+              ${c.workspace_hint ? `<span class="ws-mini-badge">${escapeHtml(c.workspace_hint)}</span>` : ""}
+              <span class="candidate-time">${escapeHtml(c.updated_label || "")}</span>
+            </div>
+            <div class="candidate-snippet">${escapeHtml(c.last_user_msg || "")}</div>
+          </button>
+        `
+              )
+              .join("")
+          : `<div class="ambiguity-desc">Chưa tìm thấy phiên Antigravity nào trên máy. Bạn có thể chuyển sang Chat độc lập hoặc làm mới.</div>`
+      }
+    </div>
+  `;
+
+  el("btnStandaloneMode").onclick = async () => {
+    state.syncTranscript = false;
+    await saveViewPin();
+    await selectTabConversation("", "manual", true);
+    await savePrefs({ sync_transcript: false }, false);
+    showToast("Đã chuyển sang chế độ chat độc lập");
+  };
+
+  ambBox.querySelectorAll("[data-pick-cid]").forEach((btn) => {
+    btn.onclick = () => selectTabConversation(btn.dataset.pickCid, "manual");
+  });
+}
+
+function inspectedIcon(kind) {
+  if (kind === "git_status" || kind === "git_diff") return ICON_GIT;
+  if (kind === "read_step" || kind === "read_task") return ICON_TERMINAL;
+  if (kind === "list_dir" || kind === "search_text") return ICON_FOLDER;
+  return ICON_FILE;
+}
+
+function renderChatList() {
+  const chatList = el("chatList");
+  if (!chatList) return;
+  _codeBlockStore.length = 0;
+
+  const canMessage = Boolean(state.hostCaps?.message);
+
+  if (!state.messages.length && !state.busyChat) {
+    const ac = state.activeConversation;
+    const subtitle =
+      state.syncTranscript && ac
+        ? `Đang ghim phiên #${ac.short_id} (${ac.title}). Gemini Web có quyền đọc chỉ-đọc transcript, artifacts và workspace của riêng phiên này.`
+        : "Chat trực tiếp bằng quota Google Gemini Web (0 tốn token Antigravity).";
+    chatList.innerHTML = `
+      <div class="chat-empty">
+        <div class="chat-empty-icon">${ICON_SPARK}</div>
+        <div class="chat-empty-title">Bộ phận chat thứ 2 của Antigravity</div>
+        <div class="chat-empty-sub">${escapeHtml(subtitle)}</div>
+      </div>
+    `;
+    return;
+  }
+
+  chatList.innerHTML =
+    state.messages
+      .map((msg, idx) => {
+        if (msg.role === "user") {
+          const attHtml =
+            Array.isArray(msg.attachments) && msg.attachments.length
+              ? `<div class="msg-attach-row">${msg.attachments
+                  .map(
+                    (a) =>
+                      `<span class="attach-chip">${ICON_FILE}<span>@${escapeHtml(a.kind)}:${escapeHtml(a.target || a.label || "")}</span></span>`
+                  )
+                  .join("")}</div>`
+              : "";
+          return `
+            <div class="msg msg-user-wrap">
+              ${attHtml}
+              <div class="msg msg-user">${formatMessageHtml(msg.text)}</div>
+            </div>
+          `;
+        }
+
+        if (msg.error) {
+          return `
+            <div class="msg msg-assistant msg-error">
+              <div class="md-prose">${escapeHtml(msg.text).replace(/\n/g, "<br>")}</div>
+              <div class="msg-footer"><span class="msg-meta">Lỗi xử lý</span></div>
+            </div>
+          `;
+        }
+
+        const thoughtHtml = msg.thoughts
+          ? `
+            <details class="thought-block">
+              <summary class="thought-summary">
+                ${ICON_BRAIN}
+                <span>Thought · Gemini Web</span>
+                <span class="thought-chevron">${ICON_CHEVRON}</span>
+              </summary>
+              <div class="thought-body">${escapeHtml(msg.thoughts)}</div>
+            </details>
+          `
+          : "";
+
+        const inspectedChips = [];
+        if (msg.synced_turns > 0) {
+          inspectedChips.push(
+            `<span class="inspected-card ok">${ICON_FILE}<span class="inspected-text">Read transcript.jsonl (+${Number(msg.synced_turns)} turns)</span></span>`
+          );
+        }
+        if (Array.isArray(msg.inspected_items)) {
+          for (const item of msg.inspected_items) {
+            const okCls = item?.ok === false ? "fail" : "ok";
+            const label = item?.summary || `${item?.kind || "read"} ${item?.target || ""}`;
+            inspectedChips.push(
+              `<span class="inspected-card ${okCls}">${inspectedIcon(item?.kind)}<span class="inspected-text">${escapeHtml(label)}</span></span>`
+            );
+          }
+        }
+        const inspectedHtml = inspectedChips.length
+          ? `<div class="inspected-list">${inspectedChips.join("")}</div>`
+          : "";
+
+        const validCitations = Array.isArray(msg.citations)
+          ? msg.citations.filter((c) => c && (c.title || c.url))
+          : [];
+        const citationsHtml = validCitations.length
+          ? `<div class="citations-row">${validCitations
+              .map((c) => {
+                const url = String(c.url || "").trim();
+                const label = c.title || url || `#${c.id || ""}`;
+                if (/^https?:\/\//i.test(url)) {
+                  return `<a href="#" class="citation-pill" data-ext-link="${escapeHtml(url)}" title="${escapeHtml(url)}">${ICON_LINK}<span>${escapeHtml(label)}</span></a>`;
+                }
+                return `<span class="citation-pill">${ICON_LINK}<span>${escapeHtml(label)}</span></span>`;
+              })
+              .join("")}</div>`
+          : "";
+
+        const modelLabel = msg.fallback_from
+          ? `${modelMeta(msg.model).short} (dự phòng từ ${modelMeta(msg.fallback_from).short})`
+          : modelMeta(msg.model).short;
+        const metaParts = [
+          modelLabel,
+          effortMeta(msg.thinking).label,
+          msg.elapsed ? `${msg.elapsed}s` : "",
+        ].filter(Boolean);
+
+        return `
+          <div class="msg msg-assistant">
+            ${thoughtHtml}
+            ${inspectedHtml}
+            <div class="md-prose">${renderMarkdown(msg.text)}</div>
+            ${citationsHtml}
+            <div class="msg-footer">
+              <button type="button" class="icon-btn" data-copy="${idx}" title="Sao chép phản hồi">${ICON_COPY}<span>Copy</span></button>
+              ${canMessage ? `<button type="button" class="icon-btn icon-btn-outline" data-forward="${idx}" title="Chuyển kết quả cho Agent ghi file">${ICON_SEND_FILE}<span>Gửi Agent ghi file</span></button>` : ""}
+              <span class="msg-meta">${escapeHtml(metaParts.join(" · "))}</span>
+            </div>
+          </div>
+        `;
+      })
+      .join("") +
+    (state.busyChat
+      ? `<div class="msg msg-assistant msg-loading"><span class="spin-spark">${ICON_SPARK}</span><span id="busyStatusText">${escapeHtml(state.busyStage || "Đang đọc ngữ cảnh & suy luận trên Gemini Web...")}</span><button type="button" id="btnCancelChat" class="btn-stop-chat" title="Dừng câu hỏi đang xử lý">Dừng</button></div>`
+      : "");
+
+  const btnCancel = el("btnCancelChat");
+  if (btnCancel) {
+    btnCancel.onclick = () => cancelActiveChat();
+  }
+  if (state.busyChat) {
+    updateBusyIndicator();
+  }
+
+  chatList.querySelectorAll("[data-copy]").forEach((btn) => {
+    btn.onclick = async () => {
+      const msg = state.messages[Number(btn.dataset.copy)];
+      if (!msg) return;
+      await copyTextSafe(msg.text, btn, "Đã sao chép phản hồi");
+    };
+  });
+
+  chatList.querySelectorAll("[data-code-copy]").forEach((btn) => {
+    btn.onclick = async () => {
+      const code = _codeBlockStore[Number(btn.dataset.codeCopy)];
+      if (code == null) return;
+      await copyTextSafe(code, btn, "Đã sao chép đoạn code");
+    };
+  });
+
+  chatList.querySelectorAll("[data-ext-link]").forEach((a) => {
+    a.onclick = async (ev) => {
+      ev.preventDefault();
+      const url = a.dataset.extLink;
+      if (!url || !/^https?:\/\//i.test(url)) return;
+      if (app.getHostCapabilities?.()?.openLinks) {
+        await app.openLink({ url });
+      } else {
+        await copyTextSafe(url, null, "Đã sao chép liên kết");
+      }
+    };
+  });
+
+  chatList.querySelectorAll("[data-forward]").forEach((btn) => {
+    btn.onclick = () => {
+      const msg = state.messages[Number(btn.dataset.forward)];
+      if (msg) forwardReplyToAgent(msg.text);
+    };
+  });
+}
+
+function renderComposerAttachments() {
+  const row = el("composerAttachments");
+  if (!row) return;
+  if (!state.pendingAttachments.length) {
+    row.className = "composer-attachments";
+    row.innerHTML = "";
+    return;
+  }
+  row.className = "composer-attachments has-items";
+  row.innerHTML = state.pendingAttachments
+    .map(
+      (a, idx) => `
+      <span class="attach-chip" title="${escapeHtml(a.target)}">
+        ${ICON_FILE}
+        <span>@${escapeHtml(a.kind)}:${escapeHtml(a.label || a.target)}</span>
+        <button type="button" class="attach-chip-remove" data-rm-attach="${idx}" title="Gỡ">${ICON_CLOSE}</button>
+      </span>
+    `
+    )
+    .join("");
+  row.querySelectorAll("[data-rm-attach]").forEach((btn) => {
+    btn.onclick = () => {
+      const i = Number(btn.dataset.rmAttach);
+      state.pendingAttachments.splice(i, 1);
+      renderComposerAttachments();
+    };
+  });
+}
+
+function renderComposerToolbar() {
+  const mSel = el("composerModelSelect");
+  const eSel = el("composerEffortSelect");
+  if (mSel) {
+    mSel.innerHTML = MODELS.map(
+      (m) =>
+        `<option value="${escapeHtml(m.id)}" ${state.prefs.selected_model === m.id ? "selected" : ""} ${m.locked ? "disabled" : ""}>${escapeHtml(m.name)}</option>`
+    ).join("");
+  }
+  if (eSel) {
+    eSel.innerHTML = EFFORTS.map(
+      (e) =>
+        `<option value="${escapeHtml(e.id)}" ${state.prefs.thinking_level === e.id ? "selected" : ""}>Thinking: ${escapeHtml(e.label)}</option>`
+    ).join("");
+  }
+
+  const btnReset = el("btnResetChat");
+  if (btnReset) btnReset.innerHTML = `${ICON_TRASH}`;
+
+  const btnAgent = el("btnSendAgent");
+  const canMessage = Boolean(state.hostCaps?.message);
+  if (btnAgent) {
+    btnAgent.style.display = canMessage ? "inline-flex" : "none";
+    btnAgent.innerHTML = `${ICON_BOT}<span>Giao Agent</span>`;
+  }
+
+  const btnSend = el("btnSendDirect");
+  if (btnSend) {
+    btnSend.disabled = state.busyChat;
+    btnSend.innerHTML = `${ICON_SEND}<span>Gửi</span>`;
+  }
+
+  const btnAt = el("btnAttachContext");
+  if (btnAt) {
+    btnAt.disabled = !state.syncTranscript || !state.pinnedConversationId;
+  }
+}
+
+function renderAtPicker() {
+  const pop = el("atPickerPopover");
+  if (!pop) return;
+  if (!state.atPickerOpen || !state.syncTranscript || !state.pinnedConversationId) {
+    pop.className = "at-picker";
+    pop.innerHTML = "";
+    return;
+  }
+
+  const items = [];
+  for (const a of state.sessionContext?.artifacts || []) {
+    items.push({ kind: "artifact", target: a.name, root: "", label: a.name });
+  }
+  for (const f of state.cachedFiles || []) {
+    const label =
+      (state.sessionContext?.workspace_roots?.length || 0) > 1
+        ? `${f.root}/${f.rel_path}`
+        : f.rel_path;
+    items.push({ kind: "file", target: f.rel_path, root: f.root || "", label });
+  }
+  for (const s of (state.sessionContext?.recent_steps || []).slice().reverse()) {
+    const tools = (s.tool_names || []).slice(0, 2).join(", ");
+    items.push({
+      kind: "step",
+      target: String(s.step_index),
+      root: "",
+      label: `Step #${s.step_index}${tools ? ` (${tools})` : ""}`,
+    });
+  }
+
+  const q = state.atFilter.trim().toLowerCase();
+  const filtered = q
+    ? items.filter(
+        (it) =>
+          it.label.toLowerCase().includes(q) ||
+          it.kind.toLowerCase().includes(q)
+      )
+    : items;
+
+  pop.className = "at-picker open";
+  pop.innerHTML = `
+    <div class="at-picker-head">
+      <span>Đính kèm ngữ cảnh phiên ${q ? `(lọc: "${escapeHtml(q)}")` : ""}</span>
+      <button type="button" id="btnCloseAtPicker" class="attach-chip-remove">${ICON_CLOSE}</button>
+    </div>
+    ${
+      filtered.length
+        ? filtered
+            .slice(0, 20)
+            .map(
+              (it, idx) => `
+          <button type="button" class="at-item" data-at-idx="${idx}">
+            <span class="at-item-kind">${escapeHtml(it.kind)}</span>
+            <span class="at-item-label">${escapeHtml(it.label)}</span>
+          </button>
+        `
+            )
+            .join("")
+        : `<div class="ambiguity-desc" style="padding:6px">Không có mục khớp. Mở Context Inspector để duyệt sâu hơn.</div>`
+    }
+  `;
+
+  el("btnCloseAtPicker").onclick = () => {
+    state.atPickerOpen = false;
+    state.atFilter = "";
+    renderAtPicker();
+  };
+
+  const shown = filtered.slice(0, 20);
+  pop.querySelectorAll("[data-at-idx]").forEach((btn) => {
+    btn.onclick = () => {
+      const picked = shown[Number(btn.dataset.atIdx)];
+      if (picked) addPendingAttachment(picked);
+      if (state.atReplaceStart >= 0) {
+        const input = el("promptInput");
+        if (input) {
+          const val = input.value;
+          const end = input.selectionStart ?? val.length;
+          input.value = val.slice(0, state.atReplaceStart) + val.slice(end);
+          autoGrow(input);
+        }
+      }
+      state.atPickerOpen = false;
+      state.atFilter = "";
+      state.atReplaceStart = -1;
+      renderAtPicker();
+    };
+  });
+}
+
+function renderSettingsPopover() {
+  const pop = el("settingsPopover");
+  if (!pop) return;
+  if (!state.settingsOpen) {
+    pop.className = "popover";
+    pop.innerHTML = "";
+    return;
+  }
+
+  const weekly = state.usageSummary?.weekly || {};
+  const c5h = state.usageSummary?.current_5h || {};
+  const canPill = Boolean(state.hostCaps?.updateModelContext);
+  const pillOn = Boolean(state.prefs.attach_pill);
+  const syncOn = Boolean(state.syncTranscript);
+
+  pop.className = "popover open";
+  pop.innerHTML = `
+    <div class="pop-title">
+      <span>Quota · ${escapeHtml(state.usageSummary?.tier_label || "Gemini Web")}</span>
+      <button type="button" id="btnPopRefresh" class="top-btn" ${state.busyRefresh ? "disabled" : ""}>
+        ${ICON_REFRESH}<span>${state.busyRefresh ? "Đang tải" : "Làm mới"}</span>
+      </button>
+    </div>
+    <div>
+      ${renderQuotaRow("Weekly limit", weekly, "date")}
+      ${renderQuotaRow("Current limit (5h)", c5h, "time")}
+      <div class="quota-footer">${renderQuotaFooter()}</div>
+    </div>
+    <div class="pop-title"><span>Tích hợp Antigravity</span></div>
+    <button type="button" id="btnToggleSyncPref" class="setting-row ${syncOn ? "on" : ""}">
+      <span>Đọc ngữ cảnh phiên hiện tại</span>
+      <span class="setting-state">${syncOn ? "BẬT" : "TẮT"}</span>
+    </button>
+    ${
+      canPill
+        ? `<button type="button" id="btnTogglePillPref" class="setting-row ${pillOn ? "on" : ""}">
+             <span>Gắn pill Gemini Web vào ô chat</span>
+             <span class="setting-state">${pillOn ? "BẬT" : "TẮT"}</span>
+           </button>`
+        : `<div class="ambiguity-desc">Mở panel từ nút + ở Side Pane để gắn pill vào ô chat chính.</div>`
+    }
+  `;
+
+  pop.onclick = (ev) => ev.stopPropagation();
+  el("btnPopRefresh").onclick = () => refreshStatus(true);
+  el("btnToggleSyncPref").onclick = async () => {
+    state.syncTranscript = !state.syncTranscript;
+    await saveViewPin();
+    await savePrefs({ sync_transcript: state.syncTranscript }, false);
+    await selectTabConversation(
+      state.syncTranscript ? state.pinnedConversationId || "" : "",
+      state.pinSource || "manual",
+      true
+    );
+    renderSettingsPopover();
+  };
+  const btnPill = el("btnTogglePillPref");
+  if (btnPill) {
+    btnPill.onclick = async () => {
+      const nextOn = !state.prefs.attach_pill;
+      await syncComposerPill(nextOn);
+      await savePrefs({ attach_pill: nextOn }, false);
+      showToast(nextOn ? "Đã gắn pill Gemini Web vào ô chat" : "Đã gỡ pill khỏi ô chat");
+    };
+  }
+}
+
+function renderDrawer() {
+  const backdrop = el("drawerBackdrop");
+  const drawer = el("contextDrawer");
+  if (!backdrop || !drawer) return;
+  if (!state.drawerOpen) {
+    backdrop.className = "drawer-backdrop";
+    drawer.className = "drawer";
+    drawer.innerHTML = "";
+    return;
+  }
+
+  backdrop.className = "drawer-backdrop open";
+  drawer.className = "drawer open";
+
+  const ac = state.activeConversation;
+  const sc = state.sessionContext || {};
+  const wsRoots = sc.workspace_roots || [];
+  const artifacts = sc.artifacts || [];
+  const steps = sc.recent_steps || [];
+  const tasks = sc.tasks || [];
+  const isPinned = Boolean(state.syncTranscript && ac && ac.id === state.pinnedConversationId);
+
+  let tabContentHtml = "";
+  if (!isPinned) {
+    tabContentHtml = `<div class="ambiguity-desc">Chọn và ghim 1 phiên Antigravity để kiểm tra artifacts, steps, workspace files và git diff (chỉ-đọc).</div>`;
+  } else if (state.drawerTab === "artifacts") {
+    const itemsHtml = [
+      ...artifacts.map(
+        (a) => `
+        <div class="inspect-row">
+          ${ICON_FILE}
+          <span class="inspect-row-main" data-insp-kind="artifact" data-insp-target="${escapeHtml(a.name)}">${escapeHtml(a.name)}</span>
+          <span class="candidate-time">${escapeHtml(a.modified_label || "")}</span>
+          <button type="button" class="top-btn" data-attach-kind="artifact" data-attach-target="${escapeHtml(a.name)}">@</button>
+        </div>
+      `
+      ),
+      ...tasks.map(
+        (t) => `
+        <div class="inspect-row">
+          ${ICON_TERMINAL}
+          <span class="inspect-row-main" data-insp-kind="task" data-insp-target="${escapeHtml(t.name)}">task: ${escapeHtml(t.name)}</span>
+        </div>
+      `
+      ),
+    ].join("");
+    tabContentHtml = `<div class="inspect-list">${itemsHtml || '<div class="ambiguity-desc">Chưa có artifact hoặc task log nào trong phiên này.</div>'}</div>`;
+  } else if (state.drawerTab === "steps") {
+    tabContentHtml = `
+      <div class="inspect-list">
+        ${
+          steps.length
+            ? steps
+                .slice()
+                .reverse()
+                .map((s) => {
+                  const tools = (s.tool_names || []).join(", ") || "planner";
+                  const exitTxt = s.exit_code != null ? ` · exit ${s.exit_code}` : "";
+                  return `
+                    <div class="inspect-row">
+                      ${ICON_TERMINAL}
+                      <span class="inspect-row-main" data-insp-kind="step" data-insp-target="${escapeHtml(String(s.step_index))}">Step #${escapeHtml(String(s.step_index))} · ${escapeHtml(tools)}${escapeHtml(exitTxt)}</span>
+                      <button type="button" class="top-btn" data-attach-kind="step" data-attach-target="${escapeHtml(String(s.step_index))}">@</button>
+                    </div>
+                  `;
+                })
+                .join("")
+            : '<div class="ambiguity-desc">Chưa có step nào được ghi nhận.</div>'
+        }
+      </div>
+    `;
+  } else if (state.drawerTab === "files") {
+    const entriesHtml = (state.dirEntries || [])
+      .map((e) => {
+        if (e.type === "dir" || e.type === "root") {
+          return `
+            <div class="inspect-row">
+              ${ICON_FOLDER}
+              <span class="inspect-row-main" data-dir-target="${escapeHtml(e.rel_path)}" data-dir-root="${escapeHtml(e.root || "")}">${escapeHtml(e.name)}/</span>
+            </div>
+          `;
+        }
+        return `
+          <div class="inspect-row">
+            ${ICON_FILE}
+            <span class="inspect-row-main" data-insp-kind="file" data-insp-target="${escapeHtml(e.rel_path)}" data-insp-root="${escapeHtml(e.root || "")}">${escapeHtml(e.name)}</span>
+            <button type="button" class="top-btn" data-attach-kind="file" data-attach-target="${escapeHtml(e.rel_path)}" data-attach-root="${escapeHtml(e.root || "")}">@</button>
+          </div>
+        `;
+      })
+      .join("");
+
+    const searchHtml = Array.isArray(state.searchMatches)
+      ? `<div class="inspect-list">${
+          state.searchMatches.length
+            ? state.searchMatches
+                .map(
+                  (m) => `
+              <div class="inspect-row">
+                <span class="inspect-row-main" data-insp-kind="file" data-insp-target="${escapeHtml(m.path)}" data-insp-root="${escapeHtml(m.root || "")}">
+                  <span class="drawer-mono">${escapeHtml(m.path)}:${escapeHtml(String(m.line))}</span> — ${escapeHtml(m.text)}
+                </span>
+              </div>
+            `
+                )
+                .join("")
+            : '<div class="ambiguity-desc">Không có kết quả tìm kiếm.</div>'
+        }</div>`
+      : "";
+
+    tabContentHtml = `
+      <div class="ws-input-row">
+        <button type="button" id="btnDirUp" class="top-btn">${ICON_FOLDER}<span>Gốc (.)</span></button>
+        <input type="text" id="fileSearchInput" class="ws-input" placeholder="Tìm chữ trong workspace..." value="${escapeHtml(state.searchQuery)}" />
+        <button type="button" id="btnFileSearch" class="top-btn">${ICON_SEARCH}<span>Tìm</span></button>
+      </div>
+      ${searchHtml}
+      <div class="inspect-list">${entriesHtml || '<div class="ambiguity-desc">Bấm Gốc (.) để tải danh sách file workspace.</div>'}</div>
+    `;
+  } else if (state.drawerTab === "git") {
+    const firstRoot = wsRoots.length > 0 ? leafName(wsRoots[0]) : "";
+    tabContentHtml = `
+      <div class="ws-input-row">
+        <button type="button" id="btnGitStatus" class="top-btn">${ICON_GIT}<span>Git Status</span></button>
+        <button type="button" id="btnGitDiff" class="top-btn" data-git-root="${escapeHtml(firstRoot)}">${ICON_GIT}<span>Git Diff</span></button>
+      </div>
+    `;
+  }
+
+  const previewHtml = state.inspectorPreview
+    ? `
+      <div class="drawer-section">
+        <div class="pop-title">
+          <span>${escapeHtml(state.inspectorPreview.title)}</span>
+          <button type="button" id="btnClearPreview" class="attach-chip-remove">${ICON_CLOSE}</button>
+        </div>
+        <div class="inspect-preview">${escapeHtml(state.inspectorPreview.content)}</div>
+      </div>
+    `
+    : "";
+
+  const recentOptions = (() => {
+    const mkOpt = (c) =>
+      `<option value="${escapeHtml(c.id)}" ${state.pinnedConversationId === c.id ? "selected" : ""}>#${escapeHtml(c.short_id)} · ${escapeHtml(c.title)} (${escapeHtml(c.updated_label || "")})</option>`;
+    const sb = state.sidebar || { projects: [], conversations: [] };
+    const hasSidebar = (sb.projects?.length || 0) + (sb.conversations?.length || 0) > 0;
+    if (!hasSidebar) {
+      return [
+        `<option value="">-- Đổi phiên Antigravity --</option>`,
+        ...state.recentConversations.map(mkOpt),
+      ].join("");
+    }
+    return [
+      `<option value="">-- Đổi phiên Antigravity --</option>`,
+      ...(sb.projects || []).map(
+        (p) =>
+          `<optgroup label="Projects · ${escapeHtml(p.name)}">${p.conversations.map(mkOpt).join("")}</optgroup>`
+      ),
+      sb.conversations?.length
+        ? `<optgroup label="Conversations">${sb.conversations.map(mkOpt).join("")}</optgroup>`
+        : "",
+    ].join("");
+  })();
+
+  drawer.innerHTML = `
+    <div class="drawer-head">
+      <span>Context Inspector (Chỉ-đọc)</span>
+      <button type="button" id="btnCloseDrawer" class="top-btn">${ICON_CLOSE}</button>
+    </div>
+    <div class="drawer-body">
+      <div class="drawer-section">
+        <div class="pop-title">
+          <span>Phiên được ghim</span>
+          ${state.pinSource === "manual" ? `<button type="button" id="btnDrawerFollowHost" class="top-btn top-btn-follow">${ICON_LINK}<span>Theo dõi Host</span></button>` : ""}
+        </div>
+        <select id="drawerConvSelect" class="toolbar-select" style="width:100%">${recentOptions}</select>
+        ${
+          isPinned
+            ? `
+          <div class="drawer-kv"><strong>Tiêu đề:</strong> ${escapeHtml(ac.title)}</div>
+          <div class="drawer-kv"><strong>Transcript:</strong> <span class="drawer-mono">${escapeHtml(ac.rel_path || `brain/${ac.short_id}/transcript.jsonl`)}</span></div>
+          ${sc.active_document ? `<div class="drawer-kv"><strong>Active Document:</strong> <span class="drawer-mono">${escapeHtml(sc.active_document)}${sc.cursor_line != null ? `:${sc.cursor_line}` : ""}</span></div>` : ""}
+        `
+            : `<div class="ambiguity-desc">Chưa ghim phiên cụ thể.</div>`
+        }
+      </div>
+
+      <div class="drawer-section">
+        <div class="pop-title"><span>Workspace Roots (${wsRoots.length})</span></div>
+        ${
+          wsRoots.length
+            ? wsRoots.map((r) => `<div class="drawer-mono">${escapeHtml(r)}</div>`).join("")
+            : `<div class="ambiguity-desc">Chưa phát hiện thư mục workspace cho phiên này.</div>`
+        }
+        <div class="ws-input-row">
+          <input type="text" id="wsBindInput" class="ws-input" placeholder="Đường dẫn thư mục dự án..." value="${escapeHtml(wsRoots[0] || "")}" ${!isPinned ? "disabled" : ""} />
+          <button type="button" id="btnBindWorkspace" class="top-btn" ${!isPinned ? "disabled" : ""}>Áp dụng Workspace</button>
+          <button type="button" id="btnClearWorkspace" class="top-btn" ${!isPinned ? "disabled" : ""}>Xóa Workspace</button>
+        </div>
+      </div>
+
+      <div class="drawer-section">
+        <div class="tabs-bar">
+          <button type="button" class="tab-btn ${state.drawerTab === "artifacts" ? "active" : ""}" data-drawer-tab="artifacts">Artifacts</button>
+          <button type="button" class="tab-btn ${state.drawerTab === "steps" ? "active" : ""}" data-drawer-tab="steps">Steps</button>
+          <button type="button" class="tab-btn ${state.drawerTab === "files" ? "active" : ""}" data-drawer-tab="files">Workspace Files</button>
+          <button type="button" class="tab-btn ${state.drawerTab === "git" ? "active" : ""}" data-drawer-tab="git">Git Status/Diff</button>
+        </div>
+        ${state.inspectorError ? `<div class="ambiguity-desc" style="color:var(--err)">${escapeHtml(state.inspectorError)}</div>` : ""}
+        ${state.inspectorLoading ? `<div class="ambiguity-desc">Đang đọc dữ liệu chỉ-đọc...</div>` : ""}
+        ${tabContentHtml}
+      </div>
+
+      ${previewHtml}
+    </div>
+  `;
+
+  el("btnCloseDrawer").onclick = () => {
+    state.drawerOpen = false;
+    renderDrawer();
+    renderTopBar();
+  };
+
+  const btnFollow = el("btnDrawerFollowHost");
+  if (btnFollow) btnFollow.onclick = () => followHostTracking();
+
+  el("drawerConvSelect").onchange = (ev) => {
+    const val = ev.target.value;
+    if (val) selectTabConversation(val, "manual");
+  };
+
+  el("btnBindWorkspace").onclick = () => {
+    const val = (el("wsBindInput")?.value || "").trim();
+    if (!val) {
+      showToast("Nhập đường dẫn thư mục workspace", true);
+      return;
+    }
+    bindWorkspace(val);
+  };
+  el("btnClearWorkspace").onclick = () => bindWorkspace("");
+
+  drawer.querySelectorAll("[data-drawer-tab]").forEach((btn) => {
+    btn.onclick = async () => {
+      state.drawerTab = btn.dataset.drawerTab;
+      state.inspectorError = "";
+      renderDrawer();
+      if (isPinned && state.drawerTab === "files" && state.dirEntries.length === 0) {
+        await inspectSession("dir", ".", "", "");
+      } else if (isPinned && state.drawerTab === "git") {
+        await inspectSession("git_status", "", "", "");
+      }
+    };
+  });
+
+  drawer.querySelectorAll("[data-insp-kind]").forEach((row) => {
+    row.onclick = () =>
+      inspectSession(
+        row.dataset.inspKind,
+        row.dataset.inspTarget || "",
+        "",
+        row.dataset.inspRoot || ""
+      );
+  });
+
+  drawer.querySelectorAll("[data-attach-kind]").forEach((btn) => {
+    btn.onclick = () => {
+      addPendingAttachment({
+        kind: btn.dataset.attachKind,
+        target: btn.dataset.attachTarget,
+        root: btn.dataset.attachRoot || "",
+      });
+      showToast(`Đã đính kèm @${btn.dataset.attachKind}:${btn.dataset.attachTarget}`);
+    };
+  });
+
+  drawer.querySelectorAll("[data-dir-target]").forEach((row) => {
+    row.onclick = () =>
+      inspectSession("dir", row.dataset.dirTarget || ".", "", row.dataset.dirRoot || "");
+  });
+
+  const btnDirUp = el("btnDirUp");
+  if (btnDirUp) {
+    btnDirUp.onclick = () => inspectSession("dir", ".", "", "");
+  }
+  const btnSearch = el("btnFileSearch");
+  if (btnSearch) {
+    btnSearch.onclick = () => {
+      const q = (el("fileSearchInput")?.value || "").trim();
+      state.searchQuery = q;
+      if (q) inspectSession("search", ".", q, state.dirRoot || "");
+    };
+  }
+  const btnGitStatus = el("btnGitStatus");
+  if (btnGitStatus) btnGitStatus.onclick = () => inspectSession("git_status", "", "", "");
+  const btnGitDiff = el("btnGitDiff");
+  if (btnGitDiff) {
+    btnGitDiff.onclick = () =>
+      inspectSession("git_diff", "", "", btnGitDiff.dataset.gitRoot || "");
+  }
+  const btnClearPrev = el("btnClearPreview");
+  if (btnClearPrev) {
+    btnClearPrev.onclick = () => {
+      state.inspectorPreview = null;
+      renderDrawer();
+    };
+  }
+}
+
+function renderHostModeBar() {
+  const bar = el("hostModeBar");
+  if (!bar) return;
+  const hm = state.hostMode;
+  if (!state.syncTranscript || !state.pinnedConversationId || !hm) {
+    bar.style.display = "none";
+    bar.innerHTML = "";
+    return;
+  }
+  const effort = hm.effort_label ? ` · ${hm.effort_label}` : "";
+  const isDegraded =
+    Boolean(hm.upstream_degraded) || state.degradedModels.includes(hm.panel_model);
+  const target = !hm.mapped
+    ? `Tự động · ${effortMeta(hm.panel_thinking).label} (không có model tương đương)`
+    : isDegraded
+      ? `Tự động · ${effortMeta(hm.panel_thinking).label} (${modelMeta(hm.panel_model).short} đang nghẽn upstream)`
+      : `${modelMeta(hm.panel_model).name} · ${effortMeta(hm.panel_thinking).label}`;
+  const on = state.mirrorMode;
+  bar.style.display = "flex";
+  bar.innerHTML = `
+    <span class="host-mode-text" title="${escapeHtml(hm.raw_model)}">${ICON_LINK}<span>Antigravity: <strong>${escapeHtml(hm.label)}${escapeHtml(effort)}</strong> → Gemini Web: <strong>${escapeHtml(target)}</strong></span></span>
+    <button type="button" id="btnMirrorToggle" class="top-btn ${on ? "active" : ""}" title="Tự động đổi model/thinking của Gemini Web theo Antigravity">${on ? "Đồng bộ: BẬT" : "Đồng bộ: TẮT"}</button>
+  `;
+  el("btnMirrorToggle").onclick = async () => {
+    state.mirrorMode = !state.mirrorMode;
+    if (state.mirrorMode) {
+      state.lastMirrorKey = "";
+      await syncHost();
+    }
+    renderHostModeBar();
+  };
+}
+
+function render() {
+  renderTopBar();
+  renderHostModeBar();
+  renderBanners();
+  renderChatList();
+  renderComposerAttachments();
+  renderComposerToolbar();
+  renderAtPicker();
+  renderSettingsPopover();
+  renderDrawer();
+}
+
+function bindEvents() {
+  el("btnResetChat").onclick = () => resetChat();
+  el("btnSendDirect").onclick = () => sendDirectChat();
+  el("btnSendAgent").onclick = () => sendTaskToAgent();
+
+  el("composerModelSelect").onchange = (ev) => {
+    state.mirrorMode = false;
+    renderHostModeBar();
+    savePrefs({ selected_model: ev.target.value });
+  };
+  el("composerEffortSelect").onchange = (ev) => {
+    state.mirrorMode = false;
+    renderHostModeBar();
+    savePrefs({ thinking_level: ev.target.value });
+  };
+
+  el("btnAttachContext").onclick = () => {
+    state.atPickerOpen = !state.atPickerOpen;
+    state.atFilter = "";
+    state.atReplaceStart = -1;
+    if (state.atPickerOpen) ensureAtPickerFiles();
+    renderAtPicker();
+  };
+
+  el("drawerBackdrop").onclick = () => {
+    state.drawerOpen = false;
+    renderDrawer();
+    renderTopBar();
+  };
+
+  document.addEventListener("click", () => {
+    if (state.settingsOpen) {
+      state.settingsOpen = false;
+      renderSettingsPopover();
+      renderTopBar();
+    }
+  });
+
+  const input = el("promptInput");
+  input.addEventListener("input", () => {
+    autoGrow(input);
+    const pos = input.selectionStart ?? input.value.length;
+    const before = input.value.slice(0, pos);
+    const m = before.match(/(?:^|\s)@([^\s@]*)$/);
+    if (m && state.syncTranscript && state.pinnedConversationId) {
+      state.atPickerOpen = true;
+      state.atFilter = m[1] || "";
+      state.atReplaceStart = before.length - m[1].length - 1;
+      ensureAtPickerFiles();
+      renderAtPicker();
+    } else if (state.atPickerOpen && state.atReplaceStart >= 0) {
+      state.atPickerOpen = false;
+      state.atFilter = "";
+      state.atReplaceStart = -1;
+      renderAtPicker();
+    }
+  });
+
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && state.atPickerOpen) {
+      e.preventDefault();
+      state.atPickerOpen = false;
+      state.atFilter = "";
+      state.atReplaceStart = -1;
+      renderAtPicker();
+      return;
+    }
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      sendDirectChat();
+    }
+  });
+}
+
+// Register host lifecycle callbacks BEFORE connect()
+app.ontoolinput = (params) => {
+  const argCid = params?.arguments?.conversation_id;
+  if (typeof argCid === "string" && /^[0-9a-fA-F-]{8,64}$/.test(argCid.trim())) {
+    state.pinnedConversationId = argCid.trim();
+    state.pinSource = "host";
+    state.lastHostCid = state.pinnedConversationId;
+    saveViewPin();
+  }
+  if (state.status === "loading") render();
+};
+
+app.ontoolresult = (result) => {
+  const payload = parseStructured(result);
+  if (payload) applyPayload(payload);
+};
+
+app.onhostcontextchanged = (ctx) => {
+  if (ctx?.theme) applyDocumentTheme(ctx.theme);
+  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+  const hostCid = extractHostCid(ctx);
+  if (hostCid) state.lastHostCid = hostCid;
+  if (
+    hostCid &&
+    ["", "host", "auto_unique"].includes(state.pinSource) &&
+    hostCid !== state.pinnedConversationId
+  ) {
+    state.pinnedConversationId = hostCid;
+    state.pinSource = "host";
+    state.messages = [];
+    state.pendingAttachments = [];
+    saveViewPin();
+    selectTabConversation(hostCid, "host", true);
+  }
+};
+
+async function init() {
+  bindEvents();
+  render();
+  try {
+    await app.connect();
+    const ctx = app.getHostContext();
+    if (ctx?.theme) applyDocumentTheme(ctx.theme);
+    if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+    state.hostCaps = app.getHostCapabilities() || {};
+    const hostCid = extractHostCid(ctx);
+    const saved = ctx?.viewState;
+    let restoredFromViewState = false;
+    if (
+      saved &&
+      typeof saved === "object" &&
+      saved.pinSource === "manual" &&
+      typeof saved.pinnedConversationId === "string" &&
+      saved.pinnedConversationId
+    ) {
+      if (typeof saved.syncTranscript === "boolean") {
+        state.syncTranscript = saved.syncTranscript;
+      }
+      state.pinnedConversationId = saved.pinnedConversationId;
+      state.pinSource = "manual";
+      if (hostCid) state.lastHostCid = hostCid;
+      restoredFromViewState = true;
+    } else if (hostCid) {
+      state.pinnedConversationId = hostCid;
+      state.pinSource = "host";
+      state.lastHostCid = hostCid;
+      saveViewPin();
+    } else if (saved && typeof saved === "object") {
+      if (typeof saved.syncTranscript === "boolean") {
+        state.syncTranscript = saved.syncTranscript;
+      }
+      if (typeof saved.pinnedConversationId === "string" && saved.pinnedConversationId) {
+        state.pinnedConversationId = saved.pinnedConversationId;
+        state.pinSource = saved.pinSource || "viewState";
+        restoredFromViewState = true;
+      }
+    }
+    render();
+    syncHost();
+    setInterval(syncHost, 6000);
+    if (restoredFromViewState) {
+      refreshStatus(false);
+    } else {
+      setTimeout(() => {
+        if (state.status === "loading") {
+          refreshStatus(false);
+        }
+      }, 350);
+    }
+  } catch (err) {
+    state.status = "error";
+    state.error = "Không thể kết nối host MCP App: " + (err?.message || err);
+    render();
+  }
+}
+
+init();
