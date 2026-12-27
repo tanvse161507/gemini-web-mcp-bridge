@@ -1333,6 +1333,57 @@ class TestMcpIntegration(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(deleted_cids, ["c_alpha", "c_beta"])
             self.assertEqual(dl.structured_content["deleted"], ["c_alpha", "c_beta"])
 
+    async def test_reentrant_lock_and_unauthenticated_rejection(self) -> None:
+        # 1. _ReentrantAsyncLock allows same-task re-entry without deadlocking
+        rlock = client_mod._ReentrantAsyncLock()
+        async with rlock:
+            self.assertTrue(rlock.locked())
+            async with rlock:
+                self.assertTrue(rlock.locked())
+        self.assertFalse(rlock.locked())
+
+        # 2. Client with asyncio.Lock whose init() re-enters self._lock succeeds (wrapped in _ReentrantAsyncLock)
+        class _ReentrantInitClient(_FakeGeminiClient):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+                self._lock = asyncio.Lock()
+
+            async def init(self, *a, **kw):
+                async with self._lock:
+                    async with self._lock:
+                        self._running = True
+                        self.account_status = SimpleNamespace(name="AVAILABLE")
+
+        re_bridge = client_mod.GeminiWebBridge()
+        with (
+            patch.object(client_mod, "GeminiClient", side_effect=_ReentrantInitClient),
+            patch.object(client_mod, "get_browser_cookie_list", return_value=([], "")),
+            patch.object(client_mod, "get_gemini_credentials", return_value=("psid", "ts", "cc", "TEST")),
+        ):
+            cl = await asyncio.wait_for(re_bridge.init_client(force_refresh=True), timeout=2.0)
+            self.assertIsInstance(cl._lock, client_mod._ReentrantAsyncLock)
+            await cl.close()
+
+        # 3. UNAUTHENTICATED / Guest session MUST raise instead of reporting connected
+        class _UnauthClient(_FakeGeminiClient):
+            async def init(self, *a, **kw):
+                self._running = True
+                self.account_status = SimpleNamespace(name="UNAUTHENTICATED")
+                self._cookie_source = "Guest"
+                self.usage_info = {}
+
+        unauth_bridge = client_mod.GeminiWebBridge()
+        with (
+            patch.object(client_mod, "GeminiClient", side_effect=_UnauthClient),
+            patch.object(client_mod, "get_browser_cookie_list", return_value=([], "")),
+            patch.object(client_mod, "get_gemini_credentials", return_value=("psid", "ts", "cc", "TEST")),
+            patch.object(asyncio, "sleep", return_value=None),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                await unauth_bridge.get_status(force_refresh=True)
+            self.assertIn("hết hạn hoặc chưa xác thực", str(ctx.exception))
+            self.assertIsNone(unauth_bridge._client)
+
 
 if __name__ == "__main__":
     unittest.main()

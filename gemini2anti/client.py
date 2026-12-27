@@ -26,6 +26,8 @@ except Exception:
     class ModelInvalidError(Exception):
         pass
 from gemini2anti.config import (
+    extract_psid_credentials_from_cookie_list,
+    filter_google_auth_cookies,
     get_browser_cookie_list,
     get_gemini_credentials,
     get_default_model,
@@ -50,6 +52,43 @@ def get_persist_lock() -> asyncio.Lock:
         _PERSIST_LOCKS[loop] = lock
     return lock
 
+
+class _ReentrantAsyncLock:
+    """Khóa async cho phép cùng một asyncio.Task tái nhập (ngăn deadlock khi gemini_webapi retry init())."""
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._owner: Optional[asyncio.Task] = None
+        self._depth: int = 0
+
+    def locked(self) -> bool:
+        return self._depth > 0 or self._lock.locked()
+
+    async def acquire(self) -> bool:
+        cur = asyncio.current_task()
+        if cur is not None and self._owner is cur:
+            self._depth += 1
+            return True
+        await self._lock.acquire()
+        self._owner = cur
+        self._depth = 1
+        return True
+
+    def release(self) -> None:
+        if self._depth <= 0:
+            raise RuntimeError("Lock is not acquired.")
+        self._depth -= 1
+        if self._depth == 0:
+            self._owner = None
+            self._lock.release()
+
+    async def __aenter__(self) -> "_ReentrantAsyncLock":
+        await self.acquire()
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.release()
+
 VALID_MODELS = ("auto", "gemini-neon", "gemini-helium")
 VALID_THINKING_LEVELS = ("low", "medium", "high")
 
@@ -64,7 +103,7 @@ AUTO_TURN_TIMEOUT_SEC: float = 1800.0
 CLIENT_GENERATION_TIMEOUT_SEC: float = 1800.0
 WEB_STREAM_WATCHDOG_SEC: float = 120.0
 MODEL_DEGRADED_COOLDOWN_SEC: float = 180.0
-CLIENT_INIT_TIMEOUT_SEC: float = 30.0
+CLIENT_INIT_TIMEOUT_SEC: float = 12.0
 STATUS_CACHE_TTL_SEC: float = 45.0
 COOKIE_MEM_CACHE_TTL_SEC: float = 60.0
 
@@ -1565,12 +1604,14 @@ class GeminiWebBridge:
                     self._cookie_mem_cache = (time.monotonic(), raw_cookies, cookie_source)
             psid = psidts = psidcc = None
             source = ""
+            filtered_cookies: list = []
             if raw_cookies:
-                by_name = {c.get("name"): c.get("value") for c in raw_cookies if c.get("name") and c.get("value")}
-                if by_name.get("__Secure-1PSID"):
-                    psid = by_name.get("__Secure-1PSID")
-                    psidts = by_name.get("__Secure-1PSIDTS")
-                    psidcc = by_name.get("__Secure-1PSIDCC")
+                filtered_cookies = filter_google_auth_cookies(raw_cookies)
+                creds = extract_psid_credentials_from_cookie_list(filtered_cookies)
+                if creds.get("__Secure-1PSID"):
+                    psid = creds.get("__Secure-1PSID")
+                    psidts = creds.get("__Secure-1PSIDTS")
+                    psidcc = creds.get("__Secure-1PSIDCC")
                     source = cookie_source
             if not psid:
                 psid, psidts, psidcc, source = await asyncio.to_thread(get_gemini_credentials)
@@ -1585,16 +1626,18 @@ class GeminiWebBridge:
             self._auth_source = source
             proxy = get_proxy()
 
-            def _make_client() -> GeminiClient:
+            def _make_client(clear_cache: bool = False) -> GeminiClient:
                 c_inst = GeminiClient(
                     secure_1psid=psid,
                     secure_1psidts=psidts,
                     secure_1psidcc=psidcc,
                     proxy=proxy,
                 )
-                if raw_cookies:
+                if isinstance(getattr(c_inst, "_lock", None), asyncio.Lock):
+                    c_inst._lock = _ReentrantAsyncLock()
+                if filtered_cookies:
                     jar = Cookies()
-                    for c in raw_cookies:
+                    for c in filtered_cookies:
                         name = c.get("name")
                         value = c.get("value")
                         if not name or not value:
@@ -1607,11 +1650,12 @@ class GeminiWebBridge:
                             secure=bool(c.get("secure", False)),
                         )
                     c_inst.cookies = jar
-                    try:
-                        from gemini_webapi.utils.rotate_1psidts import clear_cookies_cache
-                        clear_cookies_cache(c_inst.cookies)
-                    except Exception:
-                        pass
+                    if clear_cache:
+                        try:
+                            from gemini_webapi.utils.rotate_1psidts import clear_cookies_cache
+                            clear_cookies_cache(c_inst.cookies)
+                        except Exception:
+                            pass
                 return c_inst
 
             # Tuần tự hóa khởi tạo / xoay cookie theo từng tài khoản
@@ -1621,7 +1665,7 @@ class GeminiWebBridge:
                 for attempt in range(3):
                     cand_client = None
                     try:
-                        cand_client = _make_client()
+                        cand_client = _make_client(clear_cache=bool(force_refresh or attempt > 0))
                         await asyncio.wait_for(
                             cand_client.init(timeout=int(CLIENT_GENERATION_TIMEOUT_SEC)),
                             timeout=CLIENT_INIT_TIMEOUT_SEC,
@@ -1629,8 +1673,17 @@ class GeminiWebBridge:
                         if hasattr(cand_client, "watchdog_timeout"):
                             cand_client.watchdog_timeout = WEB_STREAM_WATCHDOG_SEC
                         acc_name = getattr(getattr(cand_client, "account_status", None), "name", "")
-                        if acc_name == "UNAUTHENTICATED" and attempt < 2:
-                            raise RuntimeError("Phiên cache chưa xác thực, đang thử lại bằng cookie trình duyệt mới...")
+                        c_src = str(getattr(cand_client, "_cookie_source", "") or "")
+                        if acc_name == "UNAUTHENTICATED" or c_src == "Guest":
+                            try:
+                                from gemini_webapi.utils.rotate_1psidts import clear_cookies_cache
+                                clear_cookies_cache(cand_client.cookies)
+                            except Exception:
+                                pass
+                            raise RuntimeError(
+                                "Phiên đăng nhập Google Gemini Web trên trình duyệt đã hết hạn hoặc chưa xác thực. "
+                                "Hãy mở https://gemini.google.com/app trên Firefox, nhấn F5 tải lại trang rồi bấm Làm mới."
+                            )
                         client = cand_client
                         self._client = client
                         last_err = None
@@ -1643,7 +1696,7 @@ class GeminiWebBridge:
                             except Exception:
                                 pass
                         if attempt < 2:
-                            await asyncio.sleep(1.5 * (attempt + 1))
+                            await asyncio.sleep(1.0 * (attempt + 1))
 
             if last_err is not None or client is None:
                 raise last_err or RuntimeError("Không thể khởi tạo GeminiClient")

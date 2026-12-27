@@ -5,9 +5,18 @@ Hỗ trợ cả trích xuất tự động từ trình duyệt (Edge, Chrome, Fi
 
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 from dotenv import load_dotenv
+
+ALLOWED_GOOGLE_AUTH_DOMAINS = frozenset({
+    ".google.com",
+    "google.com",
+    "accounts.google.com",
+    ".accounts.google.com",
+})
+PRIMARY_PSID_DOMAINS = frozenset({".google.com", "google.com"})
 
 # Tải cấu hình từ .env tại thư mục gốc dự án trước, sau đó mới tới thư mục làm việc
 _REPO_ENV = Path(__file__).resolve().parent.parent / ".env"
@@ -49,9 +58,72 @@ def extract_full_cookies_from_browser(browser_name: str = "edge") -> list:
         return []
 
 
+def _is_cookie_expired(cookie: dict, now_sec: float) -> bool:
+    exp = cookie.get("expires")
+    if not isinstance(exp, (int, float)) or isinstance(exp, bool) or exp <= 0:
+        return False
+    if exp < 10_000_000_000:
+        return exp < now_sec
+    if exp < 10_000_000_000_000:
+        return (exp / 1000.0) < now_sec
+    return False
+
+
+def filter_google_auth_cookies(raw_cookies: list) -> list:
+    """
+    Chỉ giữ cookie xác thực trên miền .google.com và accounts.google.com.
+    Loại bỏ cookie .google.com.vn và cookie ứng dụng cũ trên gemini.google.com
+    (OSID/__Secure-OSID/COMPASS) vốn gây chuyển hướng CookieMismatch.
+    """
+    now_sec = time.time()
+    filtered: list = []
+    for c in raw_cookies or []:
+        if not isinstance(c, dict):
+            continue
+        name = str(c.get("name") or "").strip()
+        value = c.get("value")
+        if not name or not value:
+            continue
+        dom = str(c.get("domain") or "").strip().lower()
+        if not dom:
+            dom = ".google.com"
+        if dom not in ALLOWED_GOOGLE_AUTH_DOMAINS:
+            continue
+        if _is_cookie_expired(c, now_sec):
+            continue
+        filtered.append(c)
+    return filtered
+
+
+def extract_psid_credentials_from_cookie_list(cookies: list) -> Dict[str, str]:
+    """Ưu tiên trích xuất __Secure-1PSID/TS/CC từ .google.com (fallback sang miền còn lại nếu thiếu)."""
+    target_names = ("__Secure-1PSID", "__Secure-1PSIDTS", "__Secure-1PSIDCC")
+    res: Dict[str, str] = {}
+    for c in cookies or []:
+        if not isinstance(c, dict):
+            continue
+        name = str(c.get("name") or "").strip()
+        value = c.get("value")
+        if name not in target_names or not value or name in res:
+            continue
+        dom = str(c.get("domain") or "").strip().lower()
+        if not dom or dom in PRIMARY_PSID_DOMAINS:
+            res[name] = value
+    for c in cookies or []:
+        if not isinstance(c, dict):
+            continue
+        name = str(c.get("name") or "").strip()
+        value = c.get("value")
+        if name not in target_names or not value or name in res:
+            continue
+        res[name] = value
+    return res
+
+
 def get_browser_cookie_list() -> Tuple[list, str]:
     """
-    Lấy toàn bộ cookies google.com từ trình duyệt đầu tiên có đủ __Secure-1PSID và __Secure-1PSIDTS.
+    Lấy danh sách cookie xác thực google.com (đã lọc miền an toàn) từ trình duyệt đầu tiên
+    có đủ __Secure-1PSID và __Secure-1PSIDTS.
     Trả về tuple: (raw_cookies, source_description).
     """
     auto_enabled = os.getenv("GEMINI_AUTO_BROWSER_COOKIES", "true").lower() in ["1", "true", "yes"]
@@ -61,9 +133,10 @@ def get_browser_cookie_list() -> Tuple[list, str]:
         browsers_to_try = [preferred_browser] + [b for b in ["edge", "firefox", "chrome", "brave"] if b != preferred_browser]
         for b in browsers_to_try:
             raw_cookies = extract_full_cookies_from_browser(b)
-            names = {c.get("name") for c in raw_cookies if c.get("value")}
-            if "__Secure-1PSID" in names and "__Secure-1PSIDTS" in names:
-                return raw_cookies, f"Tự động trích xuất từ trình duyệt {b.upper()}"
+            filtered = filter_google_auth_cookies(raw_cookies)
+            creds = extract_psid_credentials_from_cookie_list(filtered)
+            if creds.get("__Secure-1PSID") and creds.get("__Secure-1PSIDTS"):
+                return filtered, f"Tự động trích xuất từ trình duyệt {b.upper()}"
 
     return [], ""
 
@@ -91,14 +164,8 @@ def extract_cookies_from_browser(browser_name: str = "edge") -> Dict[str, str]:
 
     try:
         cookies = getter(["google.com"])
-        res = {}
-        for c in cookies:
-            name = c.get("name")
-            value = c.get("value")
-            if name in ["__Secure-1PSID", "__Secure-1PSIDTS", "__Secure-1PSIDCC"]:
-                res[name] = value
-        return res
-    except Exception as e:
+        return extract_psid_credentials_from_cookie_list(filter_google_auth_cookies(list(cookies)))
+    except Exception:
         return {}
 
 

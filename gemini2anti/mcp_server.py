@@ -373,6 +373,8 @@ def _safe_status_payload_from_ctx_state(
     ctx_state: Dict[str, Any],
     prefs: Dict[str, Any],
     host_conversation_id: str = "",
+    context_health: Optional[Dict[str, Any]] = None,
+    viewed_info: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     usage_summary = status.get("usage_summary") or {}
     degraded = (
@@ -381,14 +383,15 @@ def _safe_status_payload_from_ctx_state(
         else bridge.list_degraded_models()
     )
     ac = ctx_state.get("active_conversation")
-    context_health = (
-        host_sync.read_context_health(
+    if context_health is None and isinstance(ac, dict) and ac.get("id"):
+        context_health = host_sync.read_context_health(
             ac["id"],
             threshold_pct=int(prefs.get("compact_threshold_pct", 75)),
         )
-        if isinstance(ac, dict) and ac.get("id")
-        else None
-    )
+    v_info = viewed_info if isinstance(viewed_info, dict) else {}
+    v_cid = str(v_info.get("cid") or host_conversation_id or "")
+    v_source = str(v_info.get("source") or "")
+    v_ann_ns = int(v_info.get("ann_view_ns") or 0)
     payload: Dict[str, Any] = {
         "status": status.get("status", "connected"),
         "auth_source": status.get("auth_source", ""),
@@ -409,7 +412,9 @@ def _safe_status_payload_from_ctx_state(
         "is_new_empty": bool((ctx_state.get("thread_state") or {}).get("is_new_empty", True)),
         "chat_threads": (ctx_state.get("thread_state") or {}).get("threads") or [],
         "host_conversation_id": host_conversation_id,
-        "viewed_conversation_id": host_conversation_id,
+        "viewed_conversation_id": v_cid,
+        "viewed_conversation_source": v_source,
+        "viewed_annotation_ns": v_ann_ns,
         "degraded_models": degraded,
         "context_health": context_health,
         "active_job": _get_active_job_for_conv(ctx_state.get("conv_key") or ""),
@@ -430,6 +435,7 @@ async def _build_panel_payload(
     workspace_dir: str = "",
     ctx: Optional[Context] = None,
     persist_workspace: bool = False,
+    viewed_info: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, Dict[str, Any]]:
     """Thu thập trạng thái Gemini Web + prefs + ngữ cảnh phiên được ghim cho cả tool response và UI."""
     prefs = load_panel_prefs()
@@ -445,6 +451,16 @@ async def _build_panel_payload(
         ctx=ctx,
         persist_workspace=persist_workspace,
     )
+    ac = ctx_state.get("active_conversation")
+    context_health = (
+        await asyncio.to_thread(
+            host_sync.read_context_health,
+            ac["id"],
+            int(prefs.get("compact_threshold_pct", 75)),
+        )
+        if isinstance(ac, dict) and ac.get("id")
+        else None
+    )
     try:
         status = await bridge.get_status(force_refresh=force_refresh)
         payload = _safe_status_payload_from_ctx_state(
@@ -452,6 +468,8 @@ async def _build_panel_payload(
             ctx_state=ctx_state,
             prefs=prefs,
             host_conversation_id=host_conversation_id,
+            context_health=context_health,
+            viewed_info=viewed_info,
         )
         us = payload["usage_summary"]
         tier = us.get("tier_label") or "Google Gemini Web"
@@ -520,7 +538,8 @@ async def gemini_web_panel(
     (từ `<user_information>`) và `workspace_dir` (nếu có) để ghim cứng bảng vào đúng phiên đó.
     """
     host_cid = _extract_cid_from_ctx(ctx)
-    viewed_cid = (await asyncio.to_thread(host_sync.detect_viewed_conversation)) or ""
+    viewed_info = await asyncio.to_thread(host_sync.detect_viewed_conversation_info)
+    viewed_cid = str(viewed_info.get("cid") or "")
     effective_host_cid = host_cid or viewed_cid
     cid_arg = (conversation_id or "").strip()
     pinned_cid = cid_arg if cid_arg else effective_host_cid
@@ -531,6 +550,7 @@ async def gemini_web_panel(
         workspace_dir=workspace_dir,
         ctx=ctx,
         persist_workspace=bool(workspace_dir.strip()),
+        viewed_info=viewed_info,
     )
     return mcp_types.CallToolResult(
         content=[mcp_types.TextContent(type="text", text=summary)],
@@ -548,7 +568,8 @@ async def app_get_status(
     """App-only: lấy hoặc làm mới trạng thái & quota Gemini Web theo đúng `conversation_id` của tab."""
     cid = (conversation_id or "").strip()
     host_cid = _extract_cid_from_ctx(ctx)
-    viewed_cid = (await asyncio.to_thread(host_sync.detect_viewed_conversation)) or ""
+    viewed_info = await asyncio.to_thread(host_sync.detect_viewed_conversation_info)
+    viewed_cid = str(viewed_info.get("cid") or "")
     effective_host_cid = host_cid or viewed_cid
     effective_cid = cid if cid else effective_host_cid
     summary, payload = await _build_panel_payload(
@@ -557,6 +578,7 @@ async def app_get_status(
         sync_transcript=bool(sync_transcript),
         host_conversation_id=effective_host_cid,
         ctx=ctx,
+        viewed_info=viewed_info,
     )
     return mcp_types.CallToolResult(
         content=[mcp_types.TextContent(type="text", text=summary)],
@@ -588,7 +610,8 @@ async def app_select_conversation(
         if isinstance(ac, dict) and ac.get("id")
         else None
     )
-    viewed_cid = (await asyncio.to_thread(host_sync.detect_viewed_conversation)) or ""
+    viewed_info = await asyncio.to_thread(host_sync.detect_viewed_conversation_info)
+    viewed_cid = str(viewed_info.get("cid") or "")
     payload: Dict[str, Any] = {
         "ok": not has_err,
         "pin_status": ctx_state["pin_status"],
@@ -604,6 +627,8 @@ async def app_select_conversation(
         "degraded_models": bridge.list_degraded_models(),
         "context_health": context_health,
         "viewed_conversation_id": viewed_cid,
+        "viewed_conversation_source": str(viewed_info.get("source") or ""),
+        "viewed_annotation_ns": int(viewed_info.get("ann_view_ns") or 0),
         "active_job": _get_active_job_for_conv(ctx_state.get("conv_key") or ""),
     }
     if has_err:
@@ -623,7 +648,7 @@ async def app_sync_host(conversation_id: str = "") -> mcp_types.CallToolResult:
     host_mode = None
     context_health = None
     if cid and cid.lower() not in ("auto", "unpinned", "none", "off"):
-        res = resolve_conversation_id_strict(cid)
+        res = await asyncio.to_thread(resolve_conversation_id_strict, cid)
         if res["status"] == "pinned" and res["conversation_id"]:
             pinned_id = res["conversation_id"]
             host_mode = await asyncio.to_thread(host_sync.read_host_mode, pinned_id)
@@ -639,7 +664,8 @@ async def app_sync_host(conversation_id: str = "") -> mcp_types.CallToolResult:
         host_mode["upstream_degraded"] = is_deg
         host_mode["effective_panel_model"] = "auto" if is_deg else pm
     sidebar = await asyncio.to_thread(host_sync.build_sidebar)
-    viewed_cid = (await asyncio.to_thread(host_sync.detect_viewed_conversation)) or ""
+    viewed_info = await asyncio.to_thread(host_sync.detect_viewed_conversation_info)
+    viewed_cid = str(viewed_info.get("cid") or "")
     return mcp_types.CallToolResult(
         content=[mcp_types.TextContent(type="text", text="Host synced")],
         structured_content={
@@ -649,6 +675,8 @@ async def app_sync_host(conversation_id: str = "") -> mcp_types.CallToolResult:
             "sidebar": sidebar,
             "degraded_models": degraded,
             "viewed_conversation_id": viewed_cid,
+            "viewed_conversation_source": str(viewed_info.get("source") or ""),
+            "viewed_annotation_ns": int(viewed_info.get("ann_view_ns") or 0),
         },
     )
 
@@ -664,7 +692,7 @@ async def app_check_context_health(conversation_id: str = "") -> mcp_types.CallT
             structured_content={"ok": False, "error": "Chưa ghim phiên Antigravity.", "context_health": None},
             is_error=True,
         )
-    res = resolve_conversation_id_strict(cid)
+    res = await asyncio.to_thread(resolve_conversation_id_strict, cid)
     if res["status"] != "pinned" or not res["conversation_id"]:
         err = res.get("error") or "Phiên hội thoại không tồn tại hoặc mơ hồ."
         return mcp_types.CallToolResult(
@@ -855,6 +883,7 @@ async def app_finalize_new_session_handover(
         ready = await asyncio.to_thread(is_user_conversation, new_cid)
 
     if not ready:
+        viewed_info = await asyncio.to_thread(host_sync.detect_viewed_conversation_info)
         return mcp_types.CallToolResult(
             content=[mcp_types.TextContent(type="text", text="New session initializing")],
             structured_content={
@@ -863,6 +892,9 @@ async def app_finalize_new_session_handover(
                 "old_conversation_id": old_cid,
                 "new_conversation_id": new_cid,
                 "workspace_roots": ws_roots,
+                "viewed_conversation_id": str(viewed_info.get("cid") or ""),
+                "viewed_conversation_source": str(viewed_info.get("source") or ""),
+                "viewed_annotation_ns": int(viewed_info.get("ann_view_ns") or 0),
             },
         )
 
@@ -882,7 +914,8 @@ async def app_finalize_new_session_handover(
         if isinstance(ac, dict) and ac.get("id")
         else None
     )
-    viewed_cid = (await asyncio.to_thread(host_sync.detect_viewed_conversation)) or ""
+    viewed_info = await asyncio.to_thread(host_sync.detect_viewed_conversation_info)
+    viewed_cid = str(viewed_info.get("cid") or "")
     payload: Dict[str, Any] = {
         "ok": True,
         "ready": True,
@@ -902,6 +935,8 @@ async def app_finalize_new_session_handover(
         "degraded_models": bridge.list_degraded_models(),
         "context_health": context_health,
         "viewed_conversation_id": viewed_cid,
+        "viewed_conversation_source": str(viewed_info.get("source") or ""),
+        "viewed_annotation_ns": int(viewed_info.get("ann_view_ns") or 0),
         "active_job": _get_active_job_for_conv(ctx_state.get("conv_key") or ""),
     }
     return mcp_types.CallToolResult(
@@ -1022,7 +1057,7 @@ async def app_bind_workspace(
             is_error=True,
         )
 
-    res_conv = resolve_conversation_id_strict(cid_arg)
+    res_conv = await asyncio.to_thread(resolve_conversation_id_strict, cid_arg)
     if res_conv["status"] != "pinned" or not res_conv["conversation_id"]:
         err = res_conv.get("error") or "Phiên hội thoại không tồn tại hoặc mơ hồ."
         return mcp_types.CallToolResult(
@@ -1090,7 +1125,7 @@ async def app_inspect_session_context(
             is_error=True,
         )
 
-    res_conv = resolve_conversation_id_strict(cid_arg)
+    res_conv = await asyncio.to_thread(resolve_conversation_id_strict, cid_arg)
     if res_conv["status"] != "pinned" or not res_conv["conversation_id"]:
         err = res_conv.get("error") or "Phiên hội thoại không tồn tại hoặc mơ hồ."
         return mcp_types.CallToolResult(

@@ -23,10 +23,11 @@ from gemini2anti import transcript_reader
 
 FULL_TRANSCRIPT_CEILING_TOKENS = 400_000
 COMPACT_TRANSCRIPT_CEILING_TOKENS = 175_000
-_CONTEXT_HEALTH_CACHE: Dict[Tuple[str, str], Tuple[int, int, Dict[str, Any]]] = {}
+_CONTEXT_HEALTH_CACHE: Dict[Tuple[str, str], Tuple[int, int, bytes, Dict[str, Any]]] = {}
 _MAX_CONTEXT_HEALTH_CACHE = 64
 _ANNOTATION_VIEW_CACHE: Dict[str, Tuple[int, Optional[Dict[str, Any]]]] = {}
 _MAX_ANNOTATION_VIEW_CACHE = 256
+_STEP_IDX_RE = re.compile(r'"step_index"\s*:\s*(\d+)')
 
 _FAMILY_LABELS = {
     "neon": "Gemini Neon",
@@ -279,11 +280,11 @@ def read_summary_workspace_dirs(conversation_id: str) -> List[str]:
     return out
 
 
-def detect_viewed_conversation() -> Optional[str]:
+def detect_viewed_conversation_info() -> Dict[str, Any]:
     """
-    Nhận diện cuộc trò chuyện người dùng ĐANG XEM trong Antigravity dựa trên:
-      1. `annotations/<cid>.pbtxt` (`last_user_view_time` ns + `st_mtime_ns`), bỏ qua phiên `archived: true` & subagent.
-      2. Phiên mới tạo (`+ New Conversation`) vừa có `transcript.jsonl` trong vòng <= 15s mà chưa kịp ghi `.pbtxt`.
+    Nhận diện cuộc trò chuyện người dùng ĐANG XEM trong Antigravity kèm nguồn & mốc thời gian .pbtxt:
+      - `source="annotation"`: đọc từ `annotations/<cid>.pbtxt` (`last_user_view_time` ns + `st_mtime_ns`).
+      - `source="brand_new"`: phiên mới tạo (`+ New Conversation`) <= 15s chưa kịp ghi `.pbtxt`.
     """
     ann_dir = _antigravity_root() / "annotations"
     best_cid: Optional[str] = None
@@ -349,6 +350,7 @@ def detect_viewed_conversation() -> Optional[str]:
         except OSError:
             pass
 
+    used_brand_new = False
     # Bắt trường hợp người dùng bấm `+ New Conversation` và gửi tin nhắn trước khi Antigravity kịp ghi .pbtxt
     # Chỉ chọn nếu có DUY NHẤT 1 phiên mới tạo (<= 15s) chưa có annotation để giữ nguyên bảo vệ chống mơ hồ.
     try:
@@ -356,20 +358,95 @@ def detect_viewed_conversation() -> Optional[str]:
             c for c in transcript_reader.list_recent_conversations(limit=3)
             if c.get("age_sec", 999999) <= 15
             and int(float(c.get("mtime") or 0) * 1_000_000_000) > best_view_ns + 1_000_000_000
+            and not (ann_dir / f"{c['id']}.pbtxt").is_file()
         ]
         if len(brand_new) == 1:
             best_cid = brand_new[0]["id"]
+            used_brand_new = True
     except Exception:
         pass
 
-    return best_cid
+    return {
+        "cid": best_cid or "",
+        "ann_view_ns": best_view_ns,
+        "source": "brand_new" if used_brand_new else ("annotation" if best_cid else ""),
+    }
+
+
+def detect_viewed_conversation() -> Optional[str]:
+    """Nhận diện ID cuộc trò chuyện đang xem (tương thích ngược)."""
+    return detect_viewed_conversation_info()["cid"] or None
+
+
+def _scan_context_health_stream(f: Any, acc: Dict[str, Any], fast_large: bool) -> None:
+    last_non_empty = ""
+    for line in f:
+        if not line or not line.strip():
+            continue
+        last_non_empty = line
+        if fast_large and acc["pending_slash_step"] < 0 and "CHECKPOINT" not in line and "/compact" not in line:
+            acc["active_steps"] += 1
+            acc["active_chars"] += len(line)
+            m_step = _STEP_IDX_RE.search(line[:200])
+            if m_step:
+                acc["latest_step_index"] = int(m_step.group(1))
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            if fast_large:
+                acc["active_steps"] += 1
+                acc["active_chars"] += len(line)
+            continue
+        if not isinstance(obj, dict):
+            continue
+        last_source = str(obj.get("source") or "")
+        last_type = str(obj.get("type") or "")
+        acc["last_source"] = last_source
+        acc["last_type"] = last_type
+        step_val = obj.get("step_index")
+        if isinstance(step_val, int):
+            acc["latest_step_index"] = step_val
+        if last_source == "SYSTEM" and last_type == "CHECKPOINT":
+            acc["checkpoint_count"] += 1
+            acc["last_checkpoint_step"] = acc["latest_step_index"]
+            acc["active_chars"] = 0
+            acc["active_steps"] = 0
+            acc["pending_slash_step"] = -1
+            acc["slash_literal_step"] = -1
+            continue
+        acc["active_steps"] += 1
+        acc["active_chars"] += len(line)
+        if last_source == "USER_EXPLICIT" and last_type == "USER_INPUT":
+            user_txt = transcript_reader._extract_user_text(str(obj.get("content") or ""))
+            if user_txt.strip().lower() == "/compact":
+                acc["pending_slash_step"] = acc["latest_step_index"]
+        elif (
+            acc["pending_slash_step"] >= 0
+            and last_source == "MODEL"
+            and last_type == "PLANNER_RESPONSE"
+        ):
+            acc["slash_literal_step"] = acc["pending_slash_step"]
+            acc["pending_slash_step"] = -1
+
+    if fast_large and last_non_empty:
+        try:
+            last_obj = json.loads(last_non_empty)
+            if isinstance(last_obj, dict):
+                acc["last_source"] = str(last_obj.get("source") or acc["last_source"])
+                acc["last_type"] = str(last_obj.get("type") or acc["last_type"])
+                sv = last_obj.get("step_index")
+                if isinstance(sv, int):
+                    acc["latest_step_index"] = sv
+        except Exception:
+            pass
 
 
 def read_context_health(conversation_id: str, threshold_pct: int = 75) -> Optional[Dict[str, Any]]:
     """
     Ước lượng mức sử dụng ngữ cảnh hiện tại của đúng phiên `conversation_id`
     kể từ `SYSTEM:CHECKPOINT` gần nhất (dựa trên transcript_full.jsonl nếu có, fallback transcript.jsonl).
-    Đồng thời phát hiện xem lệnh `/compact` gửi qua IPC có bị hiểu thành tin nhắn thường hay không.
+    Hỗ trợ đọc tăng dần (O(delta)) khi file được ghi thêm và bỏ qua `json.loads` với dòng thường trên file > 2 MiB.
     """
     if not conversation_id or not transcript_reader.is_user_conversation(conversation_id):
         return None
@@ -391,72 +468,62 @@ def read_context_health(conversation_id: str, threshold_pct: int = 75) -> Option
 
     cache_key = (conversation_id, str(target_path))
     cached = _CONTEXT_HEALTH_CACHE.get(cache_key)
-    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-        raw = dict(cached[2])
-    else:
-        checkpoint_count = 0
-        last_checkpoint_step = -1
-        latest_step_index = -1
-        active_chars = 0
-        active_steps = 0
-        pending_slash_step = -1
-        slash_literal_step = -1
-        last_source = ""
-        last_type = ""
+    raw: Optional[Dict[str, Any]] = None
+    if cached is not None and len(cached) == 4:
+        prev_mtime_ns, prev_size, prev_head, prev_raw = cached
+        if prev_mtime_ns == st.st_mtime_ns and prev_size == st.st_size:
+            raw = dict(prev_raw)
+        elif 0 < prev_size < st.st_size:
+            try:
+                with target_path.open("rb") as fb:
+                    cur_head = fb.read(128)
+                    if cur_head == prev_head:
+                        fb.seek(prev_size)
+                        tail_bytes = fb.read()
+                        if tail_bytes:
+                            acc = dict(prev_raw)
+                            acc.setdefault("pending_slash_step", -1)
+                            import io
+                            _scan_context_health_stream(
+                                io.StringIO(tail_bytes.decode("utf-8", errors="replace")),
+                                acc,
+                                fast_large=(st.st_size > 2_097_152),
+                            )
+                            raw = acc
+                            _CONTEXT_HEALTH_CACHE[cache_key] = (
+                                st.st_mtime_ns,
+                                st.st_size,
+                                cur_head,
+                                dict(raw),
+                            )
+            except OSError:
+                raw = None
+
+    if raw is None:
+        acc = {
+            "active_chars": 0,
+            "active_steps": 0,
+            "checkpoint_count": 0,
+            "last_checkpoint_step": -1,
+            "latest_step_index": -1,
+            "last_source": "",
+            "last_type": "",
+            "pending_slash_step": -1,
+            "slash_literal_step": -1,
+            "ceiling_tokens": ceiling,
+        }
         try:
+            with target_path.open("rb") as fb:
+                head_sig = fb.read(128)
             with target_path.open("r", encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    if not line.strip():
-                        continue
-                    try:
-                        obj = json.loads(line)
-                    except Exception:
-                        continue
-                    if not isinstance(obj, dict):
-                        continue
-                    last_source = str(obj.get("source") or "")
-                    last_type = str(obj.get("type") or "")
-                    step_val = obj.get("step_index")
-                    if isinstance(step_val, int):
-                        latest_step_index = step_val
-                    if last_source == "SYSTEM" and last_type == "CHECKPOINT":
-                        checkpoint_count += 1
-                        last_checkpoint_step = latest_step_index
-                        active_chars = 0
-                        active_steps = 0
-                        pending_slash_step = -1
-                        slash_literal_step = -1
-                        continue
-                    active_steps += 1
-                    active_chars += len(line)
-                    if last_source == "USER_EXPLICIT" and last_type == "USER_INPUT":
-                        user_txt = transcript_reader._extract_user_text(str(obj.get("content") or ""))
-                        if user_txt.strip().lower() == "/compact":
-                            pending_slash_step = latest_step_index
-                    elif (
-                        pending_slash_step >= 0
-                        and last_source == "MODEL"
-                        and last_type == "PLANNER_RESPONSE"
-                    ):
-                        slash_literal_step = pending_slash_step
-                        pending_slash_step = -1
+                _scan_context_health_stream(f, acc, fast_large=(st.st_size > 2_097_152))
         except OSError:
             return None
 
-        raw = {
-            "active_chars": active_chars,
-            "active_steps": active_steps,
-            "checkpoint_count": checkpoint_count,
-            "last_checkpoint_step": last_checkpoint_step,
-            "latest_step_index": latest_step_index,
-            "last_source": last_source,
-            "last_type": last_type,
-            "slash_literal_step": slash_literal_step,
-            "ceiling_tokens": ceiling,
-        }
+        raw = acc
         if len(_CONTEXT_HEALTH_CACHE) >= _MAX_CONTEXT_HEALTH_CACHE:
             _CONTEXT_HEALTH_CACHE.pop(next(iter(_CONTEXT_HEALTH_CACHE)), None)
-        _CONTEXT_HEALTH_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, dict(raw))
+        _CONTEXT_HEALTH_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, head_sig, dict(raw))
 
     thr = max(40, min(95, int(threshold_pct or 75)))
     estimated_tokens = int(math.ceil(raw["active_chars"] / 4.0))

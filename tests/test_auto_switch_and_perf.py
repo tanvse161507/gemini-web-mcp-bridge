@@ -93,7 +93,102 @@ class TestAutoSwitchAndPerf(unittest.IsolatedAsyncioTestCase):
         # Brand-new conversation without .pbtxt created 2s ago takes precedence
         c_brand_new = "44444444-4444-4444-8444-444444444444"
         self._create_conv(c_brand_new, "New conversation", mtime=now)
+        info_new = host_sync.detect_viewed_conversation_info()
+        self.assertEqual(info_new["cid"], c_brand_new)
+        self.assertEqual(info_new["source"], "brand_new")
+        baseline_ann_ns = info_new["ann_view_ns"]
         self.assertEqual(host_sync.detect_viewed_conversation(), c_brand_new)
+
+        # Past 15s without .pbtxt on new conv, ann_view_ns does NOT advance (no snap-back signal)
+        self._create_conv(c_brand_new, "New conversation", mtime=now - 30)
+        info_expired = host_sync.detect_viewed_conversation_info()
+        self.assertEqual(info_expired["cid"], c_old_viewed)
+        self.assertEqual(info_expired["source"], "annotation")
+        self.assertEqual(info_expired["ann_view_ns"], baseline_ann_ns)
+
+        # Background activity on an EXISTING annotated conv must NOT hijack as brand_new
+        self._create_conv(c_other, "Viewed earlier", mtime=now + 10)
+        info_bg = host_sync.detect_viewed_conversation_info()
+        self.assertEqual(info_bg["cid"], c_old_viewed)
+        self.assertEqual(info_bg["source"], "annotation")
+
+        # When user clicks back onto c_old_viewed, Antigravity writes a newer last_user_view_time
+        self._write_ann(c_old_viewed, view_secs=int(now) + 5, view_nanos=123)
+        info_back = host_sync.detect_viewed_conversation_info()
+        self.assertEqual(info_back["cid"], c_old_viewed)
+        self.assertEqual(info_back["source"], "annotation")
+        self.assertGreater(info_back["ann_view_ns"], baseline_ann_ns)
+
+    def test_clean_external_title_cached_scan_past_250_subagents_and_incremental_health(self) -> None:
+        now = time.time()
+        transcript_reader._CONV_META_CACHE.clear()
+        host_sync._CONTEXT_HEALTH_CACHE.clear()
+
+        # Older user conversation + markdown heading fallback + annotation title
+        c_user_ann = "11111111-aaaa-4111-8111-111111111111"
+        c_user_md = "22222222-bbbb-4222-8222-222222222222"
+        self._create_conv(c_user_ann, "### Bàn giao ngữ cảnh gọn từ phiên cũ", mtime=now - 300)
+        self._write_ann(c_user_ann, view_secs=int(now) - 100)
+        (self.ann_dir / f"{c_user_ann}.pbtxt").write_text(
+            f'title:"Bàn Giao Ngữ Cảnh Phiên 36db90bf"  last_user_view_time:{{seconds:{int(now) - 100} nanos:0}}',
+            encoding="utf-8",
+        )
+        self._create_conv(c_user_md, "### Tiêu đề Markdown sạch", mtime=now - 310)
+
+        # 260 newer subagent directories should NOT hide older user conversations
+        for i in range(260):
+            sub_id = f"9999{i:04x}-0000-4000-8000-000000000000"
+            sub_tp = self.brain_dir / sub_id / ".system_generated" / "logs" / "transcript.jsonl"
+            sub_tp.parent.mkdir(parents=True, exist_ok=True)
+            sub_tp.write_text(
+                json.dumps({"step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": "<Identity>sub</Identity>"}) + "\n",
+                encoding="utf-8",
+            )
+            os.utime(sub_tp, (now - i * 0.01, now - i * 0.01))
+
+        convs = transcript_reader.list_recent_conversations(limit=10)
+        ids = [c["id"] for c in convs]
+        self.assertIn(c_user_ann, ids)
+        self.assertIn(c_user_md, ids)
+        meta_ann = next(c for c in convs if c["id"] == c_user_ann)
+        meta_md = next(c for c in convs if c["id"] == c_user_md)
+        self.assertEqual(meta_ann["title"], "Bàn Giao Ngữ Cảnh Phiên 36db90bf")
+        self.assertEqual(meta_md["title"], "Tiêu đề Markdown sạch")
+
+        # Incremental read_context_health append check
+        tp_md = self.brain_dir / c_user_md / ".system_generated" / "logs" / "transcript.jsonl"
+        h1 = host_sync.read_context_health(c_user_md, threshold_pct=75)
+        self.assertEqual(h1["active_steps"], 1)
+        with tp_md.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Hello " * 20}) + "\n")
+        h2 = host_sync.read_context_health(c_user_md, threshold_pct=75)
+        self.assertEqual(h2["active_steps"], 2)
+        self.assertEqual(h2["latest_step_index"], 1)
+        self.assertGreater(h2["estimated_tokens"], h1["estimated_tokens"])
+
+        # Cookie filtering & credential priority checks
+        from gemini2anti import config as cfg
+        future_ms = int((now + 86400) * 1000)
+        past_ms = int((now - 86400) * 1000)
+        raw_cks = [
+            {"name": "__Secure-1PSID", "value": "vn_psid", "domain": ".google.com.vn", "expires": future_ms},
+            {"name": "OSID", "value": "stale_gem_osid", "domain": "gemini.google.com", "expires": future_ms},
+            {"name": "COMPASS", "value": "stale_compass", "domain": "gemini.google.com", "expires": future_ms},
+            {"name": "__Secure-1PSID", "value": "main_psid", "domain": ".google.com", "expires": future_ms},
+            {"name": "__Secure-1PSIDTS", "value": "main_ts", "domain": ".google.com", "expires": future_ms},
+            {"name": "__Secure-1PSIDCC", "value": "expired_cc", "domain": ".google.com", "expires": past_ms},
+            {"name": "SID", "value": "acc_sid", "domain": "accounts.google.com", "expires": future_ms},
+        ]
+        filt = cfg.filter_google_auth_cookies(raw_cks)
+        self.assertEqual(sorted((c["name"], c["domain"]) for c in filt), [
+            ("SID", "accounts.google.com"),
+            ("__Secure-1PSID", ".google.com"),
+            ("__Secure-1PSIDTS", ".google.com"),
+        ])
+        creds = cfg.extract_psid_credentials_from_cookie_list(filt)
+        self.assertEqual(creds["__Secure-1PSID"], "main_psid")
+        self.assertEqual(creds["__Secure-1PSIDTS"], "main_ts")
+        self.assertNotIn("__Secure-1PSIDCC", creds)
 
     async def test_select_conversation_and_empty_get_status_on_large_transcript(self) -> None:
         now = time.time()

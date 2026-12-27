@@ -125,6 +125,8 @@ class TestUiBundle(unittest.TestCase):
             "btnToggleCompactGuard",
             "selectCompactThreshold",
             "viewed_conversation_id",
+            "viewed_annotation_ns",
+            "handoverBaselineAnnNs",
             "lastObservedViewedCid",
             "com.google.antigravity/message",
             "app_build_session_handover",

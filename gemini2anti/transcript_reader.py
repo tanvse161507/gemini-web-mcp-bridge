@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import time
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
@@ -26,6 +27,9 @@ BRAIN_DIR = Path(
 )
 _PATH_HINTS_CACHE: Dict[Tuple[str, str], Tuple[int, int, Dict[str, Any]]] = {}
 _MAX_PATH_HINTS_CACHE = 64
+_CONV_META_CACHE: Dict[Tuple[str, str], Tuple[int, int, int, Optional[Dict[str, Any]]]] = {}
+_MAX_CONV_META_CACHE = 2048
+_LEADING_MD_HEADING_RE = re.compile(r"^\s*#{1,6}\s+")
 
 _CONV_ID_RE = re.compile(r"^[0-9a-fA-F-]{8,64}$")
 _USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
@@ -325,10 +329,53 @@ def _extract_workspace_hint_from_lines(lines: List[str]) -> str:
     return ""
 
 
+def _read_external_conv_title(cid: str) -> str:
+    """Ưu tiên tiêu đề sạch từ annotations/<cid>.pbtxt hoặc conversation_summaries.db."""
+    root = BRAIN_DIR.parent
+    ann_path = root / "annotations" / f"{cid}.pbtxt"
+    if ann_path.is_file():
+        try:
+            txt = ann_path.read_text(encoding="utf-8", errors="replace")
+            m = re.search(r'title:\s*"((?:[^"\\]|\\.)*)"', txt)
+            if m:
+                try:
+                    val = json.loads(f'"{m.group(1)}"')
+                except Exception:
+                    val = m.group(1)
+                cleaned = " ".join(str(val or "").split())
+                if cleaned:
+                    return cleaned
+        except OSError:
+            pass
+    db_path = root / "conversation_summaries.db"
+    if db_path.is_file():
+        con = None
+        try:
+            con = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=0.3)
+            row = con.execute(
+                "SELECT title FROM conversation_summaries WHERE conversation_id = ? LIMIT 1",
+                (cid,),
+            ).fetchone()
+            if row and row[0]:
+                cleaned = " ".join(str(row[0]).split())
+                if cleaned:
+                    return cleaned
+        except Exception:
+            pass
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+    return ""
+
+
 def get_conversation_meta(conversation_id: str) -> Optional[Dict[str, Any]]:
     """
     Đọc metadata chính xác của 1 phiên người dùng từ disk (không bao giờ trả về phiên khác).
     Trả về None nếu ID sai định dạng, file không tồn tại, hoặc là phiên subagent.
+    Cache theo (BRAIN_DIR, cid, st_mtime_ns, st_size, ann_mtime_ns) để tránh đọc lặp trên 1,800+ thư mục subagent.
     """
     cid = (conversation_id or "").strip()
     if not _CONV_ID_RE.fullmatch(cid):
@@ -344,6 +391,28 @@ def get_conversation_meta(conversation_id: str) -> Optional[Dict[str, Any]]:
     if st.st_size <= 0:
         return None
 
+    ann_path = BRAIN_DIR.parent / "annotations" / f"{cid}.pbtxt"
+    try:
+        ann_mtime_ns = ann_path.stat().st_mtime_ns
+    except OSError:
+        ann_mtime_ns = 0
+
+    cache_key = (str(BRAIN_DIR), cid)
+    cached = _CONV_META_CACHE.get(cache_key)
+    if (
+        cached is not None
+        and cached[0] == st.st_mtime_ns
+        and cached[1] == st.st_size
+        and cached[2] == ann_mtime_ns
+    ):
+        c_meta = cached[3]
+        if c_meta is None:
+            return None
+        out = dict(c_meta)
+        out["age_sec"] = max(0, int(time.time() - st.st_mtime))
+        out["updated_label"] = _format_updated_label(st.st_mtime)
+        return out
+
     try:
         with tp.open("rb") as f:
             first_line = f.readline(2_000_000).decode("utf-8", errors="replace").strip()
@@ -355,6 +424,9 @@ def get_conversation_meta(conversation_id: str) -> Optional[Dict[str, Any]]:
                 or first_obj.get("source") != "USER_EXPLICIT"
                 or first_obj.get("type") != "USER_INPUT"
             ):
+                if len(_CONV_META_CACHE) >= _MAX_CONV_META_CACHE:
+                    _CONV_META_CACHE.pop(next(iter(_CONV_META_CACHE)), None)
+                _CONV_META_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, ann_mtime_ns, None)
                 return None
 
             raw_first = first_obj.get("content") or ""
@@ -362,7 +434,12 @@ def get_conversation_meta(conversation_id: str) -> Optional[Dict[str, Any]]:
             first_non_empty = next(
                 (ln.strip() for ln in first_user_txt.splitlines() if ln.strip()), ""
             )
-            title = _single_line(first_non_empty, 52) if first_non_empty else cid[:8]
+            cleaned_first = _LEADING_MD_HEADING_RE.sub("", first_non_empty).strip() if first_non_empty else ""
+            ext_title = _read_external_conv_title(cid)
+            if ext_title:
+                title = _single_line(redact_secrets(ext_title), 52)
+            else:
+                title = _single_line(cleaned_first, 52) if cleaned_first else cid[:8]
 
             # Đọc tối đa 128 KiB cuối để lấy tin nhắn người dùng gần nhất & gợi ý workspace
             tail_offset = max(0, st.st_size - 131072)
@@ -393,7 +470,7 @@ def get_conversation_meta(conversation_id: str) -> Optional[Dict[str, Any]]:
 
     workspace_hint = _extract_workspace_hint_from_lines(tail_lines)
     age_sec = max(0, int(time.time() - st.st_mtime))
-    return {
+    meta: Dict[str, Any] = {
         "id": cid,
         "short_id": cid[:8],
         "title": title,
@@ -404,17 +481,21 @@ def get_conversation_meta(conversation_id: str) -> Optional[Dict[str, Any]]:
         "workspace_hint": workspace_hint,
         "rel_path": f"brain/{cid[:8]}…/transcript.jsonl",
     }
+    if len(_CONV_META_CACHE) >= _MAX_CONV_META_CACHE:
+        _CONV_META_CACHE.pop(next(iter(_CONV_META_CACHE)), None)
+    _CONV_META_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, ann_mtime_ns, dict(meta))
+    return meta
 
 
 def list_recent_conversations(limit: int = 12) -> List[Dict[str, Any]]:
     """
     Quét nhanh danh sách cuộc trò chuyện người dùng mới nhất qua transcript.jsonl.
-    Bỏ qua các phiên con/subagent.
+    Tận dụng `_CONV_META_CACHE` để bỏ qua 1,800+ thư mục subagent không đổi mà không bỏ sót phiên cũ hơn.
     """
     if not BRAIN_DIR.is_dir():
         return []
 
-    stats: List[Tuple[float, str]] = []
+    stats: List[Tuple[float, int, int, str]] = []
     try:
         with os.scandir(BRAIN_DIR) as it:
             for entry in it:
@@ -432,14 +513,23 @@ def list_recent_conversations(limit: int = 12) -> List[Dict[str, Any]]:
                     continue
                 if st.st_size <= 0:
                     continue
-                stats.append((st.st_mtime, name))
+                stats.append((st.st_mtime, st.st_mtime_ns, st.st_size, name))
     except OSError:
         return []
 
     stats.sort(key=lambda x: x[0], reverse=True)
 
     results: List[Dict[str, Any]] = []
-    for _, cid in stats[:200]:
+    uncached_reads = 0
+    max_uncached = 400
+    brain_str = str(BRAIN_DIR)
+    for _, mtime_ns, size, cid in stats:
+        cached = _CONV_META_CACHE.get((brain_str, cid))
+        is_cached_hit = cached is not None and cached[0] == mtime_ns and cached[1] == size
+        if not is_cached_hit:
+            if uncached_reads >= max_uncached:
+                continue
+            uncached_reads += 1
         meta = get_conversation_meta(cid)
         if meta is None:
             continue
