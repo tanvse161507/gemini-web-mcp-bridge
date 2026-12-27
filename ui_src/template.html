@@ -1391,6 +1391,159 @@
       white-space: nowrap;
     }
     .host-mode-text strong { font-weight: 650; }
+    .host-mode-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      flex-shrink: 0;
+    }
+    .ctx-health-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      flex-shrink: 0;
+    }
+    .ctx-health-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 10.5px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--bg-surface);
+      color: var(--fg-muted);
+      white-space: nowrap;
+    }
+    .ctx-health-pill.ok {
+      border-color: rgba(34, 197, 94, 0.35);
+      background: var(--ok-soft);
+      color: var(--ok);
+    }
+    .ctx-health-pill.warn {
+      border-color: rgba(245, 158, 11, 0.5);
+      background: var(--warn-soft);
+      color: var(--warn);
+    }
+    .ctx-health-pill.critical {
+      border-color: rgba(239, 68, 68, 0.55);
+      background: var(--err-soft);
+      color: var(--err);
+    }
+    .btn-compact-mini {
+      height: 24px;
+      padding: 0 7px;
+      border-radius: var(--radius-sm);
+      border: 1px solid rgba(245, 158, 11, 0.5);
+      background: var(--warn-soft);
+      color: var(--warn);
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .btn-compact-mini:hover { filter: brightness(1.08); }
+    .compact-modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.58);
+      z-index: 160;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 14px;
+    }
+    .compact-modal-backdrop.open { display: flex; }
+    .compact-modal {
+      width: min(410px, 96vw);
+      background: var(--bg-float);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-lg);
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      box-shadow: 0 18px 42px rgba(0, 0, 0, 0.52);
+    }
+    .compact-modal-head {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13.5px;
+      font-weight: 650;
+      color: var(--warn);
+    }
+    .compact-modal-head.critical { color: var(--err); }
+    .compact-meter-track {
+      width: 100%;
+      height: 7px;
+      border-radius: 999px;
+      background: var(--bg-elevated);
+      overflow: hidden;
+      border: 1px solid var(--border);
+    }
+    .compact-meter-fill {
+      height: 100%;
+      border-radius: 999px;
+      transition: width 0.25s ease;
+    }
+    .compact-modal-desc {
+      margin: 0;
+      font-size: 12px;
+      line-height: 1.5;
+      color: var(--fg);
+    }
+    .compact-modal-note {
+      margin: 0;
+      font-size: 11.5px;
+      line-height: 1.45;
+      color: var(--fg-muted);
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 7px 9px;
+    }
+    .compact-modal-actions {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .btn-compact-primary {
+      height: 30px;
+      padding: 0 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--accent);
+      background: var(--accent);
+      color: #fff;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn-compact-primary:hover { filter: brightness(1.08); }
+    .btn-compact-secondary {
+      height: 30px;
+      padding: 0 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background: var(--bg-elevated);
+      color: var(--fg);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .btn-compact-secondary:hover { background: var(--bg-hover); }
+    .threshold-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--fg-muted);
+      padding: 2px 2px 0;
+    }
 
     /* History Drawer, Thread Cards & Safe 2-Click Delete Controls */
     .history-card {
@@ -1560,6 +1713,7 @@
       </div>
     </footer>
 
+    <div id="compactGuardModal" class="compact-modal-backdrop" role="dialog" aria-modal="true" aria-label="Xác nhận thu gọn ngữ cảnh"></div>
     <div id="settingsPopover" class="popover"></div>
     <div id="drawerBackdrop" class="drawer-backdrop"></div>
     <aside id="contextDrawer" class="drawer" aria-label="Context Inspector"></aside>

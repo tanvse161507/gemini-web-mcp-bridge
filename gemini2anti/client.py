@@ -126,6 +126,8 @@ DEFAULT_PANEL_PREFS: Dict[str, Any] = {
     "thinking_level": "high",
     "attach_pill": False,
     "sync_transcript": True,
+    "auto_compact_guard": True,
+    "compact_threshold_pct": 75,
 }
 
 
@@ -181,6 +183,11 @@ def load_panel_prefs() -> Dict[str, Any]:
             prefs["attach_pill"] = data["attach_pill"]
         if isinstance(data.get("sync_transcript"), bool):
             prefs["sync_transcript"] = data["sync_transcript"]
+        if isinstance(data.get("auto_compact_guard"), bool):
+            prefs["auto_compact_guard"] = data["auto_compact_guard"]
+        raw_thr = data.get("compact_threshold_pct")
+        if isinstance(raw_thr, int) and not isinstance(raw_thr, bool) and 40 <= raw_thr <= 95:
+            prefs["compact_threshold_pct"] = raw_thr
     return prefs
 
 
@@ -196,6 +203,11 @@ def save_panel_prefs(updates: Dict[str, Any]) -> Dict[str, Any]:
             prefs["attach_pill"] = updates["attach_pill"]
         if isinstance(updates.get("sync_transcript"), bool):
             prefs["sync_transcript"] = updates["sync_transcript"]
+        if isinstance(updates.get("auto_compact_guard"), bool):
+            prefs["auto_compact_guard"] = updates["auto_compact_guard"]
+        raw_thr = updates.get("compact_threshold_pct")
+        if isinstance(raw_thr, int) and not isinstance(raw_thr, bool):
+            prefs["compact_threshold_pct"] = max(40, min(95, raw_thr))
         try:
             _atomic_write_json(_PANEL_STATE_FILE, prefs)
         except Exception:

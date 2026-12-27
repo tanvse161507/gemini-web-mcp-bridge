@@ -10,15 +10,21 @@ Không ghi/sửa bất kỳ file nào của Antigravity.
 """
 
 import json
+import math
 import os
 import re
 import sqlite3
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import unquote, urlparse
 from urllib.request import url2pathname
 
 from gemini2anti import transcript_reader
+
+FULL_TRANSCRIPT_CEILING_TOKENS = 400_000
+COMPACT_TRANSCRIPT_CEILING_TOKENS = 175_000
+_CONTEXT_HEALTH_CACHE: Dict[Tuple[str, str], Tuple[int, int, Dict[str, Any]]] = {}
+_MAX_CONTEXT_HEALTH_CACHE = 64
 
 _FAMILY_LABELS = {
     "neon": "Gemini Neon",
@@ -222,3 +228,119 @@ def build_sidebar(limit: int = 40) -> Dict[str, Any]:
             loose.append(item)
 
     return {"projects": list(projects.values()), "conversations": loose}
+
+
+def read_context_health(conversation_id: str, threshold_pct: int = 75) -> Optional[Dict[str, Any]]:
+    """
+    Ước lượng mức sử dụng ngữ cảnh hiện tại của đúng phiên `conversation_id`
+    kể từ `SYSTEM:CHECKPOINT` gần nhất (dựa trên transcript_full.jsonl nếu có, fallback transcript.jsonl).
+    Đồng thời phát hiện xem lệnh `/compact` gửi qua IPC có bị hiểu thành tin nhắn thường hay không.
+    """
+    if not conversation_id or not transcript_reader.is_user_conversation(conversation_id):
+        return None
+    full_path = transcript_reader._transcript_path(conversation_id, full=True)
+    compact_path = transcript_reader._transcript_path(conversation_id, full=False)
+    if full_path is not None and full_path.is_file():
+        target_path = full_path
+        ceiling = FULL_TRANSCRIPT_CEILING_TOKENS
+    elif compact_path is not None and compact_path.is_file():
+        target_path = compact_path
+        ceiling = COMPACT_TRANSCRIPT_CEILING_TOKENS
+    else:
+        return None
+
+    try:
+        st = target_path.stat()
+    except OSError:
+        return None
+
+    cache_key = (conversation_id, str(target_path))
+    cached = _CONTEXT_HEALTH_CACHE.get(cache_key)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        raw = dict(cached[2])
+    else:
+        checkpoint_count = 0
+        last_checkpoint_step = -1
+        latest_step_index = -1
+        active_chars = 0
+        active_steps = 0
+        pending_slash_step = -1
+        slash_literal_step = -1
+        last_source = ""
+        last_type = ""
+        try:
+            with target_path.open("r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if not line.strip():
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    last_source = str(obj.get("source") or "")
+                    last_type = str(obj.get("type") or "")
+                    step_val = obj.get("step_index")
+                    if isinstance(step_val, int):
+                        latest_step_index = step_val
+                    if last_source == "SYSTEM" and last_type == "CHECKPOINT":
+                        checkpoint_count += 1
+                        last_checkpoint_step = latest_step_index
+                        active_chars = 0
+                        active_steps = 0
+                        pending_slash_step = -1
+                        slash_literal_step = -1
+                        continue
+                    active_steps += 1
+                    active_chars += len(line)
+                    if last_source == "USER_EXPLICIT" and last_type == "USER_INPUT":
+                        user_txt = transcript_reader._extract_user_text(str(obj.get("content") or ""))
+                        if user_txt.strip().lower() == "/compact":
+                            pending_slash_step = latest_step_index
+                    elif (
+                        pending_slash_step >= 0
+                        and last_source == "MODEL"
+                        and last_type == "PLANNER_RESPONSE"
+                    ):
+                        slash_literal_step = pending_slash_step
+                        pending_slash_step = -1
+        except OSError:
+            return None
+
+        raw = {
+            "active_chars": active_chars,
+            "active_steps": active_steps,
+            "checkpoint_count": checkpoint_count,
+            "last_checkpoint_step": last_checkpoint_step,
+            "latest_step_index": latest_step_index,
+            "last_source": last_source,
+            "last_type": last_type,
+            "slash_literal_step": slash_literal_step,
+            "ceiling_tokens": ceiling,
+        }
+        if len(_CONTEXT_HEALTH_CACHE) >= _MAX_CONTEXT_HEALTH_CACHE:
+            _CONTEXT_HEALTH_CACHE.pop(next(iter(_CONTEXT_HEALTH_CACHE)), None)
+        _CONTEXT_HEALTH_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, dict(raw))
+
+    thr = max(40, min(95, int(threshold_pct or 75)))
+    estimated_tokens = int(math.ceil(raw["active_chars"] / 4.0))
+    usage_pct = min(100.0, round((estimated_tokens * 100.0) / float(raw["ceiling_tokens"]), 1))
+    near_limit = bool(usage_pct >= thr)
+    level = "critical" if usage_pct >= 88.0 else ("warn" if near_limit else "ok")
+    return {
+        "conversation_id": conversation_id,
+        "usage_pct": usage_pct,
+        "estimated_tokens": estimated_tokens,
+        "ceiling_tokens": raw["ceiling_tokens"],
+        "active_steps": raw["active_steps"],
+        "checkpoint_count": raw["checkpoint_count"],
+        "last_checkpoint_step": raw["last_checkpoint_step"],
+        "latest_step_index": raw["latest_step_index"],
+        "threshold_pct": thr,
+        "near_limit": near_limit,
+        "level": level,
+        "last_source": raw["last_source"],
+        "last_type": raw["last_type"],
+        "slash_literal_step": raw["slash_literal_step"],
+    }

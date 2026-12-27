@@ -69,7 +69,13 @@ const state = {
     thinking_level: "high",
     attach_pill: false,
     sync_transcript: true,
+    auto_compact_guard: true,
+    compact_threshold_pct: 75,
   },
+  contextHealth: null,
+  snoozedCheckpointCount: -1,
+  compactModal: null,
+  compactPollTimer: null,
   pinnedConversationId: "",
   pinSource: "",
   lastHostCid: "",
@@ -490,6 +496,11 @@ function applyPayload(payload, { fromPinnedFetch = false } = {}) {
   if (Array.isArray(payload.chat_threads)) {
     state.chatThreads = payload.chat_threads;
   }
+  if (payload.context_health && typeof payload.context_health === "object") {
+    state.contextHealth = payload.context_health;
+  } else if (payload.active_conversation === null) {
+    state.contextHealth = null;
+  }
 
   const hasWeekly = typeof state.usageSummary?.weekly?.left_pct === "number";
   if (hasWeekly) {
@@ -714,6 +725,11 @@ function applyDirectChatPayload(payload) {
   if (Array.isArray(payload.chat_threads)) {
     state.chatThreads = payload.chat_threads;
   }
+  if (payload.context_health && typeof payload.context_health === "object") {
+    state.contextHealth = payload.context_health;
+  } else if (payload.active_conversation === null) {
+    state.contextHealth = null;
+  }
   if (Array.isArray(payload.chat_history)) {
     state.messages = payload.chat_history;
   } else {
@@ -733,6 +749,8 @@ async function savePrefs(partial, updatePillIfActive = true) {
         thinking_level: next.thinking_level,
         attach_pill: Boolean(next.attach_pill),
         sync_transcript: Boolean(state.syncTranscript),
+        auto_compact_guard: Boolean(next.auto_compact_guard),
+        compact_threshold_pct: Number(next.compact_threshold_pct || 75),
       },
       20000
     );
@@ -772,6 +790,9 @@ async function selectTabConversation(cid, pinSource = "manual", silent = false) 
       }
 
       if (state.syncTranscript && payload.active_conversation?.id) {
+        if (state.pinnedConversationId !== payload.active_conversation.id) {
+          state.snoozedCheckpointCount = -1;
+        }
         state.pinnedConversationId = payload.active_conversation.id;
         state.pinSource = pinSource;
         state.activeConversation = payload.active_conversation;
@@ -809,6 +830,9 @@ async function selectTabConversation(cid, pinSource = "manual", silent = false) 
       if (Array.isArray(payload.chat_threads)) {
         state.chatThreads = payload.chat_threads;
       }
+      if ("context_health" in payload) {
+        state.contextHealth = payload.context_health || null;
+      }
       render();
       scrollChatToBottom();
       if (payload.active_job?.job_id && payload.active_job.status === "running" && !state.busyChat) {
@@ -836,10 +860,19 @@ async function syncHost() {
     if (!payload?.ok) return;
     const prevSidebar = JSON.stringify(state.sidebar);
     const prevDegraded = state.degradedModels.join(",");
+    const prevHealthKey = state.contextHealth
+      ? `${state.contextHealth.usage_pct}|${state.contextHealth.checkpoint_count}|${state.contextHealth.level}`
+      : "";
     state.sidebar = payload.sidebar || { projects: [], conversations: [] };
     if (Array.isArray(payload.degraded_models)) {
       state.degradedModels = payload.degraded_models;
     }
+    if ("context_health" in payload) {
+      state.contextHealth = payload.context_health || null;
+    }
+    const nextHealthKey = state.contextHealth
+      ? `${state.contextHealth.usage_pct}|${state.contextHealth.checkpoint_count}|${state.contextHealth.level}`
+      : "";
     const hm = payload.host_mode || null;
     const degradedKey = state.degradedModels.join(",");
     const key = hm ? `${state.pinnedConversationId}|${hm.raw_model}|${hm.step_index}|${degradedKey}` : "";
@@ -855,7 +888,12 @@ async function syncHost() {
         await savePrefs({ selected_model: wantModel, thinking_level: wantThinking }, true);
       }
     }
-    if (modeChanged || prevDegraded !== degradedKey || prevSidebar !== JSON.stringify(state.sidebar)) {
+    if (
+      modeChanged ||
+      prevDegraded !== degradedKey ||
+      prevHealthKey !== nextHealthKey ||
+      prevSidebar !== JSON.stringify(state.sidebar)
+    ) {
       renderHostModeBar();
       renderComposerToolbar();
       if (state.drawerOpen) renderDrawer();
@@ -1155,6 +1193,254 @@ async function retryFromAssistantMessage(assistantIdx) {
   }
 }
 
+function stopCompactPolling() {
+  if (state.compactPollTimer) {
+    clearTimeout(state.compactPollTimer);
+    state.compactPollTimer = null;
+  }
+}
+
+async function fetchFreshContextHealth() {
+  if (!state.syncTranscript || !state.pinnedConversationId) return null;
+  try {
+    const res = await callTool(
+      "app_check_context_health",
+      { conversation_id: state.pinnedConversationId },
+      12000
+    );
+    const p = parseStructured(res);
+    if (p?.ok) {
+      state.contextHealth = p.context_health || null;
+      if (p.prefs && typeof p.prefs === "object") {
+        state.prefs = { ...state.prefs, ...p.prefs };
+      }
+      return state.contextHealth;
+    }
+  } catch {}
+  return null;
+}
+
+function openCompactConfirmation(actionSpec, health) {
+  stopCompactPolling();
+  state.compactModal = {
+    mode: "confirm",
+    actionSpec: actionSpec || null,
+    health: health || state.contextHealth,
+    baselineCheckpoints: Number(health?.checkpoint_count || 0),
+    baselineTokens: Number(health?.estimated_tokens || 0),
+    baselineStep: Number(health?.latest_step_index ?? -1),
+    startedAt: 0,
+    clipboardFallbackShown: false,
+    statusText: "",
+  };
+  renderCompactModal();
+}
+
+function closeCompactModal() {
+  stopCompactPolling();
+  state.compactModal = null;
+  renderCompactModal();
+}
+
+async function runQueuedCompactAction(actionSpec) {
+  if (!actionSpec) return;
+  if (actionSpec.kind === "direct_chat") {
+    if (actionSpec.clearComposer) {
+      const input = el("promptInput");
+      if (input) {
+        input.value = "";
+        autoGrow(input);
+      }
+      state.pendingAttachments = [];
+    }
+    await sendDirectChat({
+      text: actionSpec.text,
+      attachments: actionSpec.attachments || [],
+      skipCompactGate: true,
+    });
+  } else if (actionSpec.kind === "send_agent") {
+    await sendTaskToAgent({
+      text: actionSpec.text,
+      clearComposer: actionSpec.clearComposer,
+      skipCompactGate: true,
+    });
+  } else if (actionSpec.kind === "forward_agent") {
+    await forwardReplyToAgent(actionSpec.replyText, { skipCompactGate: true });
+  }
+}
+
+async function maybeGateWithCompact(actionSpec) {
+  if (!state.syncTranscript || !state.pinnedConversationId) return false;
+  if (state.prefs.auto_compact_guard === false) return false;
+  if (actionSpec?.skipCompactGate) return false;
+  const ch = await fetchFreshContextHealth();
+  if (!ch || !ch.near_limit) return false;
+  if (state.snoozedCheckpointCount === ch.checkpoint_count) return false;
+  openCompactConfirmation(actionSpec, ch);
+  return true;
+}
+
+function scheduleCompactPoll() {
+  stopCompactPolling();
+  state.compactPollTimer = setTimeout(async () => {
+    const modal = state.compactModal;
+    if (!modal || modal.mode !== "waiting") return;
+    const fresh = await fetchFreshContextHealth();
+    if (!state.compactModal || state.compactModal.mode !== "waiting") return;
+    if (fresh) {
+      modal.health = fresh;
+      const compacted =
+        fresh.checkpoint_count > modal.baselineCheckpoints ||
+        (modal.baselineTokens > 40000 && fresh.estimated_tokens < modal.baselineTokens * 0.55);
+      if (compacted) {
+        const pendingAction = modal.actionSpec;
+        state.snoozedCheckpointCount = -1;
+        closeCompactModal();
+        renderHostModeBar();
+        showToast("Antigravity đã thu gọn ngữ cảnh (/compact) xong!");
+        if (pendingAction) {
+          await runQueuedCompactAction(pendingAction);
+        }
+        return;
+      }
+      if (
+        !modal.clipboardFallbackShown &&
+        fresh.slash_literal_step > modal.baselineStep &&
+        fresh.slash_literal_step >= 0
+      ) {
+        modal.clipboardFallbackShown = true;
+        await copyTextSafe("/compact", null, "Đã chép /compact vào Clipboard");
+        modal.statusText =
+          "Antigravity nhận /compact dạng tin nhắn thường — đã chép sẵn /compact vào Clipboard. Hãy nhấn Ctrl+V rồi Enter ở ô chat chính, bảng sẽ tự tiếp tục ngay khi nén xong.";
+      }
+    }
+    renderCompactModal();
+    renderHostModeBar();
+    scheduleCompactPoll();
+  }, 1500);
+}
+
+async function executeConfirmedCompact() {
+  const modal = state.compactModal;
+  if (!modal) return;
+  const ch = (await fetchFreshContextHealth()) || modal.health || state.contextHealth;
+  modal.mode = "waiting";
+  modal.health = ch;
+  modal.baselineCheckpoints = Number(ch?.checkpoint_count || 0);
+  modal.baselineTokens = Number(ch?.estimated_tokens || 0);
+  modal.baselineStep = Number(ch?.latest_step_index ?? -1);
+  modal.startedAt = Date.now();
+  modal.clipboardFallbackShown = false;
+  modal.statusText = "Đang gửi lệnh /compact và chờ Antigravity tạo checkpoint thu gọn ngữ cảnh...";
+  renderCompactModal();
+
+  let sentViaHost = false;
+  if (state.hostCaps?.message) {
+    try {
+      const res = await app.sendMessage({
+        role: "user",
+        content: [{ type: "text", text: "/compact" }],
+      });
+      if (!res?.isError) {
+        sentViaHost = true;
+      }
+    } catch {}
+  }
+
+  if (!sentViaHost) {
+    modal.clipboardFallbackShown = true;
+    await copyTextSafe("/compact", null, "Đã chép /compact vào Clipboard");
+    modal.statusText =
+      "Không gửi tự động được lệnh /compact — đã chép sẵn /compact vào Clipboard. Hãy nhấn Ctrl+V + Enter ở ô chat Antigravity, bảng sẽ tự nhận biết khi nén xong và xử lý tiếp.";
+    renderCompactModal();
+  }
+  scheduleCompactPoll();
+}
+
+function renderCompactModal() {
+  const wrap = el("compactGuardModal");
+  if (!wrap) return;
+  const modal = state.compactModal;
+  if (!modal) {
+    wrap.className = "compact-modal-backdrop";
+    wrap.innerHTML = "";
+    return;
+  }
+  const ch = modal.health || state.contextHealth || {};
+  const pct = Math.min(100, Math.max(0, Number(ch.usage_pct || 0)));
+  const estK = Math.round(Number(ch.estimated_tokens || 0) / 1000);
+  const ceilK = Math.round(Number(ch.ceiling_tokens || 400000) / 1000);
+  const isCrit = ch.level === "critical";
+  const barColor = isCrit ? "#ef4444" : "#f59e0b";
+  const hasAction = Boolean(modal.actionSpec);
+
+  wrap.className = "compact-modal-backdrop open";
+  if (modal.mode === "confirm") {
+    wrap.innerHTML = `
+      <div class="compact-modal">
+        <div class="compact-modal-head ${isCrit ? "critical" : ""}">
+          ${ICON_ALERT}
+          <span>Sắp đầy ngữ cảnh Antigravity (${escapeHtml(String(Math.round(pct)))}%)</span>
+        </div>
+        <div class="compact-meter-track">
+          <div class="compact-meter-fill" style="width:${pct}%;background:${barColor}"></div>
+        </div>
+        <p class="compact-modal-desc">
+          Phiên hiện tại đã dùng khoảng <strong>~${escapeHtml(String(estK))}k / ${escapeHtml(String(ceilK))}k tokens</strong>
+          (${escapeHtml(String(ch.active_steps || 0))} bước kể từ lần nén trước), vượt ngưỡng nhắc <strong>${escapeHtml(String(ch.threshold_pct || state.prefs.compact_threshold_pct || 75))}%</strong>.
+        </p>
+        <p class="compact-modal-note">
+          Bạn có xác nhận để gửi lệnh <strong>/compact</strong> cho Antigravity thu gọn ngữ cảnh trước${hasAction ? " rồi <strong>tự động xử lý tiếp</strong> yêu cầu vừa nhập" : ""} không?
+        </p>
+        <div class="compact-modal-actions">
+          <button type="button" id="btnCancelCompactModal" class="btn-compact-secondary">Hủy</button>
+          ${hasAction ? `<button type="button" id="btnSkipCompactOnce" class="btn-compact-secondary">Bỏ qua lần này</button>` : ""}
+          <button type="button" id="btnConfirmCompactRun" class="btn-compact-primary">${hasAction ? "Xác nhận /compact rồi gửi tiếp" : "Xác nhận gửi /compact"}</button>
+        </div>
+      </div>
+    `;
+    el("btnCancelCompactModal").onclick = () => closeCompactModal();
+    el("btnConfirmCompactRun").onclick = () => executeConfirmedCompact();
+    const btnSkip = el("btnSkipCompactOnce");
+    if (btnSkip) {
+      btnSkip.onclick = async () => {
+        const pendingAction = modal.actionSpec;
+        state.snoozedCheckpointCount = Number(ch.checkpoint_count ?? 0);
+        closeCompactModal();
+        await runQueuedCompactAction(pendingAction);
+      };
+    }
+  } else {
+    const waitSec = modal.startedAt ? Math.max(0, Math.floor((Date.now() - modal.startedAt) / 1000)) : 0;
+    wrap.innerHTML = `
+      <div class="compact-modal">
+        <div class="compact-modal-head">
+          <span class="spin-spark">${ICON_SPARK}</span>
+          <span>Đang chờ Antigravity /compact (${escapeHtml(String(waitSec))}s)</span>
+        </div>
+        <div class="compact-meter-track">
+          <div class="compact-meter-fill" style="width:${pct}%;background:${barColor}"></div>
+        </div>
+        <p class="compact-modal-note">${escapeHtml(modal.statusText || "Đang chờ Antigravity thu gọn ngữ cảnh...")}</p>
+        <div class="compact-modal-actions">
+          <button type="button" id="btnCancelCompactModal" class="btn-compact-secondary">Hủy chờ</button>
+          ${hasAction ? `<button type="button" id="btnRunNowWithoutWait" class="btn-compact-primary">Chạy yêu cầu ngay</button>` : ""}
+        </div>
+      </div>
+    `;
+    el("btnCancelCompactModal").onclick = () => closeCompactModal();
+    const btnRunNow = el("btnRunNowWithoutWait");
+    if (btnRunNow) {
+      btnRunNow.onclick = async () => {
+        const pendingAction = modal.actionSpec;
+        state.snoozedCheckpointCount = Number(ch.checkpoint_count ?? 0);
+        closeCompactModal();
+        await runQueuedCompactAction(pendingAction);
+      };
+    }
+  }
+}
+
 async function sendDirectChat(overridePayload = null) {
   const input = el("promptInput");
   if (state.busyChat) return;
@@ -1167,6 +1453,15 @@ async function sendDirectChat(overridePayload = null) {
   const rawAttachments = isOverride
     ? (Array.isArray(overridePayload.attachments) ? overridePayload.attachments : [])
     : state.pendingAttachments;
+  if (!overridePayload?.skipCompactGate) {
+    const gated = await maybeGateWithCompact({
+      kind: "direct_chat",
+      text,
+      attachments: rawAttachments.map((a) => ({ ...a })),
+      clearComposer: !isOverride,
+    });
+    if (gated) return;
+  }
   const attachmentsPayload = rawAttachments.map((a) => ({
     kind: a.kind,
     target: a.target,
@@ -1293,14 +1588,24 @@ async function sendDirectChat(overridePayload = null) {
   }
 }
 
-async function sendTaskToAgent() {
+async function sendTaskToAgent(overrideOpts = null) {
   const input = el("promptInput");
-  if (!input) return;
-  const text = input.value.trim();
+  const isOverride = Boolean(overrideOpts && typeof overrideOpts.text === "string");
+  if (!isOverride && !input) return;
+  const text = isOverride ? overrideOpts.text.trim() : input.value.trim();
   if (!text) {
     showToast("Nhập yêu cầu trước khi giao Agent", true);
     return;
   }
+  if (!overrideOpts?.skipCompactGate) {
+    const gated = await maybeGateWithCompact({
+      kind: "send_agent",
+      text,
+      clearComposer: !isOverride,
+    });
+    if (gated) return;
+  }
+  const shouldClear = isOverride ? Boolean(overrideOpts.clearComposer) : true;
   const m = modelMeta(state.prefs.selected_model);
   const e = effortMeta(state.prefs.thinking_level);
   const cidNote = state.pinnedConversationId
@@ -1319,8 +1624,10 @@ async function sendTaskToAgent() {
     if (res?.isError) {
       showToast("Host từ chối gửi tin nhắn vào cuộc trò chuyện", true);
     } else {
-      input.value = "";
-      autoGrow(input);
+      if (shouldClear && input) {
+        input.value = "";
+        autoGrow(input);
+      }
       showToast("Đã gửi yêu cầu sang Agent Antigravity");
     }
   } catch (err) {
@@ -1328,8 +1635,15 @@ async function sendTaskToAgent() {
   }
 }
 
-async function forwardReplyToAgent(replyText) {
+async function forwardReplyToAgent(replyText, overrideOpts = null) {
   if (!state.hostCaps?.message) return;
+  if (!overrideOpts?.skipCompactGate) {
+    const gated = await maybeGateWithCompact({
+      kind: "forward_agent",
+      replyText,
+    });
+    if (gated) return;
+  }
   try {
     const res = await app.sendMessage({
       role: "user",
@@ -2532,6 +2846,8 @@ function renderSettingsPopover() {
   const canPill = Boolean(state.hostCaps?.updateModelContext);
   const pillOn = Boolean(state.prefs.attach_pill);
   const syncOn = Boolean(state.syncTranscript);
+  const guardOn = state.prefs.auto_compact_guard !== false;
+  const guardThr = Number(state.prefs.compact_threshold_pct || 75);
 
   pop.className = "popover open";
   pop.innerHTML = `
@@ -2551,6 +2867,19 @@ function renderSettingsPopover() {
       <span>Đọc ngữ cảnh phiên hiện tại</span>
       <span class="setting-state">${syncOn ? "BẬT" : "TẮT"}</span>
     </button>
+    <button type="button" id="btnToggleCompactGuard" class="setting-row ${guardOn ? "on" : ""}">
+      <span>Tự nhắc /compact khi sắp đầy ngữ cảnh</span>
+      <span class="setting-state">${guardOn ? "BẬT" : "TẮT"}</span>
+    </button>
+    <div class="threshold-row">
+      <span>Ngưỡng nhắc /compact</span>
+      <select id="selectCompactThreshold" class="toolbar-select">
+        <option value="60" ${guardThr === 60 ? "selected" : ""}>60%</option>
+        <option value="70" ${guardThr === 70 ? "selected" : ""}>70%</option>
+        <option value="75" ${guardThr === 75 ? "selected" : ""}>75% (Khuyên dùng)</option>
+        <option value="85" ${guardThr === 85 ? "selected" : ""}>85%</option>
+      </select>
+    </div>
     ${
       canPill
         ? `<button type="button" id="btnTogglePillPref" class="setting-row ${pillOn ? "on" : ""}">
@@ -2563,6 +2892,18 @@ function renderSettingsPopover() {
 
   pop.onclick = (ev) => ev.stopPropagation();
   el("btnPopRefresh").onclick = () => refreshStatus(true);
+  el("btnToggleCompactGuard").onclick = async () => {
+    const nextOn = state.prefs.auto_compact_guard === false;
+    await savePrefs({ auto_compact_guard: nextOn }, false);
+    showToast(nextOn ? "Đã bật nhắc /compact trước khi đầy ngữ cảnh" : "Đã tắt nhắc /compact");
+  };
+  el("selectCompactThreshold").onchange = async (ev) => {
+    const val = Number(ev.target.value) || 75;
+    await savePrefs({ compact_threshold_pct: val }, false);
+    await fetchFreshContextHealth();
+    renderHostModeBar();
+    showToast(`Đã đặt ngưỡng nhắc /compact: ${val}%`);
+  };
   el("btnToggleSyncPref").onclick = async () => {
     state.syncTranscript = !state.syncTranscript;
     await saveViewPin();
@@ -2897,33 +3238,63 @@ function renderHostModeBar() {
   const bar = el("hostModeBar");
   if (!bar) return;
   const hm = state.hostMode;
-  if (!state.syncTranscript || !state.pinnedConversationId || !hm) {
+  const ch = state.contextHealth;
+  if (!state.syncTranscript || !state.pinnedConversationId || (!hm && !ch)) {
     bar.style.display = "none";
     bar.innerHTML = "";
     return;
   }
-  const effort = hm.effort_label ? ` · ${hm.effort_label}` : "";
-  const isDegraded =
-    Boolean(hm.upstream_degraded) || state.degradedModels.includes(hm.panel_model);
-  const target = !hm.mapped
-    ? `Tự động · ${effortMeta(hm.panel_thinking).label} (không có model tương đương)`
-    : isDegraded
-      ? `Tự động · ${effortMeta(hm.panel_thinking).label} (${modelMeta(hm.panel_model).short} đang nghẽn upstream)`
-      : `${modelMeta(hm.panel_model).name} · ${effortMeta(hm.panel_thinking).label}`;
+  const leftHtml = hm
+    ? (() => {
+        const effort = hm.effort_label ? ` · ${hm.effort_label}` : "";
+        const isDegraded =
+          Boolean(hm.upstream_degraded) || state.degradedModels.includes(hm.panel_model);
+        const target = !hm.mapped
+          ? `Tự động · ${effortMeta(hm.panel_thinking).label} (không có model tương đương)`
+          : isDegraded
+            ? `Tự động · ${effortMeta(hm.panel_thinking).label} (${modelMeta(hm.panel_model).short} đang nghẽn upstream)`
+            : `${modelMeta(hm.panel_model).name} · ${effortMeta(hm.panel_thinking).label}`;
+        return `<span class="host-mode-text" title="${escapeHtml(hm.raw_model)}">${ICON_LINK}<span>Antigravity: <strong>${escapeHtml(hm.label)}${escapeHtml(effort)}</strong> → Gemini Web: <strong>${escapeHtml(target)}</strong></span></span>`;
+      })()
+    : `<span class="host-mode-text">${ICON_LINK}<span>Phiên đang ghim</span></span>`;
+
+  const healthHtml = ch
+    ? (() => {
+        const lvl = ch.level === "critical" ? "critical" : ch.level === "warn" ? "warn" : "ok";
+        const pctRound = Math.round(Number(ch.usage_pct || 0));
+        const estK = Math.round(Number(ch.estimated_tokens || 0) / 1000);
+        const ceilK = Math.round(Number(ch.ceiling_tokens || 400000) / 1000);
+        const compactBtn = ch.near_limit
+          ? `<button type="button" id="btnTriggerCompactBar" class="btn-compact-mini" title="Xác nhận gửi /compact để Antigravity thu gọn ngữ cảnh">Thu gọn /compact</button>`
+          : "";
+        return `<span class="ctx-health-group"><span class="ctx-health-pill ${lvl}" title="Ước lượng ngữ cảnh kể từ checkpoint gần nhất: ~${estK}k / ${ceilK}k tokens (${ch.active_steps} bước)">Ngữ cảnh AGY: ${pctRound}%</span>${compactBtn}</span>`;
+      })()
+    : "";
+
   const on = state.mirrorMode;
   bar.style.display = "flex";
   bar.innerHTML = `
-    <span class="host-mode-text" title="${escapeHtml(hm.raw_model)}">${ICON_LINK}<span>Antigravity: <strong>${escapeHtml(hm.label)}${escapeHtml(effort)}</strong> → Gemini Web: <strong>${escapeHtml(target)}</strong></span></span>
-    <button type="button" id="btnMirrorToggle" class="top-btn ${on ? "active" : ""}" title="Tự động đổi model/thinking của Gemini Web theo Antigravity">${on ? "Đồng bộ: BẬT" : "Đồng bộ: TẮT"}</button>
+    ${leftHtml}
+    <div class="host-mode-actions">
+      ${healthHtml}
+      ${hm ? `<button type="button" id="btnMirrorToggle" class="top-btn ${on ? "active" : ""}" title="Tự động đổi model/thinking của Gemini Web theo Antigravity">${on ? "Đồng bộ: BẬT" : "Đồng bộ: TẮT"}</button>` : ""}
+    </div>
   `;
-  el("btnMirrorToggle").onclick = async () => {
-    state.mirrorMode = !state.mirrorMode;
-    if (state.mirrorMode) {
-      state.lastMirrorKey = "";
-      await syncHost();
-    }
-    renderHostModeBar();
-  };
+  const btnMirror = el("btnMirrorToggle");
+  if (btnMirror) {
+    btnMirror.onclick = async () => {
+      state.mirrorMode = !state.mirrorMode;
+      if (state.mirrorMode) {
+        state.lastMirrorKey = "";
+        await syncHost();
+      }
+      renderHostModeBar();
+    };
+  }
+  const btnCompact = el("btnTriggerCompactBar");
+  if (btnCompact) {
+    btnCompact.onclick = () => openCompactConfirmation(null, ch);
+  }
 }
 
 function renderHistoryDrawer() {
@@ -3196,6 +3567,7 @@ function render() {
   renderSettingsPopover();
   renderDrawer();
   renderHistoryDrawer();
+  renderCompactModal();
 }
 
 function bindEvents() {

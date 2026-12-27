@@ -367,6 +367,15 @@ def _safe_status_payload_from_ctx_state(
         if isinstance(status.get("degraded_models"), list)
         else bridge.list_degraded_models()
     )
+    ac = ctx_state.get("active_conversation")
+    context_health = (
+        host_sync.read_context_health(
+            ac["id"],
+            threshold_pct=int(prefs.get("compact_threshold_pct", 75)),
+        )
+        if isinstance(ac, dict) and ac.get("id")
+        else None
+    )
     payload: Dict[str, Any] = {
         "status": status.get("status", "connected"),
         "auth_source": status.get("auth_source", ""),
@@ -377,7 +386,7 @@ def _safe_status_payload_from_ctx_state(
         "usage_summary": usage_summary,
         "prefs": prefs,
         "recent_conversations": ctx_state["recent_conversations"],
-        "active_conversation": ctx_state["active_conversation"],
+        "active_conversation": ac,
         "pin_status": ctx_state["pin_status"],
         "pin_source": ctx_state["pin_source"],
         "ambiguous_candidates": ctx_state["ambiguous_candidates"],
@@ -388,6 +397,7 @@ def _safe_status_payload_from_ctx_state(
         "chat_threads": (ctx_state.get("thread_state") or {}).get("threads") or [],
         "host_conversation_id": host_conversation_id,
         "degraded_models": degraded,
+        "context_health": context_health,
         "active_job": _get_active_job_for_conv(ctx_state.get("conv_key") or ""),
         "updated_at": "Vừa cập nhật",
     }
@@ -549,19 +559,31 @@ async def app_select_conversation(
         ctx=ctx,
     )
     has_err = bool(ctx_state.get("error"))
+    prefs = load_panel_prefs()
+    ac = ctx_state.get("active_conversation")
+    context_health = (
+        await asyncio.to_thread(
+            host_sync.read_context_health,
+            ac["id"],
+            int(prefs.get("compact_threshold_pct", 75)),
+        )
+        if isinstance(ac, dict) and ac.get("id")
+        else None
+    )
     payload: Dict[str, Any] = {
         "ok": not has_err,
         "pin_status": ctx_state["pin_status"],
         "pin_source": ctx_state["pin_source"],
         "ambiguous_candidates": ctx_state["ambiguous_candidates"],
         "recent_conversations": ctx_state["recent_conversations"],
-        "active_conversation": ctx_state["active_conversation"],
+        "active_conversation": ac,
         "session_context": ctx_state["session_context"],
         "chat_history": ctx_state["chat_history"],
         "active_thread_id": (ctx_state.get("thread_state") or {}).get("active_thread_id", ""),
         "is_new_empty": bool((ctx_state.get("thread_state") or {}).get("is_new_empty", True)),
         "chat_threads": (ctx_state.get("thread_state") or {}).get("threads") or [],
         "degraded_models": bridge.list_degraded_models(),
+        "context_health": context_health,
         "active_job": _get_active_job_for_conv(ctx_state.get("conv_key") or ""),
     }
     if has_err:
@@ -577,11 +599,19 @@ async def app_select_conversation(
 async def app_sync_host(conversation_id: str = "") -> mcp_types.CallToolResult:
     """App-only: đọc chế độ (model/thinking) Antigravity đang dùng ở đúng phiên + cây Projects/Conversations (chỉ-đọc)."""
     cid = (conversation_id or "").strip()
+    prefs = load_panel_prefs()
     host_mode = None
+    context_health = None
     if cid and cid.lower() not in ("auto", "unpinned", "none", "off"):
         res = resolve_conversation_id_strict(cid)
         if res["status"] == "pinned" and res["conversation_id"]:
-            host_mode = await asyncio.to_thread(host_sync.read_host_mode, res["conversation_id"])
+            pinned_id = res["conversation_id"]
+            host_mode = await asyncio.to_thread(host_sync.read_host_mode, pinned_id)
+            context_health = await asyncio.to_thread(
+                host_sync.read_context_health,
+                pinned_id,
+                int(prefs.get("compact_threshold_pct", 75)),
+            )
     degraded = bridge.list_degraded_models()
     if isinstance(host_mode, dict):
         pm = host_mode.get("panel_model") or "auto"
@@ -594,9 +624,40 @@ async def app_sync_host(conversation_id: str = "") -> mcp_types.CallToolResult:
         structured_content={
             "ok": True,
             "host_mode": host_mode,
+            "context_health": context_health,
             "sidebar": sidebar,
             "degraded_models": degraded,
         },
+    )
+
+
+@mcp.tool(name="app_check_context_health", meta=APP_ONLY_META)
+async def app_check_context_health(conversation_id: str = "") -> mcp_types.CallToolResult:
+    """App-only: đo mức sử dụng ngữ cảnh kể từ CHECKPOINT gần nhất của đúng phiên `conversation_id`."""
+    prefs = load_panel_prefs()
+    cid = (conversation_id or "").strip()
+    if not cid or cid.lower() in ("auto", "unpinned", "none", "off"):
+        return mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text="Unpinned conversation")],
+            structured_content={"ok": False, "error": "Chưa ghim phiên Antigravity.", "context_health": None},
+            is_error=True,
+        )
+    res = resolve_conversation_id_strict(cid)
+    if res["status"] != "pinned" or not res["conversation_id"]:
+        err = res.get("error") or "Phiên hội thoại không tồn tại hoặc mơ hồ."
+        return mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text=err)],
+            structured_content={"ok": False, "error": err, "context_health": None},
+            is_error=True,
+        )
+    health = await asyncio.to_thread(
+        host_sync.read_context_health,
+        res["conversation_id"],
+        int(prefs.get("compact_threshold_pct", 75)),
+    )
+    return mcp_types.CallToolResult(
+        content=[mcp_types.TextContent(type="text", text="Context health checked")],
+        structured_content={"ok": True, "context_health": health, "prefs": prefs},
     )
 
 
@@ -843,8 +904,10 @@ async def app_save_prefs(
     thinking_level: str = "high",
     attach_pill: bool = False,
     sync_transcript: Optional[bool] = None,
+    auto_compact_guard: Optional[bool] = None,
+    compact_threshold_pct: Optional[int] = None,
 ) -> mcp_types.CallToolResult:
-    """App-only: lưu tùy chọn model, thinking effort, trạng thái pill (KHÔNG ghi đè conversation_id của các tab khác)."""
+    """App-only: lưu tùy chọn model, thinking effort, trạng thái pill và auto-compact guard (KHÔNG ghi đè conversation_id của các tab khác)."""
     updates: Dict[str, Any] = {
         "selected_model": selected_model,
         "thinking_level": thinking_level,
@@ -852,6 +915,10 @@ async def app_save_prefs(
     }
     if sync_transcript is not None:
         updates["sync_transcript"] = bool(sync_transcript)
+    if auto_compact_guard is not None:
+        updates["auto_compact_guard"] = bool(auto_compact_guard)
+    if compact_threshold_pct is not None:
+        updates["compact_threshold_pct"] = int(compact_threshold_pct)
     prefs = save_panel_prefs(updates)
     return mcp_types.CallToolResult(
         content=[mcp_types.TextContent(type="text", text="Saved preferences")],

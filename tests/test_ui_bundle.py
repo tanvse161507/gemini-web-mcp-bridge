@@ -115,6 +115,15 @@ class TestUiBundle(unittest.TestCase):
             "btnClearAllHistory",
             "data-open-thread",
             "data-del-thread",
+            "app_check_context_health",
+            "compactGuardModal",
+            "btnConfirmCompactRun",
+            "btnSkipCompactOnce",
+            "auto_compact_guard",
+            "compact_threshold_pct",
+            "btnTriggerCompactBar",
+            "btnToggleCompactGuard",
+            "selectCompactThreshold",
         ):
             with self.subTest(hook=hook):
                 self.assertIn(hook, self.html)

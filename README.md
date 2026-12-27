@@ -20,6 +20,7 @@ Cầu nối mã nguồn mở (**MCP Server + Giao diện Panel bản địa**) k
 - **Web-native chat controls:** Per-message **Undo (`↶`)**, **Inline Edit & Resend (`✎`)**, **Retry (`↻`)** with exact `ChatSession` checkpoint rollback, **`+ New`** thread archiving, and a **History Drawer** with local multi-thread + remote `gemini.google.com/app` read/delete sync.
 - **Zero-secret onboarding:** Run `python scripts/doctor.py` to check Python, dependencies, UI bundle CSP, and cookie readiness without printing any secret.
 - **Built-in OpenAI-Compatible 0-Token Bridge (`v0.2.0+`):** Automatically serves `http://127.0.0.1:8781/v1` (`/health`, `/v1/models`, `/v1/chat/completions` with streaming thinking deltas & tool calls) alongside the MCP server — or standalone via `python -m gemini2anti.openai_server` — so [`antigravity-add-model`](https://github.com/tanvse161507/antigravity-add-model) (`v2.3.0+`) can pick Gemini Web models directly inside Antigravity's native model picker with zero API fees! (Set `GEMINI_WEB_OPENAI_BRIDGE=0` to disable auto-start, or `GEMINI_WEB_OPENAI_TOKEN` to require bearer auth.)
+- **Confirm-First Auto-`/compact` Context Threshold Guard (`v0.3.0+`):** Tracks active context usage since the last `SYSTEM:CHECKPOINT`, displays a live `Ngữ cảnh AGY: XX%` pill in the panel, asks for your confirmation before sending `/compact` when approaching the configured threshold (`60% / 70% / 75% / 85%`), automatically resumes your queued prompt once Antigravity finishes compacting, and falls back gracefully to OS clipboard `/compact` if needed.
 
 ---
 
