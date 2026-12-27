@@ -9,7 +9,10 @@ from pathlib import Path
 from typing import Dict, Optional, Tuple
 from dotenv import load_dotenv
 
-# Tải cấu hình từ .env tại thư mục làm việc hoặc thư mục dự án
+# Tải cấu hình từ .env tại thư mục gốc dự án trước, sau đó mới tới thư mục làm việc
+_REPO_ENV = Path(__file__).resolve().parent.parent / ".env"
+if _REPO_ENV.exists():
+    load_dotenv(_REPO_ENV, override=False)
 load_dotenv(override=False)
 
 try:
@@ -17,6 +20,52 @@ try:
     HAS_ROOKIEPY = True
 except ImportError:
     HAS_ROOKIEPY = False
+
+
+def extract_full_cookies_from_browser(browser_name: str = "edge") -> list:
+    """
+    Trích xuất toàn bộ danh sách cookies của google.com từ trình duyệt được chỉ định.
+    Hỗ trợ: edge, chrome, firefox, brave, opera, vivaldi.
+    """
+    if not HAS_ROOKIEPY:
+        return []
+
+    browser_map = {
+        "edge": rookiepy.edge,
+        "chrome": rookiepy.chrome,
+        "firefox": rookiepy.firefox,
+        "brave": rookiepy.brave,
+        "opera": rookiepy.opera,
+        "vivaldi": rookiepy.vivaldi,
+    }
+
+    getter = browser_map.get(browser_name.lower())
+    if not getter:
+        return []
+
+    try:
+        return list(getter(["google.com"]))
+    except Exception:
+        return []
+
+
+def get_browser_cookie_list() -> Tuple[list, str]:
+    """
+    Lấy toàn bộ cookies google.com từ trình duyệt đầu tiên có đủ __Secure-1PSID và __Secure-1PSIDTS.
+    Trả về tuple: (raw_cookies, source_description).
+    """
+    auto_enabled = os.getenv("GEMINI_AUTO_BROWSER_COOKIES", "true").lower() in ["1", "true", "yes"]
+    preferred_browser = os.getenv("GEMINI_PREFERRED_BROWSER", "edge").lower()
+
+    if auto_enabled and HAS_ROOKIEPY:
+        browsers_to_try = [preferred_browser] + [b for b in ["edge", "firefox", "chrome", "brave"] if b != preferred_browser]
+        for b in browsers_to_try:
+            raw_cookies = extract_full_cookies_from_browser(b)
+            names = {c.get("name") for c in raw_cookies if c.get("value")}
+            if "__Secure-1PSID" in names and "__Secure-1PSIDTS" in names:
+                return raw_cookies, f"Tự động trích xuất từ trình duyệt {b.upper()}"
+
+    return [], ""
 
 
 def extract_cookies_from_browser(browser_name: str = "edge") -> Dict[str, str]:

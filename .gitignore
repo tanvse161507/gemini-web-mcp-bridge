@@ -58,4 +58,10 @@ TASKS.md
 day_len_github.bat
 day_len_github.ps1
 
+# MCP App UI build deps & persisted panel state
+ui_src/node_modules/
+panel_state.json
+panel_chats.json
+panel_workspaces.json
+
 

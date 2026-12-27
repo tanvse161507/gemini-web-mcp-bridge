@@ -21,11 +21,13 @@ Kích hoạt trực tiếp mô hình **Google Gemini 4 High (Gemini 4 Argon kèm
    - Lấy toàn bộ phần câu hỏi hoặc yêu cầu sau lệnh `/kg4` từ biến `$ARGUMENTS`.
    - Nếu `$ARGUMENTS` để trống: Hỏi lại người dùng: *"Bạn muốn Gemini 4 giải quyết bài toán hoặc phân tích nội dung gì?"*.
 
-2. **Gọi MCP Tool Trực Tiếp:**
-   - Agent **BẮT BUỘC** gọi tool `gemini_web_ask` (Server: `gemini-web`):
+2. **Gọi MCP Tool Trực Tiếp (Ghim Cứng Phiên Hiện Tại):**
+   - Agent **BẮT BUỘC** gọi tool `gemini_web_ask` (hoặc `gemini_web_chat` / `gemini_web_panel` nếu trò chuyện nhiều lượt / mở giao diện chat phụ) trên Server `gemini-web`:
      - `prompt`: Nội dung câu hỏi/yêu cầu từ `$ARGUMENTS`.
      - `model`: `"gemini-4"` (đảm bảo gọi đúng Gemini 4 Argon).
      - `extended_thinking`: `true` (luôn bật chế độ **Gemini 4 High** suy luận sâu cao nhất).
+     - `conversation_id`: Truyền chính xác Conversation ID của phiên Antigravity hiện tại (từ `<user_information>`) để cấp quyền **chỉ-đọc** ngữ cảnh đúng phiên đó, cách ly tuyệt đối với các phiên khác.
+     - `workspace_dir`: Truyền đường dẫn workspace hiện tại nếu có.
 
 3. **Phản hồi trực tiếp (Direct Response):**
    - Trả lời trực tiếp và trọn vẹn kết quả nhận được từ Gemini 4 High.

@@ -1,49 +1,1582 @@
 """
 MCP Server (Model Context Protocol) cho Google Gemini Web (gemini.google.com/app).
-Tích hợp trực tiếp vào Antigravity IDE và Antigravity CLI (agy).
+Tích hợp trực tiếp vào Antigravity IDE và Antigravity CLI (agy),
+bao gồm giao diện MCP App Panel (Side Pane & Global Sidebar) với cơ chế
+ghim cứng transcript.jsonl và ngữ cảnh chỉ-đọc theo TỪNG phiên (tuyệt đối không đọc lẫn phiên).
 """
 
-import sys
+import asyncio
+import ctypes
+import inspect
 import json
 import logging
-from typing import Optional
-try:
-    from mcp.server.fastmcp import FastMCP
-except (ImportError, ModuleNotFoundError):
-    from mcp.server.mcpserver import MCPServer as FastMCP
+import os
+from pathlib import Path
+import subprocess
+import time
+import uuid
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from gemini2anti.client import bridge
+import mcp.types as mcp_types
+try:
+    from mcp.server.fastmcp import FastMCP, Context
+except (ImportError, ModuleNotFoundError):
+    from mcp.server.mcpserver import MCPServer as FastMCP, Context
+
+from gemini2anti.client import (
+    bridge,
+    load_panel_prefs,
+    save_panel_prefs,
+    resolve_thinking_and_prompt,
+    async_load_panel_chat_history,
+    async_append_panel_chat_exchange,
+    async_clear_panel_chat_history,
+    async_load_session_workspaces,
+    async_save_session_workspaces,
+)
+from gemini2anti.transcript_reader import (
+    list_recent_conversations,
+    resolve_conversation_id_strict,
+    extract_session_path_hints,
+    redact_secrets,
+)
+from gemini2anti import host_sync
+from gemini2anti.session_context import (
+    SafeSessionReader,
+    discover_session_workspaces,
+    build_session_snapshot,
+    run_with_readonly_tools,
+    _canonical_valid_workspace_dir,
+)
 
 # Cấu hình logging
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("GeminiWebMCP")
 
+APP_URI = "ui://gemini-web/panel.html"
+PANEL_HTML_PATH = Path(__file__).resolve().parent / "ui_panel.html"
+
+PANEL_META = {
+    "ui": {
+        "resourceUri": APP_URI,
+        "visibility": ["model", "app"],
+    },
+    "com.google.antigravity/ui": {
+        "entrypoints": [
+            {"type": "aux_pane", "title": "Gemini Web"},
+            {"type": "global", "title": "Gemini Web"},
+        ]
+    },
+}
+
+APP_ONLY_META = {
+    "ui": {
+        "visibility": ["app"],
+    }
+}
+
+_CID_META_KEYS = (
+    "conversationId",
+    "conversation_id",
+    "trajectoryId",
+    "cascadeId",
+    "com.google.antigravity/conversationId",
+)
+
+_EMPTY_SESSION_CONTEXT: Dict[str, Any] = {
+    "workspace_roots": [],
+    "active_document": "",
+    "cursor_line": None,
+    "artifacts": [],
+    "recent_steps": [],
+    "tasks": [],
+}
+
 mcp = FastMCP(
     name="gemini-web",
-    instructions="Cầu nối tích hợp trực tiếp các model AI từ Google Gemini Web (gemini.google.com/app) vào Antigravity / agy"
+    instructions="Cầu nối tích hợp trực tiếp các model AI từ Google Gemini Web (gemini.google.com/app) vào Antigravity / agy",
 )
+
+
+def _get_request_context(ctx: Optional[Context]) -> Any:
+    if ctx is None:
+        return None
+    try:
+        rc = ctx.request_context
+        if rc is not None:
+            return rc
+    except Exception:
+        pass
+    return getattr(ctx, "_request_context", None)
+
+
+def _as_dict(obj: Any) -> Dict[str, Any]:
+    if obj is None:
+        return {}
+    if isinstance(obj, dict):
+        return obj
+    if hasattr(obj, "model_dump"):
+        try:
+            dumped = obj.model_dump(exclude_none=True)
+            if isinstance(dumped, dict):
+                return dumped
+        except Exception:
+            pass
+    return {}
+
+
+def _extract_cid_from_ctx(ctx: Optional[Context]) -> str:
+    """Đọc conversationId từ request_context (MCP 2.x) hoặc _request_context nếu host có đính kèm."""
+    rc = _get_request_context(ctx)
+    if rc is None:
+        return ""
+    try:
+        candidate_dicts: List[Dict[str, Any]] = []
+        meta_dict = _as_dict(getattr(rc, "meta", None))
+        if meta_dict:
+            candidate_dicts.append(meta_dict)
+
+        req_obj = getattr(rc, "request", None)
+        params_obj = getattr(req_obj, "params", None) if req_obj is not None else getattr(rc, "params", None)
+        params_dict = _as_dict(params_obj)
+        if params_dict:
+            p_meta = _as_dict(params_dict.get("_meta"))
+            if p_meta:
+                candidate_dicts.append(p_meta)
+            candidate_dicts.append(params_dict)
+
+        for md in candidate_dicts:
+            for key in _CID_META_KEYS:
+                val = md.get(key)
+                if isinstance(val, str) and val.strip():
+                    strict_res = resolve_conversation_id_strict(val.strip())
+                    if strict_res["status"] == "pinned" and strict_res["conversation_id"]:
+                        return strict_res["conversation_id"]
+    except Exception:
+        pass
+    return ""
+
+
+async def _extract_roots_from_ctx(ctx: Optional[Context]) -> List[str]:
+    """Đọc MCP roots từ client nếu host hỗ trợ `list_roots()` với timeout ngắn an toàn."""
+    rc = _get_request_context(ctx)
+    if rc is None:
+        return []
+    session = getattr(rc, "session", None)
+    if session is None:
+        return []
+    list_roots_fn = getattr(session, "list_roots", None)
+    if not callable(list_roots_fn):
+        return []
+
+    try:
+        # Nếu session cung cấp client_params/capabilities và không có `roots`, bỏ qua nhanh
+        caps = getattr(ctx, "client_capabilities", None)
+        if caps is not None and getattr(caps, "roots", None) is None:
+            return []
+    except Exception:
+        pass
+
+    try:
+        res = await asyncio.wait_for(list_roots_fn(), timeout=1.0)
+        roots = getattr(res, "roots", None) or []
+        out: List[str] = []
+        for r in roots:
+            uri = getattr(r, "uri", None)
+            if uri is not None:
+                uri_str = str(uri).strip()
+                if uri_str:
+                    out.append(uri_str)
+        return out
+    except Exception:
+        return []
+
+
+def _resolve_model_and_thinking(
+    model: str,
+    extended_thinking: bool,
+    prompt: str,
+) -> Tuple[str, bool, str]:
+    """Khi model='panel', đọc cấu hình từ bảng UI Gemini Web đã lưu."""
+    if (model or "").strip().lower() == "panel":
+        prefs = load_panel_prefs()
+        sel_model = prefs.get("selected_model", "auto")
+        ext, final_prompt = resolve_thinking_and_prompt(
+            prompt, prefs.get("thinking_level", "high")
+        )
+        return sel_model, ext, final_prompt
+    return model, extended_thinking, prompt
+
+
+def _build_session_context_payload(
+    conversation_id: str,
+    workspace_roots: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    if not conversation_id:
+        return dict(_EMPTY_SESSION_CONTEXT)
+    reader = SafeSessionReader(conversation_id, workspace_roots=workspace_roots)
+    if not reader.valid:
+        return dict(_EMPTY_SESSION_CONTEXT)
+    ov = reader.overview()
+    hints = extract_session_path_hints(conversation_id)
+    return {
+        "workspace_roots": ov.get("workspace_roots") or [],
+        "active_document": hints.get("active_document") or "",
+        "cursor_line": hints.get("cursor_line"),
+        "artifacts": ov.get("artifacts") or [],
+        "recent_steps": ov.get("recent_steps") or [],
+        "tasks": ov.get("tasks") or [],
+    }
+
+
+async def _resolve_workspaces_for_cid(
+    conversation_id: str,
+    explicit_workspace_dir: str = "",
+    ctx: Optional[Context] = None,
+    persist_explicit: bool = False,
+) -> List[str]:
+    ws_dir = (explicit_workspace_dir or "").strip()
+    if ws_dir:
+        valid_dir = _canonical_valid_workspace_dir(ws_dir)
+        if valid_dir is not None:
+            roots_list = [str(valid_dir)]
+            if persist_explicit:
+                await async_save_session_workspaces(conversation_id, roots_list)
+            return discover_session_workspaces(conversation_id, explicit_dirs=roots_list)
+
+    saved = await async_load_session_workspaces(conversation_id)
+    if saved:
+        return discover_session_workspaces(conversation_id, explicit_dirs=saved)
+
+    mcp_roots = await _extract_roots_from_ctx(ctx)
+    return discover_session_workspaces(conversation_id, mcp_roots=mcp_roots)
+
+
+async def _context_state_strict(
+    conversation_id: str = "",
+    sync_transcript: bool = True,
+    workspace_dir: str = "",
+    ctx: Optional[Context] = None,
+    persist_workspace: bool = False,
+) -> Dict[str, Any]:
+    """
+    Giải quyết ngữ cảnh CHẶT CHẼ cho 1 request:
+    - Không fallback sang phiên khác khi ID sai/thiếu/subagent.
+    - Khi có >= 2 phiên vừa hoạt động trong 180s mà không có ID rõ ràng -> `pin_status="ambiguous"`.
+    """
+    recent = list_recent_conversations(limit=12)
+    if not sync_transcript:
+        return {
+            "recent_conversations": recent,
+            "active_conversation": None,
+            "pin_status": "unpinned",
+            "pin_source": "",
+            "ambiguous_candidates": [],
+            "conv_key": "standalone",
+            "session_context": dict(_EMPTY_SESSION_CONTEXT),
+            "chat_history": await async_load_panel_chat_history("standalone"),
+            "error": None,
+        }
+
+    cid_arg = (conversation_id or "").strip()
+    res = resolve_conversation_id_strict(cid_arg, max_auto_age_sec=180)
+    if res["status"] == "pinned" and res["active_conversation"] is not None:
+        active_conv = res["active_conversation"]
+        conv_id = active_conv["id"]
+        ws_roots = await _resolve_workspaces_for_cid(
+            conv_id,
+            explicit_workspace_dir=workspace_dir,
+            ctx=ctx,
+            persist_explicit=persist_workspace,
+        )
+        session_context = _build_session_context_payload(conv_id, workspace_roots=ws_roots)
+        chat_history = await async_load_panel_chat_history(conv_id)
+        return {
+            "recent_conversations": recent,
+            "active_conversation": active_conv,
+            "pin_status": "pinned",
+            "pin_source": res["pin_source"],
+            "ambiguous_candidates": [],
+            "conv_key": conv_id,
+            "session_context": session_context,
+            "chat_history": chat_history,
+            "error": None,
+        }
+
+    return {
+        "recent_conversations": recent,
+        "active_conversation": None,
+        "pin_status": res["status"],
+        "pin_source": "",
+        "ambiguous_candidates": res["ambiguous_candidates"],
+        "conv_key": "unpinned",
+        "session_context": dict(_EMPTY_SESSION_CONTEXT),
+        "chat_history": [],
+        "error": res.get("error"),
+    }
+
+
+def _safe_status_payload_from_ctx_state(
+    status: Dict[str, Any],
+    ctx_state: Dict[str, Any],
+    prefs: Dict[str, Any],
+    host_conversation_id: str = "",
+) -> Dict[str, Any]:
+    usage_summary = status.get("usage_summary") or {}
+    degraded = (
+        status.get("degraded_models")
+        if isinstance(status.get("degraded_models"), list)
+        else bridge.list_degraded_models()
+    )
+    payload: Dict[str, Any] = {
+        "status": status.get("status", "connected"),
+        "auth_source": status.get("auth_source", ""),
+        "abuse_status": status.get("abuse_status", "clean"),
+        "quotas": status.get("quotas") or {},
+        "available_models": status.get("available_models") or [],
+        "default_model": status.get("default_model", "gemini-4"),
+        "usage_summary": usage_summary,
+        "prefs": prefs,
+        "recent_conversations": ctx_state["recent_conversations"],
+        "active_conversation": ctx_state["active_conversation"],
+        "pin_status": ctx_state["pin_status"],
+        "pin_source": ctx_state["pin_source"],
+        "ambiguous_candidates": ctx_state["ambiguous_candidates"],
+        "session_context": ctx_state["session_context"],
+        "chat_history": ctx_state["chat_history"],
+        "host_conversation_id": host_conversation_id,
+        "degraded_models": degraded,
+        "active_job": _get_active_job_for_conv(ctx_state.get("conv_key") or ""),
+        "updated_at": "Vừa cập nhật",
+    }
+    if isinstance(status.get("circuit_breakers"), dict):
+        payload["circuit_breakers"] = status["circuit_breakers"]
+    if ctx_state.get("error"):
+        payload["error"] = ctx_state["error"]
+    return payload
+
+
+async def _build_panel_payload(
+    force_refresh: bool = False,
+    conversation_id: str = "",
+    sync_transcript: Optional[bool] = None,
+    host_conversation_id: str = "",
+    workspace_dir: str = "",
+    ctx: Optional[Context] = None,
+    persist_workspace: bool = False,
+) -> Tuple[str, Dict[str, Any]]:
+    """Thu thập trạng thái Gemini Web + prefs + ngữ cảnh phiên được ghim cho cả tool response và UI."""
+    prefs = load_panel_prefs()
+    sync_on = (
+        bool(sync_transcript)
+        if sync_transcript is not None
+        else bool(prefs.get("sync_transcript", True))
+    )
+    ctx_state = await _context_state_strict(
+        conversation_id=conversation_id,
+        sync_transcript=sync_on,
+        workspace_dir=workspace_dir,
+        ctx=ctx,
+        persist_workspace=persist_workspace,
+    )
+    try:
+        status = await bridge.get_status(force_refresh=force_refresh)
+        payload = _safe_status_payload_from_ctx_state(
+            status,
+            ctx_state=ctx_state,
+            prefs=prefs,
+            host_conversation_id=host_conversation_id,
+        )
+        us = payload["usage_summary"]
+        tier = us.get("tier_label") or "Google Gemini Web"
+        weekly_pct = (us.get("weekly") or {}).get("left_pct")
+        c5h_pct = (us.get("current_5h") or {}).get("left_pct")
+        ac = payload.get("active_conversation")
+        ac_label = f" | Ghim cứng phiên: #{ac['short_id']}" if ac else ""
+        summary = (
+            f"Đã mở bảng Gemini Web ({tier}). "
+            f"Weekly: {weekly_pct if weekly_pct is not None else '—'}% left | "
+            f"5h: {c5h_pct if c5h_pct is not None else '—'}% left | "
+            f"Model đang chọn: {prefs.get('selected_model')} ({prefs.get('thinking_level')}){ac_label}."
+        )
+        return summary, payload
+    except Exception as e:
+        logger.error(f"Lỗi khi tải trạng thái Gemini Web panel: {e}")
+        payload = {
+            "status": "error",
+            "auth_source": "",
+            "error": str(e),
+            "usage_summary": {
+                "tier_label": "Google Gemini Web",
+                "current_5h": {},
+                "weekly": {},
+                "ai_credits_remaining": None,
+            },
+            "quotas": {},
+            "available_models": [],
+            "default_model": "gemini-4",
+            "prefs": prefs,
+            "recent_conversations": ctx_state["recent_conversations"],
+            "active_conversation": ctx_state["active_conversation"],
+            "pin_status": ctx_state["pin_status"],
+            "pin_source": ctx_state["pin_source"],
+            "ambiguous_candidates": ctx_state["ambiguous_candidates"],
+            "session_context": ctx_state["session_context"],
+            "chat_history": ctx_state["chat_history"],
+            "host_conversation_id": host_conversation_id,
+            "updated_at": "Lỗi cập nhật",
+        }
+        return f"Không thể kết nối Gemini Web: {e}", payload
+
+
+@mcp.resource(
+    APP_URI,
+    name="Gemini Web Panel",
+    mime_type="text/html;profile=mcp-app",
+    meta={"ui": {"prefersBorder": False}},
+)
+def gemini_web_panel_html() -> str:
+    """Trả về giao diện HTML single-file của MCP App Gemini Web Panel."""
+    return PANEL_HTML_PATH.read_text(encoding="utf-8")
+
+
+@mcp.tool(name="gemini_web_panel", title="Gemini Web", meta=PANEL_META)
+async def gemini_web_panel(
+    refresh: bool = False,
+    conversation_id: str = "",
+    workspace_dir: str = "",
+    ctx: Context = None,
+) -> mcp_types.CallToolResult:
+    """
+    Mở bảng điều khiển Gemini Web (MCP App UI): xem % Weekly / 5h limit,
+    chọn model & mức Thinking effort, đọc ngữ cảnh phiên Antigravity và chat trực tiếp 0 tốn token Antigravity.
+    Khi gọi tool này từ cuộc trò chuyện, hãy truyền `conversation_id` của phiên hiện tại
+    (từ `<user_information>`) và `workspace_dir` (nếu có) để ghim cứng bảng vào đúng phiên đó.
+    """
+    host_cid = _extract_cid_from_ctx(ctx)
+    cid_arg = (conversation_id or "").strip()
+    pinned_cid = cid_arg if cid_arg else host_cid
+    summary, payload = await _build_panel_payload(
+        force_refresh=bool(refresh),
+        conversation_id=pinned_cid,
+        host_conversation_id=host_cid,
+        workspace_dir=workspace_dir,
+        ctx=ctx,
+        persist_workspace=bool(workspace_dir.strip()),
+    )
+    return mcp_types.CallToolResult(
+        content=[mcp_types.TextContent(type="text", text=summary)],
+        structured_content=payload,
+    )
+
+
+@mcp.tool(name="app_get_status", meta=APP_ONLY_META)
+async def app_get_status(
+    force_refresh: bool = False,
+    conversation_id: str = "",
+    sync_transcript: bool = True,
+    ctx: Context = None,
+) -> mcp_types.CallToolResult:
+    """App-only: lấy hoặc làm mới trạng thái & quota Gemini Web theo đúng `conversation_id` của tab."""
+    cid = (conversation_id or "").strip()
+    host_cid = _extract_cid_from_ctx(ctx)
+    effective_cid = cid if cid else host_cid
+    summary, payload = await _build_panel_payload(
+        force_refresh=bool(force_refresh),
+        conversation_id=effective_cid,
+        sync_transcript=bool(sync_transcript),
+        host_conversation_id=host_cid,
+        ctx=ctx,
+    )
+    return mcp_types.CallToolResult(
+        content=[mcp_types.TextContent(type="text", text=summary)],
+        structured_content=payload,
+    )
+
+
+@mcp.tool(name="app_select_conversation", meta=APP_ONLY_META)
+async def app_select_conversation(
+    conversation_id: str = "",
+    sync_transcript: bool = True,
+    ctx: Context = None,
+) -> mcp_types.CallToolResult:
+    """App-only: nạp metadata + session_context + lịch sử chat của đúng 1 phiên cho riêng tab hiện tại."""
+    ctx_state = await _context_state_strict(
+        conversation_id=conversation_id,
+        sync_transcript=bool(sync_transcript),
+        ctx=ctx,
+    )
+    has_err = bool(ctx_state.get("error"))
+    payload: Dict[str, Any] = {
+        "ok": not has_err,
+        "pin_status": ctx_state["pin_status"],
+        "pin_source": ctx_state["pin_source"],
+        "ambiguous_candidates": ctx_state["ambiguous_candidates"],
+        "recent_conversations": ctx_state["recent_conversations"],
+        "active_conversation": ctx_state["active_conversation"],
+        "session_context": ctx_state["session_context"],
+        "chat_history": ctx_state["chat_history"],
+        "degraded_models": bridge.list_degraded_models(),
+        "active_job": _get_active_job_for_conv(ctx_state.get("conv_key") or ""),
+    }
+    if has_err:
+        payload["error"] = ctx_state["error"]
+    return mcp_types.CallToolResult(
+        content=[mcp_types.TextContent(type="text", text=ctx_state.get("error") or "Selected conversation")],
+        structured_content=payload,
+        is_error=has_err,
+    )
+
+
+@mcp.tool(name="app_sync_host", meta=APP_ONLY_META)
+async def app_sync_host(conversation_id: str = "") -> mcp_types.CallToolResult:
+    """App-only: đọc chế độ (model/thinking) Antigravity đang dùng ở đúng phiên + cây Projects/Conversations (chỉ-đọc)."""
+    cid = (conversation_id or "").strip()
+    host_mode = None
+    if cid and cid.lower() not in ("auto", "unpinned", "none", "off"):
+        res = resolve_conversation_id_strict(cid)
+        if res["status"] == "pinned" and res["conversation_id"]:
+            host_mode = await asyncio.to_thread(host_sync.read_host_mode, res["conversation_id"])
+    degraded = bridge.list_degraded_models()
+    if isinstance(host_mode, dict):
+        pm = host_mode.get("panel_model") or "auto"
+        is_deg = pm in degraded
+        host_mode["upstream_degraded"] = is_deg
+        host_mode["effective_panel_model"] = "auto" if is_deg else pm
+    sidebar = await asyncio.to_thread(host_sync.build_sidebar)
+    return mcp_types.CallToolResult(
+        content=[mcp_types.TextContent(type="text", text="Host synced")],
+        structured_content={
+            "ok": True,
+            "host_mode": host_mode,
+            "sidebar": sidebar,
+            "degraded_models": degraded,
+        },
+    )
+
+
+def _copy_text_to_os_clipboard(text: str) -> Tuple[bool, str]:
+    """Ghi văn bản Unicode vào clipboard hệ điều hành (Win32 ctypes 64-bit safe / pbcopy / wl-copy / xclip)."""
+    val = str(text if text is not None else "")
+    if not val:
+        return True, "empty"
+    if len(val) > 2_000_000:
+        return False, "Nội dung quá lớn (>2M ký tự) để sao chép tự động."
+
+    if os.name == "nt":
+        CF_UNICODETEXT = 13
+        GMEM_MOVEABLE = 0x0002
+        normalized = val.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+        data = (normalized + "\x00").encode("utf-16-le")
+        size = len(data)
+
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+
+        user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+        user32.OpenClipboard.restype = ctypes.c_int
+        user32.EmptyClipboard.argtypes = []
+        user32.EmptyClipboard.restype = ctypes.c_int
+        user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+        user32.SetClipboardData.restype = ctypes.c_void_p
+        user32.CloseClipboard.argtypes = []
+        user32.CloseClipboard.restype = ctypes.c_int
+
+        kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+        kernel32.GlobalAlloc.restype = ctypes.c_void_p
+        kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalLock.restype = ctypes.c_void_p
+        kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalUnlock.restype = ctypes.c_int
+        kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalFree.restype = ctypes.c_void_p
+
+        opened = False
+        for _ in range(5):
+            if user32.OpenClipboard(None):
+                opened = True
+                break
+            time.sleep(0.015)
+        if not opened:
+            return False, "Không thể mở Windows Clipboard (đang bị ứng dụng khác khóa)."
+
+        h_mem = None
+        transferred = False
+        try:
+            if not user32.EmptyClipboard():
+                return False, "Không thể xóa nội dung Windows Clipboard cũ."
+            h_mem = kernel32.GlobalAlloc(GMEM_MOVEABLE, size)
+            if not h_mem:
+                return False, "GlobalAlloc thất bại khi sao chép."
+            ptr = kernel32.GlobalLock(h_mem)
+            if not ptr:
+                return False, "GlobalLock thất bại khi sao chép."
+            try:
+                ctypes.memmove(ptr, data, size)
+            finally:
+                kernel32.GlobalUnlock(h_mem)
+            if not user32.SetClipboardData(CF_UNICODETEXT, h_mem):
+                return False, "SetClipboardData thất bại."
+            transferred = True
+            return True, ""
+        finally:
+            if h_mem and not transferred:
+                kernel32.GlobalFree(h_mem)
+            user32.CloseClipboard()
+
+    # macOS / Linux fallback
+    for cmd in (["pbcopy"], ["wl-copy"], ["xclip", "-selection", "clipboard"]):
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=val.encode("utf-8"),
+                capture_output=True,
+                timeout=3,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return True, ""
+        except Exception:
+            continue
+    return False, "Không tìm thấy công cụ clipboard hệ điều hành (pbcopy/wl-copy/xclip)."
+
+
+@mcp.tool(name="app_copy_clipboard", meta=APP_ONLY_META)
+async def app_copy_clipboard(text: str = "") -> mcp_types.CallToolResult:
+    """App-only: sao chép trực tiếp văn bản vào OS clipboard (vượt chặn Permissions-Policy của iframe)."""
+    ok, err = await asyncio.to_thread(_copy_text_to_os_clipboard, text)
+    return mcp_types.CallToolResult(
+        content=[mcp_types.TextContent(type="text", text="Copied" if ok else err)],
+        structured_content={"ok": ok, "length": len(text or ""), "error": "" if ok else err},
+        is_error=not ok,
+    )
+
+
+@mcp.tool(name="app_bind_workspace", meta=APP_ONLY_META)
+async def app_bind_workspace(
+    conversation_id: str,
+    workspace_dir: str = "",
+) -> mcp_types.CallToolResult:
+    """App-only: gắn hoặc xóa thư mục workspace riêng cho `conversation_id` (lưu trong panel_workspaces.json)."""
+    cid_arg = (conversation_id or "").strip()
+    if not cid_arg or cid_arg.lower() in ("auto", "unpinned", "none", "off"):
+        err = "Cần cung cấp conversation_id hợp lệ để gắn workspace."
+        return mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text=err)],
+            structured_content={"ok": False, "error": err},
+            is_error=True,
+        )
+
+    res_conv = resolve_conversation_id_strict(cid_arg)
+    if res_conv["status"] != "pinned" or not res_conv["conversation_id"]:
+        err = res_conv.get("error") or "Phiên hội thoại không tồn tại hoặc mơ hồ."
+        return mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text=err)],
+            structured_content={"ok": False, "error": err},
+            is_error=True,
+        )
+
+    conv_id = res_conv["conversation_id"]
+    ws_raw = (workspace_dir or "").strip()
+    if not ws_raw:
+        await async_save_session_workspaces(conv_id, [])
+        ws_roots = discover_session_workspaces(conv_id)
+        session_context = _build_session_context_payload(conv_id, workspace_roots=ws_roots)
+        return mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text="Đã xóa ghi đè workspace thủ công.")],
+            structured_content={
+                "ok": True,
+                "conversation_id": conv_id,
+                "cleared": True,
+                "workspace_roots": session_context["workspace_roots"],
+                "session_context": session_context,
+            },
+        )
+
+    valid_dir = _canonical_valid_workspace_dir(ws_raw)
+    if valid_dir is None:
+        err = f"Đường dẫn workspace không hợp lệ hoặc bị từ chối bởi hộp cát bảo mật: '{ws_raw}'"
+        return mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text=err)],
+            structured_content={"ok": False, "error": err},
+            is_error=True,
+        )
+
+    saved = await async_save_session_workspaces(conv_id, [str(valid_dir)])
+    ws_roots = discover_session_workspaces(conv_id, explicit_dirs=saved)
+    session_context = _build_session_context_payload(conv_id, workspace_roots=ws_roots)
+    return mcp_types.CallToolResult(
+        content=[mcp_types.TextContent(type="text", text=f"Đã gắn workspace: {valid_dir}")],
+        structured_content={
+            "ok": True,
+            "conversation_id": conv_id,
+            "cleared": False,
+            "workspace_roots": session_context["workspace_roots"],
+            "session_context": session_context,
+        },
+    )
+
+
+@mcp.tool(name="app_inspect_session_context", meta=APP_ONLY_META)
+async def app_inspect_session_context(
+    conversation_id: str,
+    kind: str = "overview",
+    target: str = "",
+    query: str = "",
+    root: str = "",
+) -> mcp_types.CallToolResult:
+    """App-only: đọc chỉ-đọc tài nguyên của đúng phiên `conversation_id` qua SafeSessionReader."""
+    cid_arg = (conversation_id or "").strip()
+    if not cid_arg or cid_arg.lower() in ("auto", "unpinned", "none", "off"):
+        err = "Cần cung cấp conversation_id hợp lệ để kiểm tra ngữ cảnh phiên."
+        return mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text=err)],
+            structured_content={"ok": False, "kind": kind, "error": err},
+            is_error=True,
+        )
+
+    res_conv = resolve_conversation_id_strict(cid_arg)
+    if res_conv["status"] != "pinned" or not res_conv["conversation_id"]:
+        err = res_conv.get("error") or "Phiên hội thoại không tồn tại hoặc mơ hồ."
+        return mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text=err)],
+            structured_content={"ok": False, "kind": kind, "error": err},
+            is_error=True,
+        )
+
+    conv_id = res_conv["conversation_id"]
+    saved_ws = await async_load_session_workspaces(conv_id)
+    ws_roots = discover_session_workspaces(conv_id, explicit_dirs=saved_ws or None)
+    reader = SafeSessionReader(conv_id, workspace_roots=ws_roots)
+
+    k = (kind or "overview").strip().lower()
+    if k == "overview":
+        result = reader.overview()
+    elif k == "artifact":
+        result = reader.read_artifact(target)
+    elif k == "step":
+        try:
+            step_idx = int(target)
+            result = reader.read_step(step_idx)
+        except (TypeError, ValueError):
+            result = {"ok": False, "error": f"Invalid step index: '{target}'"}
+    elif k == "task":
+        result = reader.read_task(target)
+    elif k == "dir":
+        result = reader.list_dir(path=target or ".", root=root)
+    elif k == "file":
+        result = reader.read_file(path=target, root=root)
+    elif k == "search":
+        q_val = (query or "").strip() or target
+        p_val = target if (query or "").strip() else "."
+        result = reader.search_text(query=q_val, path=p_val or ".", root=root)
+    elif k == "git_status":
+        result = reader.git_status(root=root)
+    elif k == "git_diff":
+        result = reader.git_diff(path=target, root=root)
+    else:
+        result = {"ok": False, "error": f"Unsupported inspect kind: '{kind}'"}
+
+    ok = bool(result.get("ok"))
+    payload = {
+        "ok": ok,
+        "kind": k,
+        "conversation_id": conv_id,
+        **result,
+    }
+    summary_txt = result.get("error") if not ok else f"Inspected {k} for {conv_id[:8]}"
+    return mcp_types.CallToolResult(
+        content=[mcp_types.TextContent(type="text", text=str(summary_txt))],
+        structured_content=payload,
+        is_error=not ok,
+    )
+
+
+@mcp.tool(name="app_save_prefs", meta=APP_ONLY_META)
+async def app_save_prefs(
+    selected_model: str = "auto",
+    thinking_level: str = "high",
+    attach_pill: bool = False,
+    sync_transcript: Optional[bool] = None,
+) -> mcp_types.CallToolResult:
+    """App-only: lưu tùy chọn model, thinking effort, trạng thái pill (KHÔNG ghi đè conversation_id của các tab khác)."""
+    updates: Dict[str, Any] = {
+        "selected_model": selected_model,
+        "thinking_level": thinking_level,
+        "attach_pill": bool(attach_pill),
+    }
+    if sync_transcript is not None:
+        updates["sync_transcript"] = bool(sync_transcript)
+    prefs = save_panel_prefs(updates)
+    return mcp_types.CallToolResult(
+        content=[mcp_types.TextContent(type="text", text="Saved preferences")],
+        structured_content={"ok": True, "prefs": prefs},
+    )
+
+
+def _read_user_attachments(
+    reader: SafeSessionReader,
+    attachments: Optional[List[Dict[str, str]]],
+) -> Tuple[str, List[Dict[str, Any]]]:
+    if not attachments or not isinstance(attachments, list):
+        return "", []
+    blocks: List[str] = []
+    meta_list: List[Dict[str, Any]] = []
+    for item in attachments[:5]:
+        if not isinstance(item, dict):
+            continue
+        k = str(item.get("kind") or "").strip().lower()
+        target = str(item.get("target") or "").strip()
+        root = str(item.get("root") or "").strip()
+        if not target:
+            continue
+        if k == "artifact":
+            res = reader.read_artifact(target)
+        elif k == "file":
+            res = reader.read_file(target, root=root)
+        elif k == "step":
+            try:
+                res = reader.read_step(int(target))
+            except (TypeError, ValueError):
+                res = {"ok": False, "error": f"Invalid step index: {target}"}
+        else:
+            res = {"ok": False, "error": f"Unsupported attachment kind: {k}"}
+
+        ok = bool(res.get("ok"))
+        content = redact_secrets(str(res.get("content") or ""))
+        if len(content) > 6000:
+            content = content[:6000] + "\n...[đã rút gọn]"
+        summary = f"Attached {k}: {target}" if ok else f"Attach {k} {target} failed: {res.get('error')}"
+        meta_list.append(
+            {
+                "kind": k,
+                "target": target,
+                "root": root,
+                "ok": ok,
+                "summary": redact_secrets(summary),
+            }
+        )
+        if ok and content:
+            blocks.append(f"### Đính kèm ({k}: {target})\n{content}")
+        elif not ok:
+            blocks.append(f"### Đính kèm ({k}: {target})\n[Lỗi đọc: {res.get('error')}]")
+    if not blocks:
+        return "", meta_list
+    return "[TÀI LIỆU NGƯỜI DÙNG ĐÍNH KÈM (@)]\n" + "\n\n".join(blocks), meta_list
+
+
+def _accepts_kwarg(fn: Any, kw: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+        if kw in sig.parameters:
+            return True
+        return any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except Exception:
+        return False
+
+
+async def _call_bridge_chat(
+    *,
+    message: str,
+    session_id: str,
+    model: str,
+    extended_thinking: bool,
+    expected_generation: int,
+    cancel_event: Optional[asyncio.Event] = None,
+    stream_progress_cb: Optional[Callable[[int, bool], None]] = None,
+) -> Dict[str, Any]:
+    if bridge.get_session_generation(session_id) != expected_generation:
+        return {
+            "aborted_by_reset": True,
+            "text": "",
+            "session_id": session_id,
+            "model": model,
+            "images": [],
+            "thoughts": None,
+            "citations": [],
+        }
+    kwargs: Dict[str, Any] = {
+        "message": message,
+        "session_id": session_id,
+        "model": model,
+        "extended_thinking": extended_thinking,
+    }
+    if _accepts_kwarg(bridge.chat, "expected_generation"):
+        kwargs["expected_generation"] = expected_generation
+    if cancel_event is not None and _accepts_kwarg(bridge.chat, "cancel_event"):
+        kwargs["cancel_event"] = cancel_event
+    if stream_progress_cb is not None and _accepts_kwarg(bridge.chat, "stream_progress_cb"):
+        kwargs["stream_progress_cb"] = stream_progress_cb
+    return await bridge.chat(**kwargs)
+
+
+async def _call_readonly_tools(
+    send_fn: Any,
+    reader: SafeSessionReader,
+    initial_prompt: str,
+    check_cancelled: Any,
+) -> Dict[str, Any]:
+    kwargs: Dict[str, Any] = {}
+    if _accepts_kwarg(run_with_readonly_tools, "check_cancelled"):
+        kwargs["check_cancelled"] = check_cancelled
+    return await run_with_readonly_tools(send_fn, reader, initial_prompt, **kwargs)
+
+
+_DIRECT_CHAT_JOBS: Dict[str, Dict[str, Any]] = {}
+_CHAT_IDEMPOTENCY_MAP: Dict[Tuple[str, str], str] = {}
+_MAX_FINISHED_CHAT_JOBS = 40
+_FINISHED_JOB_TTL_SEC = 600.0
+
+
+def _prune_chat_jobs() -> None:
+    now = time.time()
+    finished: List[Tuple[float, str]] = []
+    for jid, job in list(_DIRECT_CHAT_JOBS.items()):
+        if job.get("status") != "running":
+            fin_at = float(job.get("finished_at") or job.get("started_at") or now)
+            if (now - fin_at) > _FINISHED_JOB_TTL_SEC:
+                _DIRECT_CHAT_JOBS.pop(jid, None)
+            else:
+                finished.append((fin_at, jid))
+    if len(finished) > _MAX_FINISHED_CHAT_JOBS:
+        finished.sort()
+        for _, jid in finished[: len(finished) - _MAX_FINISHED_CHAT_JOBS]:
+            _DIRECT_CHAT_JOBS.pop(jid, None)
+    for k, jid in list(_CHAT_IDEMPOTENCY_MAP.items()):
+        if jid not in _DIRECT_CHAT_JOBS:
+            _CHAT_IDEMPOTENCY_MAP.pop(k, None)
+
+
+def _get_active_job_for_conv(conv_key: str) -> Optional[Dict[str, Any]]:
+    if not conv_key:
+        return None
+    for job in list(_DIRECT_CHAT_JOBS.values()):
+        task = job.get("task")
+        if (
+            job.get("conv_key") == conv_key
+            and job.get("status") == "running"
+            and task is not None
+            and not task.done()
+        ):
+            return {
+                "job_id": job["job_id"],
+                "status": "running",
+                "stage": job.get("stage") or "Đang xử lý...",
+                "elapsed_sec": round(time.time() - float(job.get("started_at") or time.time()), 1),
+            }
+    return None
+
+
+def _validate_direct_chat_session(
+    sync_transcript: bool,
+    conversation_id: str,
+) -> Tuple[str, str, Optional[Dict[str, Any]], Optional[mcp_types.CallToolResult]]:
+    cid_arg = (conversation_id or "").strip()
+    if not sync_transcript:
+        return "standalone", "panel_standalone", None, None
+
+    if not cid_arg or cid_arg.lower() in ("auto", "unpinned", "none", "off"):
+        err_res = mcp_types.CallToolResult(
+            content=[
+                mcp_types.TextContent(
+                    type="text",
+                    text="Chưa ghim phiên chat cần liên kết.",
+                )
+            ],
+            structured_content={
+                "ok": False,
+                "error": "Vui lòng chọn đúng phiên chat cần liên kết ở thanh phía trên (hoặc tắt 'Đọc khung chat trái' để chat độc lập) nhằm tránh đọc nhầm phiên khác.",
+            },
+            is_error=True,
+        )
+        return "", "", None, err_res
+
+    res_conv = resolve_conversation_id_strict(cid_arg, max_auto_age_sec=180)
+    if res_conv["status"] != "pinned" or res_conv["active_conversation"] is None:
+        err_msg = (
+            res_conv.get("error")
+            or f"Không tìm thấy hoặc chưa ghim được phiên {cid_arg}. Đã dừng để tránh đọc nhầm phiên khác."
+        )
+        err_res = mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text=err_msg)],
+            structured_content={
+                "ok": False,
+                "error": err_msg,
+                "pin_status": res_conv["status"],
+                "ambiguous_candidates": res_conv["ambiguous_candidates"],
+            },
+            is_error=True,
+        )
+        return "", "", None, err_res
+
+    active_conv = res_conv["active_conversation"]
+    conv_key = active_conv["id"]
+    return conv_key, f"panel_{conv_key}", active_conv, None
+
+
+async def _execute_direct_chat_core(
+    *,
+    message: str,
+    model: str = "",
+    thinking_level: str = "",
+    sync_transcript: bool = True,
+    conversation_id: str = "",
+    attachments: Optional[List[Dict[str, str]]] = None,
+    progress_cb: Optional[Callable[[str], None]] = None,
+    cancel_event: Optional[asyncio.Event] = None,
+) -> mcp_types.CallToolResult:
+    def _set_stage(stage: str) -> None:
+        if progress_cb is not None:
+            try:
+                progress_cb(stage)
+            except Exception:
+                pass
+
+    def _cancelled_result() -> mcp_types.CallToolResult:
+        return mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text="Đã dừng yêu cầu theo lệnh người dùng.")],
+            structured_content={
+                "ok": False,
+                "cancelled": True,
+                "status": "cancelled",
+                "error": "Đã dừng yêu cầu theo lệnh người dùng.",
+            },
+            is_error=True,
+        )
+
+    prefs = load_panel_prefs()
+    sel_model = (model or prefs.get("selected_model") or "auto").strip()
+    sel_thinking = (thinking_level or prefs.get("thinking_level") or "high").strip()
+
+    conv_key, eff_session_id, active_conv, err_res = _validate_direct_chat_session(
+        sync_transcript=sync_transcript,
+        conversation_id=conversation_id,
+    )
+    if err_res is not None:
+        return err_res
+
+    recent = await asyncio.to_thread(list_recent_conversations, 12)
+    gen_before = bridge.get_session_generation(eff_session_id)
+
+    synced_turns = 0
+    latest_step: Optional[int] = None
+    prompt_to_send = message
+    reader: Optional[SafeSessionReader] = None
+    attached_items: List[Dict[str, Any]] = []
+
+    if active_conv:
+        _set_stage(f"Đang đọc ngữ cảnh phiên #{active_conv['short_id']}...")
+        saved_ws = await async_load_session_workspaces(conv_key)
+        prev_step = bridge.get_synced_step(eff_session_id)
+        is_initial = (not bridge.has_session(eff_session_id)) or (prev_step is None)
+
+        def _prep_session_context() -> Tuple[SafeSessionReader, str, List[Dict[str, Any]], Dict[str, Any]]:
+            ws_roots = discover_session_workspaces(conv_key, explicit_dirs=saved_ws or None)
+            r = SafeSessionReader(conv_key, workspace_roots=ws_roots)
+            att_txt, att_items = _read_user_attachments(r, attachments)
+            sn = build_session_snapshot(
+                conv_key,
+                workspace_roots=ws_roots,
+                min_step_index=-1 if is_initial else prev_step,
+                is_initial=is_initial,
+            )
+            return r, att_txt, att_items, sn
+
+        reader, attach_text, attached_items, snap = await asyncio.to_thread(_prep_session_context)
+        snap_meta = snap.get("meta") or {}
+        latest_step = snap_meta.get("latest_step_index")
+        synced_turns = int(snap_meta.get("synced_turns") or 0)
+
+        parts: List[str] = []
+        if snap.get("context_text"):
+            parts.append(snap["context_text"])
+        if attach_text:
+            parts.append(attach_text)
+        parts.append(f"Câu hỏi / yêu cầu hiện tại của người dùng:\n{message}")
+        prompt_to_send = "\n\n".join(parts)
+
+    if cancel_event is not None and cancel_event.is_set():
+        return _cancelled_result()
+
+    ext, final_prompt = resolve_thinking_and_prompt(prompt_to_send, sel_thinking)
+
+    t0 = time.time()
+    round_counter = {"n": 0}
+    try:
+        def _is_cancelled() -> bool:
+            return (
+                bridge.get_session_generation(eff_session_id) != gen_before
+                or bool(cancel_event is not None and cancel_event.is_set())
+            )
+
+        def _advance_round_stage() -> None:
+            round_counter["n"] += 1
+            if round_counter["n"] == 1:
+                _set_stage(f"Đang suy luận trên Gemini Web ({sel_model} · {sel_thinking})...")
+            else:
+                _set_stage(f"Đang đọc dữ liệu chỉ-đọc & tổng hợp (vòng {round_counter['n']})...")
+
+        def _on_stream_progress(char_count: int, has_thoughts: bool) -> None:
+            if char_count > 0:
+                _set_stage(f"Đang nhận phản hồi từ Gemini Web ({char_count} ký tự)...")
+            elif has_thoughts:
+                _set_stage(f"Đang suy luận sâu trên Gemini Web ({sel_model} · {sel_thinking})...")
+
+        if reader is not None:
+            async def _send_panel(p: str) -> Dict[str, Any]:
+                _advance_round_stage()
+                return await _call_bridge_chat(
+                    message=p,
+                    session_id=eff_session_id,
+                    model=sel_model,
+                    extended_thinking=ext,
+                    expected_generation=gen_before,
+                    cancel_event=cancel_event,
+                    stream_progress_cb=_on_stream_progress,
+                )
+
+            res = await _call_readonly_tools(
+                _send_panel,
+                reader,
+                final_prompt,
+                check_cancelled=_is_cancelled,
+            )
+        else:
+            _advance_round_stage()
+            res = await _call_bridge_chat(
+                message=final_prompt,
+                session_id=eff_session_id,
+                model=sel_model,
+                extended_thinking=ext,
+                expected_generation=gen_before,
+                cancel_event=cancel_event,
+                stream_progress_cb=_on_stream_progress,
+            )
+            res["inspected_items"] = []
+
+        if cancel_event is not None and cancel_event.is_set():
+            return _cancelled_result()
+
+        if res.get("aborted_by_reset") or _is_cancelled():
+            return mcp_types.CallToolResult(
+                content=[mcp_types.TextContent(type="text", text="Phiên chat đã được đặt lại.")],
+                structured_content={
+                    "ok": False,
+                    "aborted_by_reset": True,
+                    "error": "Phiên chat đã được đặt lại trong khi đang xử lý.",
+                },
+                is_error=True,
+            )
+
+        elapsed = round(time.time() - t0, 1)
+        if active_conv and latest_step is not None:
+            bridge.set_synced_step(eff_session_id, latest_step)
+
+        reply_text = res.get("text", "")
+        thoughts = res.get("thoughts")
+        citations = res.get("citations") or []
+        inspected_items = res.get("inspected_items") or []
+        images = res.get("images") or []
+        fallback_from = res.get("fallback_from")
+        effective_model = (res.get("model") or sel_model) if fallback_from else sel_model
+
+        user_entry: Dict[str, Any] = {
+            "role": "user",
+            "text": message,
+            "ts": int(time.time() * 1000),
+        }
+        if attached_items:
+            user_entry["attachments"] = attached_items
+
+        assistant_entry: Dict[str, Any] = {
+            "role": "assistant",
+            "text": reply_text,
+            "thoughts": thoughts,
+            "citations": citations,
+            "inspected_items": inspected_items,
+            "attachments": attached_items,
+            "model": effective_model,
+            "thinking": sel_thinking,
+            "elapsed": elapsed,
+            "synced_turns": synced_turns,
+            "conv_short_id": active_conv["short_id"] if active_conv else "",
+            "images": images,
+        }
+        if fallback_from:
+            assistant_entry["fallback_from"] = fallback_from
+        await async_append_panel_chat_exchange(conv_key, user_entry, assistant_entry)
+
+        payload: Dict[str, Any] = {
+            "ok": True,
+            "reply": reply_text,
+            "thoughts": thoughts,
+            "citations": citations,
+            "inspected_items": inspected_items,
+            "attachments": attached_items,
+            "model": effective_model,
+            "thinking_level": sel_thinking,
+            "elapsed_sec": elapsed,
+            "synced_turns": synced_turns,
+            "active_conversation": active_conv,
+            "recent_conversations": recent,
+            "images": images,
+            "session_id": eff_session_id,
+        }
+        if fallback_from:
+            payload["fallback_from"] = fallback_from
+        return mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text=reply_text)],
+            structured_content=payload,
+        )
+    except asyncio.CancelledError:
+        return _cancelled_result()
+    except Exception as e:
+        logger.error(f"Lỗi app_direct_chat: {e}")
+        return mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text=f"Lỗi Gemini Web: {e}")],
+            structured_content={"ok": False, "error": str(e)},
+            is_error=True,
+        )
+
+
+@mcp.tool(name="app_direct_chat", meta=APP_ONLY_META)
+async def app_direct_chat(
+    message: str,
+    model: str = "",
+    thinking_level: str = "",
+    sync_transcript: bool = True,
+    conversation_id: str = "",
+    attachments: Optional[List[Dict[str, str]]] = None,
+) -> mcp_types.CallToolResult:
+    """App-only: gửi tin nhắn trực tiếp từ Panel tới Gemini Web, chỉ đọc đúng ngữ cảnh của `conversation_id` được ghim."""
+    return await _execute_direct_chat_core(
+        message=message,
+        model=model,
+        thinking_level=thinking_level,
+        sync_transcript=sync_transcript,
+        conversation_id=conversation_id,
+        attachments=attachments,
+    )
+
+
+@mcp.tool(name="app_start_direct_chat", meta=APP_ONLY_META)
+async def app_start_direct_chat(
+    message: str,
+    model: str = "",
+    thinking_level: str = "",
+    sync_transcript: bool = True,
+    conversation_id: str = "",
+    attachments: Optional[List[Dict[str, str]]] = None,
+    request_id: str = "",
+) -> mcp_types.CallToolResult:
+    """App-only: khởi chạy câu hỏi Gemini Web ở nền (có hỗ trợ idempotency qua `request_id`) và trả `job_id` ngay lập tức."""
+    _prune_chat_jobs()
+    conv_key, eff_session_id, _, err_res = _validate_direct_chat_session(
+        sync_transcript=sync_transcript,
+        conversation_id=conversation_id,
+    )
+    if err_res is not None:
+        return err_res
+
+    req_key = (request_id or "").strip()[:80]
+    if req_key:
+        existing_jid = _CHAT_IDEMPOTENCY_MAP.get((conv_key, req_key))
+        existing_job = _DIRECT_CHAT_JOBS.get(existing_jid) if existing_jid else None
+        if existing_job is not None and existing_job.get("status") in ("running", "done"):
+            return mcp_types.CallToolResult(
+                content=[mcp_types.TextContent(type="text", text=f"Deduplicated job {existing_jid}")],
+                structured_content={
+                    "ok": True,
+                    "job_id": existing_jid,
+                    "status": existing_job["status"],
+                    "stage": existing_job.get("stage") or "Đang xử lý...",
+                    "deduplicated": True,
+                },
+            )
+
+    job_id = uuid.uuid4().hex[:16]
+    cancel_event = asyncio.Event()
+    initial_stage = "Đang chuẩn bị ngữ cảnh..."
+    job: Dict[str, Any] = {
+        "job_id": job_id,
+        "request_id": req_key,
+        "status": "running",
+        "stage": initial_stage,
+        "started_at": time.time(),
+        "finished_at": None,
+        "conv_key": conv_key,
+        "session_id": eff_session_id,
+        "cancel_event": cancel_event,
+        "result": None,
+        "task": None,
+    }
+
+    def _on_progress(stage: str) -> None:
+        if job.get("status") == "running":
+            job["stage"] = stage
+
+    async def _runner() -> None:
+        try:
+            res = await _execute_direct_chat_core(
+                message=message,
+                model=model,
+                thinking_level=thinking_level,
+                sync_transcript=sync_transcript,
+                conversation_id=conversation_id,
+                attachments=attachments,
+                progress_cb=_on_progress,
+                cancel_event=cancel_event,
+            )
+            sc = dict(res.structured_content or {}) if isinstance(res.structured_content, dict) else {}
+            if cancel_event.is_set() or sc.get("cancelled"):
+                job["status"] = "cancelled"
+            elif res.is_error or not sc.get("ok"):
+                job["status"] = "error"
+            else:
+                job["status"] = "done"
+            job["result"] = res
+        except asyncio.CancelledError:
+            job["status"] = "cancelled"
+            job["result"] = mcp_types.CallToolResult(
+                content=[mcp_types.TextContent(type="text", text="Đã dừng yêu cầu theo lệnh người dùng.")],
+                structured_content={
+                    "ok": False,
+                    "cancelled": True,
+                    "status": "cancelled",
+                    "error": "Đã dừng yêu cầu theo lệnh người dùng.",
+                },
+                is_error=True,
+            )
+        except Exception as e:
+            job["status"] = "error"
+            job["result"] = mcp_types.CallToolResult(
+                content=[mcp_types.TextContent(type="text", text=f"Lỗi Gemini Web: {e}")],
+                structured_content={"ok": False, "error": str(e)},
+                is_error=True,
+            )
+        finally:
+            job["finished_at"] = time.time()
+
+    _DIRECT_CHAT_JOBS[job_id] = job
+    if req_key:
+        _CHAT_IDEMPOTENCY_MAP[(conv_key, req_key)] = job_id
+    job["task"] = asyncio.create_task(_runner())
+    return mcp_types.CallToolResult(
+        content=[mcp_types.TextContent(type="text", text=f"Started job {job_id}")],
+        structured_content={
+            "ok": True,
+            "job_id": job_id,
+            "status": "running",
+            "stage": initial_stage,
+        },
+    )
+
+
+@mcp.tool(name="app_poll_direct_chat", meta=APP_ONLY_META)
+async def app_poll_direct_chat(job_id: str) -> mcp_types.CallToolResult:
+    """App-only: kiểm tra tiến độ hoặc lấy kết quả cuối cùng của tiến trình `job_id`."""
+    _prune_chat_jobs()
+    jid = (job_id or "").strip()
+    job = _DIRECT_CHAT_JOBS.get(jid)
+    if job is None:
+        msg = "Không tìm thấy tiến trình chat (MCP Server có thể vừa làm mới)."
+        return mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text=msg)],
+            structured_content={"ok": False, "status": "not_found", "error": msg},
+            is_error=True,
+        )
+
+    task = job.get("task")
+    if job.get("status") == "running" and task is not None and not task.done():
+        return mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text=str(job.get("stage") or "Đang xử lý..."))],
+            structured_content={
+                "ok": True,
+                "job_id": jid,
+                "status": "running",
+                "stage": job.get("stage") or "Đang xử lý...",
+                "elapsed_sec": round(time.time() - float(job.get("started_at") or time.time()), 1),
+            },
+        )
+
+    if task is not None and task.done() and job.get("result") is None:
+        await asyncio.gather(task, return_exceptions=True)
+
+    res: Optional[mcp_types.CallToolResult] = job.get("result")
+    if res is None:
+        return mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text="Tiến trình đang hoàn tất...")],
+            structured_content={
+                "ok": True,
+                "job_id": jid,
+                "status": "running",
+                "stage": job.get("stage") or "Đang hoàn tất...",
+                "elapsed_sec": round(time.time() - float(job.get("started_at") or time.time()), 1),
+            },
+        )
+
+    sc = dict(res.structured_content or {}) if isinstance(res.structured_content, dict) else {}
+    sc["job_id"] = jid
+    sc["status"] = job.get("status") or ("done" if not res.is_error else "error")
+    return mcp_types.CallToolResult(
+        content=list(res.content),
+        structured_content=sc,
+        is_error=res.is_error,
+    )
+
+
+@mcp.tool(name="app_cancel_direct_chat", meta=APP_ONLY_META)
+async def app_cancel_direct_chat(job_id: str) -> mcp_types.CallToolResult:
+    """App-only: hủy ngay tiến trình chat `job_id` đang chạy (đóng kết nối HTTP an toàn)."""
+    jid = (job_id or "").strip()
+    job = _DIRECT_CHAT_JOBS.get(jid)
+    if job is None:
+        return mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text="Job not found")],
+            structured_content={"ok": True, "job_id": jid, "status": "not_found"},
+        )
+    if job.get("status") == "running":
+        ev: Optional[asyncio.Event] = job.get("cancel_event")
+        if ev is not None:
+            ev.set()
+        job["status"] = "cancelled"
+        await bridge.abort_inflight_client()
+        task = job.get("task")
+        if task is not None and not task.done():
+            await asyncio.wait({task}, timeout=2.0)
+        job["finished_at"] = job.get("finished_at") or time.time()
+    return mcp_types.CallToolResult(
+        content=[mcp_types.TextContent(type="text", text=f"Cancelled job {jid}")],
+        structured_content={"ok": True, "job_id": jid, "status": "cancelled"},
+    )
+
+
+@mcp.tool(name="app_reset_chat", meta=APP_ONLY_META)
+async def app_reset_chat(
+    conversation_id: str = "",
+    sync_transcript: bool = True,
+) -> mcp_types.CallToolResult:
+    """App-only: xóa phiên chat trực tiếp theo đúng `conversation_id` của tab hiện tại."""
+    cid_arg = (conversation_id or "").strip()
+    if sync_transcript and cid_arg and cid_arg.lower() not in ("auto", "unpinned", "none", "off"):
+        res_conv = resolve_conversation_id_strict(cid_arg, max_auto_age_sec=180)
+        conv_key = res_conv["conversation_id"] if res_conv["status"] == "pinned" and res_conv["conversation_id"] else cid_arg
+    else:
+        conv_key = "standalone"
+    eff_session_id = f"panel_{conv_key}"
+    await async_clear_panel_chat_history(conv_key)
+    success = await bridge.reset_session(session_id=eff_session_id)
+    return mcp_types.CallToolResult(
+        content=[mcp_types.TextContent(type="text", text="Reset done")],
+        structured_content={"ok": True, "deleted": success, "conv_key": conv_key},
+    )
+
+
+async def _resolve_model_tool_session(
+    conversation_id: str,
+    include_session_context: bool,
+    ctx: Optional[Context],
+) -> Tuple[str, Optional[str]]:
+    """
+    Phân giải `conversation_id` chặt chẽ cho `gemini_web_ask` / `gemini_web_chat`:
+    - Nếu `conversation_id` được truyền tường minh (khác rỗng và khác 'auto'/'unpinned'/'none'/'off'):
+      bắt buộc phải hợp lệ & duy nhất; nếu sai/thiếu/subagent/mơ hồ -> trả lỗi ngay, KHÔNG fallback.
+    - Nếu bỏ trống / 'auto' / 'unpinned':
+      khi `include_session_context=False` -> bỏ qua hoàn toàn mọi thao tác đọc đĩa.
+      khi `include_session_context=True` -> CHỈ gắn nếu `ctx` cung cấp `conversationId` hợp lệ (không quét đĩa 'auto').
+    """
+    cid_arg = (conversation_id or "").strip()
+    if cid_arg and cid_arg.lower() not in ("auto", "unpinned", "none", "off"):
+        res_conv = resolve_conversation_id_strict(cid_arg)
+        if res_conv["status"] != "pinned" or not res_conv["conversation_id"]:
+            return "", (
+                res_conv.get("error")
+                or f"Không tìm thấy hoặc mơ hồ conversation_id '{cid_arg}'."
+            )
+        return res_conv["conversation_id"], None
+
+    if not include_session_context:
+        return "", None
+
+    host_cid = _extract_cid_from_ctx(ctx)
+    return host_cid, None
 
 
 @mcp.tool()
 async def gemini_web_ask(
     prompt: str,
     model: str = "gemini-4",
-    extended_thinking: bool = True
+    extended_thinking: bool = True,
+    conversation_id: str = "",
+    workspace_dir: str = "",
+    include_session_context: bool = True,
+    ctx: Context = None,
 ) -> str:
     """
     Gửi câu hỏi hoặc yêu cầu trực tiếp đến Google Gemini Web (gemini.google.com/app).
     Mặc định sử dụng model Gemini 4 High (Gemini 4 Argon kèm Extended Thinking suy luận sâu cao nhất).
-    
+    Truyền `conversation_id` (và `workspace_dir` nếu có) để Gemini Web đọc hiểu đúng ngữ cảnh phiên Antigravity hiện tại (chỉ-đọc, cách ly tuyệt đối).
+    Truyền model='panel' để dùng đúng model và mức thinking đang chọn trong bảng Gemini Web Panel.
+
     Args:
         prompt: Nội dung câu hỏi, prompt hoặc tài liệu cần phân tích.
-        model: Tên model Gemini Web ('gemini-4' (mặc định - Gemini 4 Argon), 'gemini-flash', 'gemini-pro', 'auto').
-        extended_thinking: Bật chế độ suy nghĩ mở rộng (Gemini Extended Thinking). Mặc định luôn là True (Gemini 4 High).
-    
+        model: Tên model Gemini Web ('gemini-4', 'auto', 'gemini-neon', 'gemini-helium', 'panel').
+        extended_thinking: Bật chế độ suy nghĩ mở rộng (Gemini Extended Thinking). Mặc định luôn là True.
+        conversation_id: ID phiên Antigravity hiện tại cần cấp quyền đọc hiểu chỉ-đọc.
+        workspace_dir: Đường dẫn thư mục workspace hiện tại của phiên (nếu có).
+        include_session_context: Có đính kèm ngữ cảnh phiên & công cụ chỉ-đọc hay không (mặc định True).
+
     Returns:
         Câu trả lời hoàn chỉnh từ Gemini Web kèm danh sách ảnh (nếu có).
     """
     try:
-        res = await bridge.generate(prompt=prompt, model=model, extended_thinking=extended_thinking)
+        bound_cid, err = await _resolve_model_tool_session(
+            conversation_id=conversation_id,
+            include_session_context=bool(include_session_context),
+            ctx=ctx,
+        )
+        if err:
+            return f"Lỗi phiên Antigravity: {err}"
+
+        use_model, use_ext, use_prompt = _resolve_model_and_thinking(
+            model, extended_thinking, prompt
+        )
+
+        if not include_session_context or not bound_cid:
+            res = await bridge.generate(
+                prompt=use_prompt,
+                model=use_model,
+                extended_thinking=use_ext,
+            )
+        else:
+            ws_roots = await _resolve_workspaces_for_cid(
+                bound_cid,
+                explicit_workspace_dir=workspace_dir,
+                ctx=ctx,
+                persist_explicit=False,
+            )
+            reader = SafeSessionReader(bound_cid, workspace_roots=ws_roots)
+            snap = build_session_snapshot(
+                bound_cid,
+                workspace_roots=ws_roots,
+                min_step_index=-1,
+                is_initial=True,
+            )
+            ctx_txt = snap.get("context_text") or ""
+            full_prompt = (
+                f"{ctx_txt}\n\nCâu hỏi / yêu cầu hiện tại của người dùng:\n{use_prompt}"
+                if ctx_txt
+                else use_prompt
+            )
+            ephem = await bridge.create_ephemeral_chat(model=use_model)
+
+            async def _send_ephem(p: str) -> Dict[str, Any]:
+                return await ephem.send_message(prompt=p, extended_thinking=use_ext)
+
+            res = await run_with_readonly_tools(_send_ephem, reader, full_prompt)
+
         text = res.get("text", "")
         images = res.get("images", [])
         if images:
@@ -59,24 +1592,102 @@ async def gemini_web_chat(
     message: str,
     session_id: str = "default",
     model: str = "gemini-4",
-    extended_thinking: bool = True
+    extended_thinking: bool = True,
+    conversation_id: str = "",
+    workspace_dir: str = "",
+    include_session_context: bool = True,
+    ctx: Context = None,
 ) -> str:
     """
     Trò chuyện nhiều lượt liên tục (Multi-turn Conversation) với Gemini Web.
     Mặc định sử dụng model Gemini 4 High (Gemini 4 Argon kèm Extended Thinking).
-    Trạng thái ngữ cảnh hội thoại được lưu theo session_id.
-    
+    Khi truyền `conversation_id`, phiên chat được cô lập theo `mcp_<conversation_id>:<session_id>`
+    và được đồng bộ delta ngữ cảnh chỉ-đọc của đúng phiên Antigravity đó.
+
     Args:
         message: Tin nhắn mới gửi cho Gemini Web.
         session_id: Định danh phiên trò chuyện (ví dụ: 'debug_task_1', 'review_code'). Mặc định là 'default'.
-        model: Tên model Gemini Web ('gemini-4', 'gemini-flash', 'gemini-pro', 'auto').
-        extended_thinking: Bật chế độ suy nghĩ mở rộng (Extended Thinking). Mặc định luôn là True (Gemini 4 High).
-        
+        model: Tên model Gemini Web ('gemini-4', 'auto', 'gemini-neon', 'gemini-helium', 'panel').
+        extended_thinking: Bật chế độ suy nghĩ mở rộng (Extended Thinking). Mặc định luôn là True.
+        conversation_id: ID phiên Antigravity hiện tại cần cấp quyền đọc hiểu chỉ-đọc.
+        workspace_dir: Đường dẫn thư mục workspace hiện tại của phiên (nếu có).
+        include_session_context: Có đính kèm ngữ cảnh phiên & công cụ chỉ-đọc hay không (mặc định True).
+
     Returns:
         Câu trả lời của Gemini Web trong phiên hội thoại.
     """
     try:
-        res = await bridge.chat(message=message, session_id=session_id, model=model, extended_thinking=extended_thinking)
+        bound_cid, err = await _resolve_model_tool_session(
+            conversation_id=conversation_id,
+            include_session_context=bool(include_session_context),
+            ctx=ctx,
+        )
+        if err:
+            return f"Lỗi phiên Antigravity: {err}"
+
+        use_model, use_ext, use_msg = _resolve_model_and_thinking(
+            model, extended_thinking, message
+        )
+        eff_session_id = f"mcp_{bound_cid}:{session_id}" if bound_cid else f"mcp_raw:{session_id}"
+        gen_before = bridge.get_session_generation(eff_session_id)
+
+        def _is_cancelled() -> bool:
+            return bridge.get_session_generation(eff_session_id) != gen_before
+
+        if not include_session_context or not bound_cid:
+            res = await _call_bridge_chat(
+                message=use_msg,
+                session_id=eff_session_id,
+                model=use_model,
+                extended_thinking=use_ext,
+                expected_generation=gen_before,
+            )
+            if res.get("aborted_by_reset") or _is_cancelled():
+                return "Lỗi phiên chat Gemini Web: Phiên chat đã được đặt lại trong khi đang xử lý (aborted_by_reset)."
+        else:
+            ws_roots = await _resolve_workspaces_for_cid(
+                bound_cid,
+                explicit_workspace_dir=workspace_dir,
+                ctx=ctx,
+                persist_explicit=False,
+            )
+            reader = SafeSessionReader(bound_cid, workspace_roots=ws_roots)
+            prev_step = bridge.get_synced_step(eff_session_id)
+            is_initial = (not bridge.has_session(eff_session_id)) or (prev_step is None)
+            snap = build_session_snapshot(
+                bound_cid,
+                workspace_roots=ws_roots,
+                min_step_index=-1 if is_initial else prev_step,
+                is_initial=is_initial,
+            )
+            latest_step = (snap.get("meta") or {}).get("latest_step_index")
+            ctx_txt = snap.get("context_text") or ""
+            full_msg = (
+                f"{ctx_txt}\n\nCâu hỏi / yêu cầu hiện tại của người dùng:\n{use_msg}"
+                if ctx_txt
+                else use_msg
+            )
+
+            async def _send_mcp_chat(p: str) -> Dict[str, Any]:
+                return await _call_bridge_chat(
+                    message=p,
+                    session_id=eff_session_id,
+                    model=use_model,
+                    extended_thinking=use_ext,
+                    expected_generation=gen_before,
+                )
+
+            res = await _call_readonly_tools(
+                _send_mcp_chat,
+                reader,
+                full_msg,
+                check_cancelled=_is_cancelled,
+            )
+            if res.get("aborted_by_reset") or _is_cancelled():
+                return "Lỗi phiên chat Gemini Web: Phiên chat đã được đặt lại trong khi đang xử lý (aborted_by_reset)."
+            if latest_step is not None:
+                bridge.set_synced_step(eff_session_id, latest_step)
+
         text = res.get("text", "")
         images = res.get("images", [])
         if images:
@@ -91,10 +1702,10 @@ async def gemini_web_chat(
 async def gemini_web_deep_research(topic: str) -> str:
     """
     Kích hoạt tính năng Deep Research từ tài khoản Google Gemini Web để nghiên cứu chuyên sâu về một đề tài phức tạp.
-    
+
     Args:
         topic: Chủ đề hoặc bài toán cần Gemini Web nghiên cứu đa nguồn.
-        
+
     Returns:
         Báo cáo kết quả nghiên cứu chi tiết từ Google Gemini.
     """
@@ -110,29 +1721,67 @@ async def gemini_web_deep_research(topic: str) -> str:
 async def gemini_web_account_info() -> str:
     """
     Kiểm tra trạng thái tài khoản Gemini Web: quota còn lại, thời gian reset, danh sách model khả dụng, nguồn cookie.
-    
+
     Returns:
         Bản tóm tắt JSON định dạng đẹp về tình trạng tài khoản và model.
     """
     try:
         status = await bridge.get_status()
-        return json.dumps(status, ensure_ascii=False, indent=2)
+        prefs = load_panel_prefs()
+        ctx_state = await _context_state_strict(conversation_id="", sync_transcript=False)
+        return json.dumps(
+            _safe_status_payload_from_ctx_state(status, ctx_state=ctx_state, prefs=prefs),
+            ensure_ascii=False,
+            indent=2,
+        )
     except Exception as e:
         return f"Lỗi kiểm tra thông tin tài khoản: {str(e)}"
 
 
 @mcp.tool()
-async def gemini_web_reset_session(session_id: str = "default") -> str:
+async def gemini_web_reset_session(
+    session_id: str = "default",
+    conversation_id: str = "",
+) -> str:
     """
     Xóa lịch sử một phiên chat với Gemini Web để bắt đầu lại ngữ cảnh mới.
-    
+
     Args:
         session_id: Tên phiên chat cần xóa.
+        conversation_id: ID phiên Antigravity gắn kèm (UUID hoặc prefix duy nhất) để xóa đúng scope `mcp_<cid>:<session_id>`.
     """
-    success = await bridge.reset_session(session_id=session_id)
+    cid_arg = (conversation_id or "").strip()
+    if cid_arg:
+        if cid_arg.lower() in ("auto", "unpinned", "none", "off"):
+            return (
+                "Lỗi phiên Antigravity: Cần truyền conversation_id cụ thể "
+                "(UUID hoặc prefix duy nhất), không dùng 'auto'/'unpinned'."
+            )
+        res_conv = resolve_conversation_id_strict(cid_arg)
+        if res_conv["status"] != "pinned" or not res_conv["conversation_id"]:
+            err_msg = (
+                res_conv.get("error")
+                or f"Không tìm thấy hoặc mơ hồ conversation_id '{cid_arg}'."
+            )
+            return f"Lỗi phiên Antigravity: {err_msg}"
+
+        full_cid = res_conv["conversation_id"]
+        scoped_id = f"mcp_{full_cid}:{session_id}"
+        success = await bridge.reset_session(session_id=scoped_id)
+        if cid_arg != full_cid:
+            alt_id = f"mcp_{cid_arg}:{session_id}"
+            if await bridge.reset_session(session_id=alt_id):
+                success = True
+        label = scoped_id
+    else:
+        s_raw = await bridge.reset_session(session_id=f"mcp_raw:{session_id}")
+        s_leg = await bridge.reset_session(session_id=session_id)
+        success = s_raw or s_leg
+        label = session_id
+
     if success:
-        return f"Đã xóa thành công phiên chat '{session_id}'."
-    return f"Không tìm thấy phiên chat '{session_id}' hoặc phiên đã trống."
+        return f"Đã xóa thành công phiên chat '{label}'."
+    return f"Không tìm thấy phiên chat '{label}' hoặc phiên đã trống."
 
 
 def main():

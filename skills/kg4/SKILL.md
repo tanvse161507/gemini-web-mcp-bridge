@@ -14,11 +14,13 @@ Kỹ năng này cho phép Antigravity tự động kết nối và ủy quyền 
    - Ví dụ: `/kg4 viết script python crawl dữ liệu` ➔ Nội dung gửi đi: `viết script python crawl dữ liệu`.
    - Nếu người dùng chỉ gõ `/kg4` mà không có nội dung đi kèm: Hãy hỏi nhanh: *"Bạn muốn Gemini 4 giải quyết bài toán hay phân tích nội dung gì?"*.
 
-2. **Gọi Tool MCP Trực Tiếp:**
-   - Agent **BẮT BUỘC** gọi tool `gemini_web_ask` (Server: `gemini-web`):
+2. **Gọi Tool MCP Trực Tiếp (Ghim Cứng Phiên Hiện Tại):**
+   - Agent **BẮT BUỘC** gọi tool `gemini_web_ask` (hoặc `gemini_web_chat` / `gemini_web_panel` khi cần hội thoại nhiều lượt hoặc mở panel) trên Server `gemini-web`:
      - `prompt`: Nội dung câu hỏi của người dùng.
      - `model`: `"gemini-4"` (đảm bảo gọi đúng Gemini 4 Argon).
      - `extended_thinking`: `True` (luôn kích hoạt chế độ **Gemini 4 High** suy luận sâu cao nhất).
+     - `conversation_id`: Truyền chính xác Conversation ID của phiên Antigravity hiện tại (lấy từ `<user_information>`) để Gemini Web có quyền **chỉ-đọc** toàn bộ ngữ cảnh phiên đó (transcript, artifacts, steps, workspace) mà không bao giờ đọc nhầm phiên khác.
+     - `workspace_dir`: Truyền đường dẫn workspace đang mở (nếu có trong `<user_information>`).
 
 3. **Phong cách phản hồi (Direct Response):**
    - Trả lời trực tiếp và đầy đủ nội dung nhận được từ Gemini 4 High.
