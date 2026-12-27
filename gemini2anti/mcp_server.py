@@ -6,6 +6,7 @@ ghim cứng transcript.jsonl và ngữ cảnh chỉ-đọc theo TỪNG phiên (t
 """
 
 import asyncio
+from contextlib import asynccontextmanager
 import ctypes
 import inspect
 import json
@@ -100,9 +101,30 @@ _EMPTY_SESSION_CONTEXT: Dict[str, Any] = {
     "tasks": [],
 }
 
+@asynccontextmanager
+async def _mcp_lifespan(_server: Any):
+    """Tự động chạy OpenAI-compatible 0-Token Bridge trên 127.0.0.1:8781 cùng MCP Server."""
+    openai_srv = None
+    if os.environ.get("GEMINI_WEB_OPENAI_BRIDGE", "1").strip() != "0":
+        try:
+            from gemini2anti.openai_server import OpenAIBridgeServer
+
+            openai_srv = OpenAIBridgeServer(bridge_instance=bridge, strict=False)
+            await openai_srv.start()
+        except Exception as exc:
+            logger.warning("Không thể khởi động OpenAI bridge (bỏ qua): %s", exc)
+            openai_srv = None
+    try:
+        yield {}
+    finally:
+        if openai_srv is not None:
+            await openai_srv.stop()
+
+
 mcp = FastMCP(
     name="gemini-web",
     instructions="Cầu nối tích hợp trực tiếp các model AI từ Google Gemini Web (gemini.google.com/app) vào Antigravity / agy",
+    lifespan=_mcp_lifespan,
 )
 
 
