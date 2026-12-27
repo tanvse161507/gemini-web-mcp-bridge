@@ -103,9 +103,23 @@ class TestUiBundle(unittest.TestCase):
             "inlineEditInput",
             "btnSubmitInlineEdit",
             "btnCancelInlineEdit",
+            "app_new_chat_thread",
+            "app_select_chat_thread",
+            "app_delete_chat_thread",
+            "app_clear_chat_history",
+            "app_remote_history",
+            "historyDrawer",
+            "btnNewThread",
+            "btnHistoryDrawer",
+            "btnClearSessionHistory",
+            "btnClearAllHistory",
+            "data-open-thread",
+            "data-del-thread",
         ):
             with self.subTest(hook=hook):
                 self.assertIn(hook, self.html)
+
+        self.assertNotIn("window.confirm(", self.html)
 
         self.assertRegex(self.html, r"\.toast\s*\{[^}]*top:\s*48px")
         self.assertNotIn("Trình duyệt chặn clipboard", self.html)

@@ -29,6 +29,8 @@ const ICON_INFO = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" s
 const ICON_TIP = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18h6"/><path d="M10 22h4"/><path d="M12 2a7 7 0 0 0-4 12.7c.6.5 1 1.2 1.2 2h5.6c.2-.8.6-1.5 1.2-2A7 7 0 0 0 12 2z"/></svg>`;
 const ICON_UNDO = `<svg width="11.5" height="11.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14L4 9l5-5"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>`;
 const ICON_EDIT = `<svg width="11.5" height="11.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>`;
+const ICON_PLUS = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>`;
+const ICON_HISTORY = `<svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v5h5"/><path d="M3.05 13A9 9 0 1 0 6 5.3L3 8"/><path d="M12 7v5l4 2"/></svg>`;
 
 const MODELS = [
   { id: "auto", name: "Tự động", short: "Tự động", locked: false },
@@ -103,6 +105,20 @@ const state = {
   editingMsgIdx: -1,
   editingMsgText: "",
   busyRevert: false,
+  activeThreadId: "",
+  isNewEmptyThread: true,
+  chatThreads: [],
+  historyOpen: false,
+  historyTab: "session",
+  historySearch: "",
+  deleteRemoteSync: true,
+  confirmClearScope: "",
+  confirmClearTimer: null,
+  remoteChats: [],
+  remoteLoading: false,
+  remoteError: "",
+  remotePreview: null,
+  busyHistory: false,
   busyRefresh: false,
   autoHealedOnce: false,
   hostCaps: {},
@@ -465,6 +481,15 @@ function applyPayload(payload, { fromPinnedFetch = false } = {}) {
   if (Array.isArray(payload.degraded_models)) {
     state.degradedModels = payload.degraded_models;
   }
+  if (typeof payload.active_thread_id === "string") {
+    state.activeThreadId = payload.active_thread_id;
+  }
+  if (typeof payload.is_new_empty === "boolean") {
+    state.isNewEmptyThread = payload.is_new_empty;
+  }
+  if (Array.isArray(payload.chat_threads)) {
+    state.chatThreads = payload.chat_threads;
+  }
 
   const hasWeekly = typeof state.usageSummary?.weekly?.left_pct === "number";
   if (hasWeekly) {
@@ -680,6 +705,15 @@ function applyDirectChatPayload(payload) {
       `Model ${modelMeta(payload.fallback_from).short} đang phản hồi chậm trên Google Web, đã tự chuyển sang Tự động`
     );
   }
+  if (typeof payload.active_thread_id === "string") {
+    state.activeThreadId = payload.active_thread_id;
+  }
+  if (typeof payload.is_new_empty === "boolean") {
+    state.isNewEmptyThread = payload.is_new_empty;
+  }
+  if (Array.isArray(payload.chat_threads)) {
+    state.chatThreads = payload.chat_threads;
+  }
   if (Array.isArray(payload.chat_history)) {
     state.messages = payload.chat_history;
   } else {
@@ -765,6 +799,15 @@ async function selectTabConversation(cid, pinSource = "manual", silent = false) 
       }
       if (Array.isArray(payload.degraded_models)) {
         state.degradedModels = payload.degraded_models;
+      }
+      if (typeof payload.active_thread_id === "string") {
+        state.activeThreadId = payload.active_thread_id;
+      }
+      if (typeof payload.is_new_empty === "boolean") {
+        state.isNewEmptyThread = payload.is_new_empty;
+      }
+      if (Array.isArray(payload.chat_threads)) {
+        state.chatThreads = payload.chat_threads;
       }
       render();
       scrollChatToBottom();
@@ -1041,6 +1084,15 @@ async function revertToUserMessage(userIdx, { restoreToComposer = true } = {}) {
     } else {
       state.messages = state.messages.slice(0, userIdx);
     }
+    if (typeof payload?.active_thread_id === "string") {
+      state.activeThreadId = payload.active_thread_id;
+    }
+    if (typeof payload?.is_new_empty === "boolean") {
+      state.isNewEmptyThread = payload.is_new_empty;
+    }
+    if (Array.isArray(payload?.chat_threads)) {
+      state.chatThreads = payload.chat_threads;
+    }
   } catch {
     state.messages = state.messages.slice(0, userIdx);
   } finally {
@@ -1298,27 +1350,262 @@ async function forwardReplyToAgent(replyText) {
   }
 }
 
-async function resetChat() {
+function clearConfirmTimer() {
+  if (state.confirmClearTimer) {
+    clearTimeout(state.confirmClearTimer);
+    state.confirmClearTimer = null;
+  }
+}
+
+function applyThreadState(payload) {
+  if (!payload || typeof payload !== "object") return;
+  if (typeof payload.active_thread_id === "string") state.activeThreadId = payload.active_thread_id;
+  if (typeof payload.is_new_empty === "boolean") state.isNewEmptyThread = payload.is_new_empty;
+  if (Array.isArray(payload.chat_threads)) state.chatThreads = payload.chat_threads;
+  if (Array.isArray(payload.chat_history)) state.messages = payload.chat_history;
+}
+
+async function startNewChatThread() {
+  if (state.busyHistory) return;
   if (state.activeJobId) {
     await cancelActiveChat();
   }
-  state.messages = [];
+  stopBusyTimer();
+  resetLiveTurnState();
+  state.busyChat = false;
+  state.busyStage = "";
+  state.busyStartedAt = 0;
   state.editingMsgIdx = -1;
   state.editingMsgText = "";
+  state.busyHistory = true;
   render();
   try {
-    await callTool(
-      "app_reset_chat",
+    const res = await callTool(
+      "app_new_chat_thread",
       {
         conversation_id: state.syncTranscript ? state.pinnedConversationId || "" : "",
         sync_transcript: Boolean(state.syncTranscript),
       },
-      20000
+      25000
     );
-    showToast("Đã xóa phiên chat trực tiếp");
-  } catch {
-    showToast("Đã xóa lịch sử hiển thị");
+    const payload = parseStructured(res);
+    if (payload?.ok) {
+      applyThreadState(payload);
+      state.historyOpen = false;
+      showToast("Đã mở cuộc trò chuyện mới (đoạn cũ đã lưu vào Lịch sử)");
+    } else {
+      showToast(payload?.error || "Không thể tạo cuộc trò chuyện mới", true);
+    }
+  } catch (err) {
+    showToast("Lỗi tạo đoạn chat mới: " + (err?.message || err), true);
+  } finally {
+    state.busyHistory = false;
+    render();
+    el("promptInput")?.focus?.();
   }
+}
+
+async function switchChatThread(threadId) {
+  if (!threadId || state.busyHistory) return;
+  if (state.activeJobId) {
+    await cancelActiveChat();
+  }
+  state.busyHistory = true;
+  state.editingMsgIdx = -1;
+  state.editingMsgText = "";
+  renderHistoryDrawer();
+  try {
+    const res = await callTool(
+      "app_select_chat_thread",
+      {
+        thread_id: threadId,
+        conversation_id: state.syncTranscript ? state.pinnedConversationId || "" : "",
+        sync_transcript: Boolean(state.syncTranscript),
+      },
+      25000
+    );
+    const payload = parseStructured(res);
+    if (payload?.ok) {
+      applyThreadState(payload);
+      state.historyOpen = false;
+      showToast("Đã mở lại cuộc trò chuyện từ Lịch sử");
+      scrollChatToBottom();
+    } else {
+      showToast(payload?.error || "Không mở được cuộc trò chuyện", true);
+    }
+  } catch (err) {
+    showToast("Lỗi mở lịch sử: " + (err?.message || err), true);
+  } finally {
+    state.busyHistory = false;
+    render();
+  }
+}
+
+async function deleteChatThread(threadId = "") {
+  if (state.busyHistory) return;
+  state.busyHistory = true;
+  state.editingMsgIdx = -1;
+  state.editingMsgText = "";
+  render();
+  try {
+    const res = await callTool(
+      "app_delete_chat_thread",
+      {
+        thread_id: threadId || state.activeThreadId || "",
+        conversation_id: state.syncTranscript ? state.pinnedConversationId || "" : "",
+        sync_transcript: Boolean(state.syncTranscript),
+        delete_remote: Boolean(state.deleteRemoteSync),
+      },
+      30000
+    );
+    const payload = parseStructured(res);
+    if (payload?.ok) {
+      applyThreadState(payload);
+      showToast("Đã xóa cuộc trò chuyện khỏi lịch sử");
+    } else {
+      showToast(payload?.error || "Không thể xóa cuộc trò chuyện", true);
+    }
+  } catch (err) {
+    showToast("Lỗi xóa lịch sử: " + (err?.message || err), true);
+  } finally {
+    state.busyHistory = false;
+    render();
+  }
+}
+
+async function triggerClearHistory(scope) {
+  if (state.busyHistory) return;
+  if (state.confirmClearScope !== scope) {
+    clearConfirmTimer();
+    state.confirmClearScope = scope;
+    state.confirmClearTimer = setTimeout(() => {
+      state.confirmClearScope = "";
+      renderHistoryDrawer();
+    }, 4500);
+    renderHistoryDrawer();
+    return;
+  }
+  clearConfirmTimer();
+  state.confirmClearScope = "";
+  state.busyHistory = true;
+  state.editingMsgIdx = -1;
+  state.editingMsgText = "";
+  renderHistoryDrawer();
+  try {
+    if (scope === "remote_all") {
+      const cids = state.remoteChats.map((c) => c.cid).filter(Boolean);
+      const res = await callTool("app_remote_history", { action: "delete_batch", cids }, 60000);
+      const p = parseStructured(res);
+      if (p?.ok) {
+        const delSet = new Set(p.deleted || []);
+        state.remoteChats = state.remoteChats.filter((c) => !delSet.has(c.cid));
+        state.remotePreview = null;
+        showToast(`Đã xóa ${delSet.size} cuộc trò chuyện trên Gemini Web`);
+      } else {
+        showToast(p?.error || "Không thể xóa hàng loạt trên Gemini Web", true);
+      }
+    } else {
+      const res = await callTool(
+        "app_clear_chat_history",
+        {
+          conversation_id: state.syncTranscript ? state.pinnedConversationId || "" : "",
+          sync_transcript: Boolean(state.syncTranscript),
+          scope,
+          delete_remote: Boolean(state.deleteRemoteSync),
+        },
+        45000
+      );
+      const p = parseStructured(res);
+      if (p?.ok) {
+        applyThreadState(p);
+        showToast(
+          scope === "all"
+            ? "Đã xóa toàn bộ lịch sử tất cả phiên"
+            : "Đã xóa lịch sử của phiên hiện tại"
+        );
+      } else {
+        showToast(p?.error || "Không thể xóa lịch sử", true);
+      }
+    }
+  } catch (err) {
+    showToast("Lỗi xóa lịch sử: " + (err?.message || err), true);
+  } finally {
+    state.busyHistory = false;
+    render();
+  }
+}
+
+async function loadRemoteHistory() {
+  if (state.remoteLoading) return;
+  state.remoteLoading = true;
+  state.remoteError = "";
+  renderHistoryDrawer();
+  try {
+    const res = await callTool("app_remote_history", { action: "list" }, 30000);
+    const p = parseStructured(res);
+    if (p?.ok) {
+      state.remoteChats = Array.isArray(p.remote_chats) ? p.remote_chats : [];
+    } else {
+      state.remoteError = p?.error || "Không tải được lịch sử trên Gemini Web";
+    }
+  } catch (err) {
+    state.remoteError = err?.message || String(err);
+  } finally {
+    state.remoteLoading = false;
+    renderHistoryDrawer();
+  }
+}
+
+async function previewRemoteChat(cid) {
+  if (!cid || state.remoteLoading) return;
+  state.remoteLoading = true;
+  state.remoteError = "";
+  renderHistoryDrawer();
+  try {
+    const res = await callTool("app_remote_history", { action: "read", cid }, 30000);
+    const p = parseStructured(res);
+    if (p?.ok) {
+      const meta = state.remoteChats.find((c) => c.cid === cid);
+      state.remotePreview = {
+        cid,
+        title: meta?.title || cid,
+        turns: Array.isArray(p.turns) ? p.turns : [],
+      };
+    } else {
+      state.remoteError = p?.error || "Không đọc được cuộc trò chuyện này";
+    }
+  } catch (err) {
+    state.remoteError = err?.message || String(err);
+  } finally {
+    state.remoteLoading = false;
+    renderHistoryDrawer();
+  }
+}
+
+async function deleteRemoteChat(cid) {
+  if (!cid || state.busyHistory) return;
+  state.busyHistory = true;
+  renderHistoryDrawer();
+  try {
+    const res = await callTool("app_remote_history", { action: "delete", cid }, 25000);
+    const p = parseStructured(res);
+    if (p?.ok) {
+      state.remoteChats = state.remoteChats.filter((c) => c.cid !== cid);
+      if (state.remotePreview?.cid === cid) state.remotePreview = null;
+      showToast("Đã xóa cuộc trò chuyện trên Gemini Web");
+    } else {
+      showToast(p?.error || "Không xóa được trên Gemini Web", true);
+    }
+  } catch (err) {
+    showToast("Lỗi xóa Gemini Web: " + (err?.message || err), true);
+  } finally {
+    state.busyHistory = false;
+    renderHistoryDrawer();
+  }
+}
+
+async function resetChat() {
+  await deleteChatThread(state.activeThreadId || "");
 }
 
 async function bindWorkspace(wsDir) {
@@ -1583,6 +1870,8 @@ function renderTopBar() {
     </button>
     <div class="topbar-actions">
       ${showFollowHost ? `<button type="button" id="btnFollowHost" class="top-btn top-btn-follow" title="Bật lại tự động chuyển phiên theo Host">${ICON_LINK}<span>Theo dõi Host</span></button>` : ""}
+      <button type="button" id="btnNewThread" class="top-btn" title="Cuộc trò chuyện mới (lưu đoạn hiện tại vào Lịch sử — thay cho /compact)">${ICON_PLUS}<span>Mới</span></button>
+      <button type="button" id="btnHistoryDrawer" class="top-btn ${state.historyOpen ? "active" : ""}" title="Lịch sử trò chuyện & Xóa lịch sử">${ICON_HISTORY}<span class="count-badge">${state.chatThreads.length}</span></button>
       <button type="button" id="btnContextDrawer" class="top-btn ${state.drawerOpen ? "active" : ""}" title="Context Inspector">
         ${ICON_FOLDER}
         <span class="count-badge">${artifactsCount}</span>
@@ -1596,15 +1885,34 @@ function renderTopBar() {
 
   el("btnSessionPill").onclick = () => {
     state.drawerOpen = !state.drawerOpen;
+    state.historyOpen = false;
     state.settingsOpen = false;
     renderDrawer();
+    renderHistoryDrawer();
     renderSettingsPopover();
     renderTopBar();
   };
+  el("btnNewThread").onclick = () => startNewChatThread();
+  el("btnHistoryDrawer").onclick = () => {
+    state.historyOpen = !state.historyOpen;
+    state.drawerOpen = false;
+    state.settingsOpen = false;
+    state.confirmClearScope = "";
+    clearConfirmTimer();
+    renderDrawer();
+    renderHistoryDrawer();
+    renderSettingsPopover();
+    renderTopBar();
+    if (state.historyOpen && state.historyTab === "remote" && state.remoteChats.length === 0) {
+      loadRemoteHistory();
+    }
+  };
   el("btnContextDrawer").onclick = () => {
     state.drawerOpen = !state.drawerOpen;
+    state.historyOpen = false;
     state.settingsOpen = false;
     renderDrawer();
+    renderHistoryDrawer();
     renderSettingsPopover();
     renderTopBar();
   };
@@ -1725,8 +2033,24 @@ function renderChatList() {
         <div class="chat-empty-icon">${ICON_SPARK}</div>
         <div class="chat-empty-title">Bộ phận chat thứ 2 của Antigravity</div>
         <div class="chat-empty-sub">${escapeHtml(subtitle)}</div>
+        ${
+          state.chatThreads.length > 0
+            ? `<button type="button" id="btnEmptyOpenHistory" class="history-empty-btn">${ICON_HISTORY}<span>Mở Lịch sử (${state.chatThreads.length} cuộc trò chuyện đã lưu)</span></button>`
+            : ""
+        }
       </div>
     `;
+    const btnEmptyHist = el("btnEmptyOpenHistory");
+    if (btnEmptyHist) {
+      btnEmptyHist.onclick = () => {
+        state.historyOpen = true;
+        state.historyTab = "session";
+        state.drawerOpen = false;
+        renderDrawer();
+        renderHistoryDrawer();
+        renderTopBar();
+      };
+    }
     return;
   }
 
@@ -1911,7 +2235,14 @@ function renderChatList() {
 
           return `<div class="msg msg-assistant msg-live">${liveThoughtHtml}${liveInspectedHtml}${liveProseHtml}<div class="msg-loading-row"><span class="spin-spark">${ICON_SPARK}</span><span id="busyStatusText">${escapeHtml(state.busyStage || "Đang đọc ngữ cảnh & suy luận trên Gemini Web...")}</span><button type="button" id="btnCancelChat" class="btn-stop-chat" title="Dừng câu hỏi đang xử lý">Dừng</button></div></div>`;
         })()
-      : "");
+      : state.messages.length >= 10
+        ? `<div class="new-chat-hint-bar"><span>Đoạn chat đã dài (${Math.ceil(state.messages.length / 2)} lượt) — tạo đoạn mới cho gọn (đoạn cũ vẫn lưu trong Lịch sử).</span><button type="button" id="btnHintNewThread" class="top-btn">${ICON_PLUS}<span>Đoạn chat mới</span></button></div>`
+        : "");
+
+  const btnHintNew = el("btnHintNewThread");
+  if (btnHintNew) {
+    btnHintNew.onclick = () => startNewChatThread();
+  }
 
   const liveDetails = el("liveThoughtDetails");
   if (liveDetails) {
@@ -2259,7 +2590,7 @@ function renderDrawer() {
   const drawer = el("contextDrawer");
   if (!backdrop || !drawer) return;
   if (!state.drawerOpen) {
-    backdrop.className = "drawer-backdrop";
+    if (!state.historyOpen) backdrop.className = "drawer-backdrop";
     drawer.className = "drawer";
     drawer.innerHTML = "";
     return;
@@ -2595,6 +2926,265 @@ function renderHostModeBar() {
   };
 }
 
+function renderHistoryDrawer() {
+  const backdrop = el("drawerBackdrop");
+  const drawer = el("historyDrawer");
+  if (!backdrop || !drawer) return;
+  if (!state.historyOpen) {
+    if (!state.drawerOpen) backdrop.className = "drawer-backdrop";
+    drawer.className = "drawer";
+    drawer.innerHTML = "";
+    return;
+  }
+
+  backdrop.className = "drawer-backdrop open";
+  drawer.className = "drawer open";
+
+  const q = state.historySearch.trim().toLowerCase();
+  const ac = state.activeConversation;
+  const scopeTitle = state.syncTranscript && ac ? `#${ac.short_id} · ${ac.title}` : "Chat độc lập";
+
+  let bodyHtml = "";
+  if (state.historyTab === "session") {
+    const filtered = q
+      ? state.chatThreads.filter(
+          (t) =>
+            String(t.title || "").toLowerCase().includes(q) ||
+            String(t.preview || "").toLowerCase().includes(q)
+        )
+      : state.chatThreads;
+
+    const listHtml = filtered.length
+      ? filtered
+          .map(
+            (t) => `
+        <div class="history-card ${t.is_active ? "active" : ""}">
+          <div class="history-card-top">
+            <span class="history-card-title" data-open-thread="${escapeHtml(t.id)}" title="${escapeHtml(t.title)}">${escapeHtml(t.title)}</span>
+            <button type="button" class="history-del-btn" data-del-thread="${escapeHtml(t.id)}" title="Xóa cuộc trò chuyện này" ${state.busyHistory ? "disabled" : ""}>${ICON_TRASH}</button>
+          </div>
+          <div class="history-card-preview" data-open-thread="${escapeHtml(t.id)}">${escapeHtml(t.preview || "")}</div>
+          <div class="history-card-meta">
+            ${t.is_active ? "<strong>Đang mở</strong> ·" : ""}
+            <span>${escapeHtml(String(t.turn_count || 0))} lượt</span>
+            <span>· ${escapeHtml(modelMeta(t.model).short)}</span>
+            ${t.updated_label ? `<span>· ${escapeHtml(t.updated_label)}</span>` : ""}
+          </div>
+        </div>
+      `
+          )
+          .join("")
+      : `<div class="ambiguity-desc">${q ? "Không tìm thấy cuộc trò chuyện khớp từ khóa." : "Chưa có cuộc trò chuyện nào được lưu trong phiên này."}</div>`;
+
+    const isConfirmSession = state.confirmClearScope === "session";
+    const isConfirmAll = state.confirmClearScope === "all";
+
+    bodyHtml = `
+      <div class="drawer-section">
+        <div class="pop-title">
+          <span>Phiên: ${escapeHtml(scopeTitle)}</span>
+          <button type="button" id="btnHistNewThread" class="top-btn" ${state.busyHistory ? "disabled" : ""}>${ICON_PLUS}<span>Mới</span></button>
+        </div>
+        <div class="ws-input-row">
+          <input type="text" id="historySearchInput" class="ws-input" placeholder="Tìm trong lịch sử..." value="${escapeHtml(state.historySearch)}" />
+        </div>
+        <div class="inspect-list">${listHtml}</div>
+      </div>
+
+      <div class="danger-zone">
+        <div class="pop-title"><span>Xóa lịch sử</span></div>
+        <button type="button" id="btnToggleDeleteRemote" class="setting-row ${state.deleteRemoteSync ? "on" : ""}">
+          <span>Xóa đồng bộ trên gemini.google.com/app</span>
+          <span class="setting-state">${state.deleteRemoteSync ? "BẬT" : "TẮT"}</span>
+        </button>
+        <div class="danger-row">
+          <button type="button" id="btnClearSessionHistory" class="btn-danger ${isConfirmSession ? "confirming" : ""}" ${state.busyHistory ? "disabled" : ""}>
+            ${ICON_TRASH}<span>${isConfirmSession ? "Bấm lần nữa để xác nhận xóa phiên này" : "Xóa lịch sử phiên này"}</span>
+          </button>
+          <button type="button" id="btnClearAllHistory" class="btn-danger ${isConfirmAll ? "confirming" : ""}" ${state.busyHistory ? "disabled" : ""}>
+            ${ICON_TRASH}<span>${isConfirmAll ? "Xác nhận xóa TẤT CẢ phiên" : "Xóa tất cả phiên"}</span>
+          </button>
+          ${
+            state.confirmClearScope
+              ? `<button type="button" id="btnCancelClearConfirm" class="top-btn">Hủy</button>`
+              : ""
+          }
+        </div>
+      </div>
+    `;
+  } else {
+    const filteredRem = q
+      ? state.remoteChats.filter((c) => String(c.title || "").toLowerCase().includes(q))
+      : state.remoteChats;
+    const remListHtml = filteredRem.length
+      ? filteredRem
+          .map(
+            (c) => `
+        <div class="history-card">
+          <div class="history-card-top">
+            <span class="history-card-title" data-read-remote="${escapeHtml(c.cid)}" title="${escapeHtml(c.title)}">${escapeHtml(c.title)}</span>
+            <button type="button" class="history-del-btn" data-del-remote="${escapeHtml(c.cid)}" title="Xóa trên Gemini Web" ${state.busyHistory ? "disabled" : ""}>${ICON_TRASH}</button>
+          </div>
+          <div class="history-card-meta">
+            ${c.is_pinned ? "<strong>Đã ghim</strong> ·" : ""}
+            <span>${escapeHtml(c.cid.slice(0, 10))}</span>
+            ${c.updated_label ? `<span>· ${escapeHtml(c.updated_label)}</span>` : ""}
+          </div>
+        </div>
+      `
+          )
+          .join("")
+      : `<div class="ambiguity-desc">${state.remoteLoading ? "Đang tải danh sách từ gemini.google.com/app..." : "Chưa có cuộc trò chuyện nào trên Gemini Web."}</div>`;
+
+    const previewHtml = state.remotePreview
+      ? `
+        <div class="drawer-section">
+          <div class="pop-title">
+            <span>Xem trước: ${escapeHtml(state.remotePreview.title)}</span>
+            <button type="button" id="btnCloseRemotePrev" class="attach-chip-remove">${ICON_CLOSE}</button>
+          </div>
+          <div class="inspect-preview">${escapeHtml(
+            (state.remotePreview.turns || [])
+              .map((t) => `[${t.role === "user" ? "Bạn" : "Gemini"}]\n${t.text || ""}`)
+              .join("\n\n---\n\n") || "(trống)"
+          )}</div>
+        </div>
+      `
+      : "";
+
+    const isConfirmRemAll = state.confirmClearScope === "remote_all";
+    bodyHtml = `
+      <div class="drawer-section">
+        <div class="pop-title">
+          <span>Tài khoản gemini.google.com/app</span>
+          <button type="button" id="btnRefreshRemoteHist" class="top-btn" ${state.remoteLoading ? "disabled" : ""}>${ICON_REFRESH}<span>${state.remoteLoading ? "Đang tải" : "Tải lại"}</span></button>
+        </div>
+        <div class="ws-input-row">
+          <input type="text" id="historySearchInput" class="ws-input" placeholder="Tìm trên Gemini Web..." value="${escapeHtml(state.historySearch)}" />
+        </div>
+        ${state.remoteError ? `<div class="ambiguity-desc" style="color:var(--err)">${escapeHtml(state.remoteError)}</div>` : ""}
+        <div class="inspect-list">${remListHtml}</div>
+      </div>
+      ${previewHtml}
+      ${
+        state.remoteChats.length > 0
+          ? `<div class="danger-zone">
+               <div class="danger-row">
+                 <button type="button" id="btnClearRemoteAll" class="btn-danger ${isConfirmRemAll ? "confirming" : ""}" ${state.busyHistory ? "disabled" : ""}>
+                   ${ICON_TRASH}<span>${isConfirmRemAll ? `Xác nhận xóa ${state.remoteChats.length} mục` : "Xóa tất cả mục đang hiện"}</span>
+                 </button>
+                 ${isConfirmRemAll ? `<button type="button" id="btnCancelClearConfirm" class="top-btn">Hủy</button>` : ""}
+               </div>
+             </div>`
+          : ""
+      }
+    `;
+  }
+
+  drawer.innerHTML = `
+    <div class="drawer-head">
+      <span>Lịch sử trò chuyện</span>
+      <button type="button" id="btnCloseHistory" class="top-btn">${ICON_CLOSE}</button>
+    </div>
+    <div class="drawer-body">
+      <div class="tabs-bar">
+        <button type="button" class="tab-btn ${state.historyTab === "session" ? "active" : ""}" data-hist-tab="session">Phiên hiện tại (${state.chatThreads.length})</button>
+        <button type="button" class="tab-btn ${state.historyTab === "remote" ? "active" : ""}" data-hist-tab="remote">Trên Gemini Web${state.remoteChats.length ? ` (${state.remoteChats.length})` : ""}</button>
+      </div>
+      ${bodyHtml}
+    </div>
+  `;
+
+  el("btnCloseHistory").onclick = () => {
+    state.historyOpen = false;
+    state.confirmClearScope = "";
+    clearConfirmTimer();
+    renderHistoryDrawer();
+    renderTopBar();
+  };
+
+  drawer.querySelectorAll("[data-hist-tab]").forEach((btn) => {
+    btn.onclick = () => {
+      state.historyTab = btn.dataset.histTab;
+      state.confirmClearScope = "";
+      clearConfirmTimer();
+      renderHistoryDrawer();
+      if (state.historyTab === "remote" && state.remoteChats.length === 0 && !state.remoteLoading) {
+        loadRemoteHistory();
+      }
+    };
+  });
+
+  const searchInput = el("historySearchInput");
+  if (searchInput) {
+    searchInput.addEventListener("input", () => {
+      state.historySearch = searchInput.value;
+      renderHistoryDrawer();
+      const ref = el("historySearchInput");
+      if (ref) {
+        ref.focus?.();
+        try {
+          ref.setSelectionRange?.(ref.value.length, ref.value.length);
+        } catch {}
+      }
+    });
+  }
+
+  const btnNew = el("btnHistNewThread");
+  if (btnNew) btnNew.onclick = () => startNewChatThread();
+
+  drawer.querySelectorAll("[data-open-thread]").forEach((node) => {
+    node.onclick = () => switchChatThread(node.dataset.openThread);
+  });
+  drawer.querySelectorAll("[data-del-thread]").forEach((node) => {
+    node.onclick = (ev) => {
+      ev.stopPropagation?.();
+      deleteChatThread(node.dataset.delThread);
+    };
+  });
+
+  const btnToggleRem = el("btnToggleDeleteRemote");
+  if (btnToggleRem) {
+    btnToggleRem.onclick = () => {
+      state.deleteRemoteSync = !state.deleteRemoteSync;
+      renderHistoryDrawer();
+    };
+  }
+  const btnClearSess = el("btnClearSessionHistory");
+  if (btnClearSess) btnClearSess.onclick = () => triggerClearHistory("session");
+  const btnClearAll = el("btnClearAllHistory");
+  if (btnClearAll) btnClearAll.onclick = () => triggerClearHistory("all");
+  const btnClearRemAll = el("btnClearRemoteAll");
+  if (btnClearRemAll) btnClearRemAll.onclick = () => triggerClearHistory("remote_all");
+  const btnCancelConf = el("btnCancelClearConfirm");
+  if (btnCancelConf) {
+    btnCancelConf.onclick = () => {
+      state.confirmClearScope = "";
+      clearConfirmTimer();
+      renderHistoryDrawer();
+    };
+  }
+
+  const btnRefRem = el("btnRefreshRemoteHist");
+  if (btnRefRem) btnRefRem.onclick = () => loadRemoteHistory();
+  drawer.querySelectorAll("[data-read-remote]").forEach((node) => {
+    node.onclick = () => previewRemoteChat(node.dataset.readRemote);
+  });
+  drawer.querySelectorAll("[data-del-remote]").forEach((node) => {
+    node.onclick = (ev) => {
+      ev.stopPropagation?.();
+      deleteRemoteChat(node.dataset.delRemote);
+    };
+  });
+  const btnClosePrev = el("btnCloseRemotePrev");
+  if (btnClosePrev) {
+    btnClosePrev.onclick = () => {
+      state.remotePreview = null;
+      renderHistoryDrawer();
+    };
+  }
+}
+
 function render() {
   renderTopBar();
   renderHostModeBar();
@@ -2605,6 +3195,7 @@ function render() {
   renderAtPicker();
   renderSettingsPopover();
   renderDrawer();
+  renderHistoryDrawer();
 }
 
 function bindEvents() {
@@ -2633,7 +3224,11 @@ function bindEvents() {
 
   el("drawerBackdrop").onclick = () => {
     state.drawerOpen = false;
+    state.historyOpen = false;
+    state.confirmClearScope = "";
+    clearConfirmTimer();
     renderDrawer();
+    renderHistoryDrawer();
     renderTopBar();
   };
 

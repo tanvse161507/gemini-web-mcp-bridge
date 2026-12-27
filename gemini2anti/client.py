@@ -4,6 +4,7 @@ Module lõi quản lý kết nối và phiên làm việc với Google Gemini We
 
 import asyncio
 import copy
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -12,6 +13,7 @@ import tempfile
 import threading
 import time
 from typing import AsyncGenerator, Callable, Dict, List, Optional, Any, Tuple
+import uuid
 import weakref
 from curl_cffi.requests import Cookies
 from gemini_webapi import GeminiClient
@@ -233,12 +235,230 @@ def sanitize_chat_history_for_ui(items: List[Dict[str, Any]]) -> List[Dict[str, 
     return out
 
 
+def _get_panel_history_file() -> Path:
+    return _PANEL_CHATS_FILE.with_name(f"{_PANEL_CHATS_FILE.stem}_history.json")
+
+
+def _derive_thread_title(messages: List[Dict[str, Any]]) -> str:
+    for m in messages or []:
+        if isinstance(m, dict) and m.get("role") == "user":
+            txt = " ".join(str(m.get("text") or "").split())
+            if txt:
+                return txt[:56] + ("..." if len(txt) > 56 else "")
+    return "Cuộc trò chuyện Gemini Web"
+
+
+def _extract_remote_cids_from_messages(messages: List[Dict[str, Any]]) -> List[str]:
+    out: List[str] = []
+    seen = set()
+    for m in messages or []:
+        if not isinstance(m, dict):
+            continue
+        for key in ("_cp_after", "_cp_before"):
+            cp = m.get(key)
+            if isinstance(cp, dict):
+                meta = cp.get("session_metadata")
+                if isinstance(meta, list) and meta and isinstance(meta[0], str):
+                    cid = meta[0].strip()
+                    if cid.startswith("c_") and cid not in seen:
+                        seen.add(cid)
+                        out.append(cid)
+    return out
+
+
+def _format_rel_time_vi(ts_val: float) -> str:
+    try:
+        v = float(ts_val or 0.0)
+    except (TypeError, ValueError):
+        return ""
+    if v <= 0:
+        return ""
+    sec = v / 1000.0 if v > 1e12 else v
+    diff = time.time() - sec
+    if diff < 60:
+        return "Vừa xong"
+    if diff < 3600:
+        return f"{int(diff // 60)} phút trước"
+    if diff < 86400:
+        return f"{int(diff // 3600)} giờ trước"
+    try:
+        return datetime.fromtimestamp(sec).strftime("%d/%m %H:%M")
+    except (OSError, OverflowError, ValueError):
+        return ""
+
+
+def _read_all_panel_histories() -> Dict[str, Any]:
+    data = _read_json_dict(_get_panel_history_file())
+    return {k: v for k, v in data.items() if isinstance(v, dict)}
+
+
+def _load_conv_history_record_unlocked(
+    conv_key: str,
+) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, List[Dict[str, Any]]]]:
+    all_hist = _read_all_panel_histories()
+    all_chats = _read_all_panel_chats()
+    rec = all_hist.get(conv_key)
+    if isinstance(rec, dict) and isinstance(rec.get("threads"), list):
+        return copy.deepcopy(rec), all_hist, all_chats
+
+    legacy_msgs = all_chats.get(conv_key)
+    if isinstance(legacy_msgs, list) and legacy_msgs:
+        now_ms = int(time.time() * 1000)
+        first_ts = int(legacy_msgs[0].get("ts") or now_ms) if isinstance(legacy_msgs[0], dict) else now_ms
+        last_ts = int(legacy_msgs[-1].get("ts") or first_ts) if isinstance(legacy_msgs[-1], dict) else first_ts
+        last_model = "auto"
+        for m in reversed(legacy_msgs):
+            if isinstance(m, dict) and m.get("role") == "assistant" and m.get("model"):
+                last_model = str(m["model"])
+                break
+        cids = _extract_remote_cids_from_messages(legacy_msgs)
+        last_cp = (
+            legacy_msgs[-1].get("_cp_after")
+            if isinstance(legacy_msgs[-1], dict) and isinstance(legacy_msgs[-1].get("_cp_after"), dict)
+            else None
+        )
+        tid = "th_default"
+        thread_obj: Dict[str, Any] = {
+            "id": tid,
+            "title": _derive_thread_title(legacy_msgs),
+            "created_at": first_ts,
+            "updated_at": last_ts,
+            "model": last_model,
+            "remote_cid": cids[-1] if cids else "",
+            "messages": list(legacy_msgs),
+        }
+        if last_cp:
+            thread_obj["_checkpoint"] = last_cp
+        return {"active_thread_id": tid, "threads": [thread_obj]}, all_hist, all_chats
+
+    return {"active_thread_id": "", "threads": []}, all_hist, all_chats
+
+
+def _find_thread_by_id(rec: Dict[str, Any], tid: str) -> Optional[Dict[str, Any]]:
+    for t in rec.get("threads") or []:
+        if isinstance(t, dict) and t.get("id") == tid:
+            return t
+    return None
+
+
+def _persist_conv_history_record_unlocked(
+    conv_key: str,
+    rec: Dict[str, Any],
+    all_hist: Dict[str, Any],
+    all_chats: Dict[str, List[Dict[str, Any]]],
+) -> List[Dict[str, Any]]:
+    threads = [t for t in (rec.get("threads") or []) if isinstance(t, dict)]
+    rec["threads"] = threads
+    active_tid = str(rec.get("active_thread_id") or "")
+    active_thread = _find_thread_by_id(rec, active_tid) if active_tid else None
+    if active_thread is None and threads:
+        non_empty = [t for t in threads if t.get("messages")]
+        if non_empty:
+            active_thread = max(non_empty, key=lambda x: int(x.get("updated_at") or 0))
+            rec["active_thread_id"] = active_thread.get("id", "")
+        else:
+            rec["active_thread_id"] = threads[0].get("id", "")
+            active_thread = threads[0]
+
+    active_msgs = list(active_thread.get("messages") or []) if active_thread is not None else []
+    if threads:
+        all_hist[conv_key] = rec
+    else:
+        all_hist.pop(conv_key, None)
+
+    hist_file = _get_panel_history_file()
+    if all_hist or hist_file.exists():
+        try:
+            _atomic_write_json(hist_file, all_hist)
+        except Exception:
+            pass
+
+    if active_msgs:
+        all_chats[conv_key] = active_msgs
+    else:
+        all_chats.pop(conv_key, None)
+
+    if all_chats or _PANEL_CHATS_FILE.exists():
+        _write_all_panel_chats(all_chats)
+    return active_msgs
+
+
+def _build_thread_list_payload(rec: Dict[str, Any]) -> Dict[str, Any]:
+    active_tid = str(rec.get("active_thread_id") or "")
+    active_thread = _find_thread_by_id(rec, active_tid) if active_tid else None
+    active_msgs = list(active_thread.get("messages") or []) if active_thread is not None else []
+
+    out_threads: List[Dict[str, Any]] = []
+    for t in rec.get("threads") or []:
+        if not isinstance(t, dict):
+            continue
+        msgs = t.get("messages") or []
+        if not msgs:
+            continue
+        preview = ""
+        for m in reversed(msgs):
+            if isinstance(m, dict) and m.get("role") == "assistant" and m.get("text"):
+                preview = " ".join(str(m.get("text") or "").split())[:96]
+                break
+        if not preview:
+            preview = " ".join(str(msgs[-1].get("text") or "").split())[:96]
+        updated_at = int(t.get("updated_at") or t.get("created_at") or 0)
+        tid = str(t.get("id") or "")
+        out_threads.append(
+            {
+                "id": tid,
+                "title": str(t.get("title") or _derive_thread_title(msgs)),
+                "created_at": int(t.get("created_at") or updated_at),
+                "updated_at": updated_at,
+                "updated_label": _format_rel_time_vi(updated_at),
+                "message_count": len(msgs),
+                "turn_count": sum(1 for m in msgs if isinstance(m, dict) and m.get("role") == "user"),
+                "preview": preview,
+                "model": str(t.get("model") or "auto"),
+                "remote_cid": str(t.get("remote_cid") or ""),
+                "is_active": tid == active_tid,
+            }
+        )
+    out_threads.sort(key=lambda x: x["updated_at"], reverse=True)
+    return {
+        "active_thread_id": active_tid,
+        "is_new_empty": len(active_msgs) == 0,
+        "threads": out_threads,
+    }
+
+
+def _thread_restore_checkpoint(thread_obj: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not isinstance(thread_obj, dict):
+        return None
+    cp = thread_obj.get("_checkpoint")
+    if isinstance(cp, dict) and isinstance(cp.get("session_metadata"), list) and cp["session_metadata"]:
+        return cp
+    msgs = thread_obj.get("messages") or []
+    if msgs and isinstance(msgs[-1], dict):
+        last_cp = msgs[-1].get("_cp_after")
+        if isinstance(last_cp, dict) and isinstance(last_cp.get("session_metadata"), list) and last_cp["session_metadata"]:
+            return last_cp
+    if msgs:
+        return {"session_metadata": [], "session_model_tag": "", "synced_step": None}
+    return None
+
+
 def load_panel_chat_history(conv_key: str) -> List[Dict[str, Any]]:
-    """Đọc lịch sử chat trực tiếp của một phiên hội thoại."""
+    """Đọc lịch sử chat của thread đang mở thuộc phiên `conv_key` (chỉ-đọc, không ghi đĩa)."""
     with _FILE_THREAD_LOCK:
-        all_chats = _read_all_panel_chats()
-        items = all_chats.get(conv_key)
-        return list(items) if isinstance(items, list) else []
+        rec, _, _ = _load_conv_history_record_unlocked(conv_key)
+        active_tid = str(rec.get("active_thread_id") or "")
+        active_thread = _find_thread_by_id(rec, active_tid) if active_tid else None
+        if active_thread is None:
+            return []
+        return list(active_thread.get("messages") or [])
+
+
+def list_panel_chat_threads(conv_key: str) -> Dict[str, Any]:
+    """Liệt kê toàn bộ thread lịch sử đã lưu của phiên `conv_key` (chỉ-đọc)."""
+    with _FILE_THREAD_LOCK:
+        rec, _, _ = _load_conv_history_record_unlocked(conv_key)
+        return _build_thread_list_payload(rec)
 
 
 def append_panel_chat_exchange(
@@ -247,17 +467,196 @@ def append_panel_chat_exchange(
     assistant_msg: Dict[str, Any],
     max_messages: int = 60,
 ) -> List[Dict[str, Any]]:
-    """Lưu thêm 1 cặp hỏi/đáp vào lịch sử chat của phiên (giới hạn max_messages)."""
+    """Lưu thêm 1 cặp hỏi/đáp vào thread đang mở của phiên (tự tạo thread mới nếu chưa có)."""
     with _FILE_THREAD_LOCK:
-        all_chats = _read_all_panel_chats()
-        cur = list(all_chats.get(conv_key) or [])
+        rec, all_hist, all_chats = _load_conv_history_record_unlocked(conv_key)
+        active_tid = str(rec.get("active_thread_id") or "")
+        active_thread = _find_thread_by_id(rec, active_tid) if active_tid else None
+        now_ms = int(assistant_msg.get("ts") or time.time() * 1000)
+
+        if active_thread is None:
+            new_tid = "th_" + uuid.uuid4().hex[:10]
+            active_thread = {
+                "id": new_tid,
+                "title": _derive_thread_title([user_msg]),
+                "created_at": int(user_msg.get("ts") or now_ms),
+                "updated_at": now_ms,
+                "model": str(assistant_msg.get("model") or "auto"),
+                "remote_cid": "",
+                "messages": [],
+            }
+            rec["threads"].append(active_thread)
+            rec["active_thread_id"] = new_tid
+
+        cur = list(active_thread.get("messages") or [])
         cur.append(user_msg)
         cur.append(assistant_msg)
         if len(cur) > max_messages:
             cur = cur[-max_messages:]
-        all_chats[conv_key] = cur
-        _write_all_panel_chats(all_chats)
-        return cur
+        active_thread["messages"] = cur
+        if not active_thread.get("title") or active_thread.get("title") == "Cuộc trò chuyện Gemini Web":
+            active_thread["title"] = _derive_thread_title(cur)
+        active_thread["updated_at"] = now_ms
+        if assistant_msg.get("model"):
+            active_thread["model"] = str(assistant_msg["model"])
+
+        cp_after = assistant_msg.get("_cp_after")
+        if isinstance(cp_after, dict):
+            active_thread["_checkpoint"] = cp_after
+            meta = cp_after.get("session_metadata")
+            if isinstance(meta, list) and meta and isinstance(meta[0], str) and meta[0].startswith("c_"):
+                active_thread["remote_cid"] = meta[0]
+
+        # Giới hạn tối đa 50 thread có nội dung cho mỗi phiên
+        non_empty = [t for t in rec["threads"] if t.get("messages")]
+        if len(non_empty) > 50:
+            non_empty.sort(key=lambda x: int(x.get("updated_at") or 0), reverse=True)
+            keep_ids = {active_thread["id"]}
+            for t in non_empty:
+                if len(keep_ids) >= 50:
+                    break
+                keep_ids.add(t["id"])
+            rec["threads"] = [t for t in rec["threads"] if t.get("id") in keep_ids or not t.get("messages")]
+
+        return _persist_conv_history_record_unlocked(conv_key, rec, all_hist, all_chats)
+
+
+def create_new_panel_thread(
+    conv_key: str,
+    current_checkpoint: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Lưu lại thread hiện tại vào Lịch sử và mở một thread trống mới (thay thế /compact)."""
+    with _FILE_THREAD_LOCK:
+        rec, all_hist, all_chats = _load_conv_history_record_unlocked(conv_key)
+        active_tid = str(rec.get("active_thread_id") or "")
+        active_thread = _find_thread_by_id(rec, active_tid) if active_tid else None
+
+        if active_thread is not None:
+            if not (active_thread.get("messages") or []):
+                return _build_thread_list_payload(rec)
+            if (
+                isinstance(current_checkpoint, dict)
+                and isinstance(current_checkpoint.get("session_metadata"), list)
+                and current_checkpoint["session_metadata"]
+                and current_checkpoint["session_metadata"][0]
+            ):
+                active_thread["_checkpoint"] = current_checkpoint
+
+        now_ms = int(time.time() * 1000)
+        new_tid = "th_" + uuid.uuid4().hex[:10]
+        rec["threads"].append(
+            {
+                "id": new_tid,
+                "title": "Cuộc trò chuyện mới",
+                "created_at": now_ms,
+                "updated_at": now_ms,
+                "model": "auto",
+                "remote_cid": "",
+                "messages": [],
+            }
+        )
+        rec["active_thread_id"] = new_tid
+        _persist_conv_history_record_unlocked(conv_key, rec, all_hist, all_chats)
+        return _build_thread_list_payload(rec)
+
+
+def select_panel_thread(
+    conv_key: str,
+    thread_id: str,
+    current_checkpoint: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Chuyển sang 1 thread đã lưu trong Lịch sử và trả về checkpoint để khôi phục `ChatSession`."""
+    target_tid = (thread_id or "").strip()
+    if not target_tid:
+        return {"found": False}
+    with _FILE_THREAD_LOCK:
+        rec, all_hist, all_chats = _load_conv_history_record_unlocked(conv_key)
+        target = _find_thread_by_id(rec, target_tid)
+        if target is None:
+            return {"found": False}
+
+        active_tid = str(rec.get("active_thread_id") or "")
+        active_thread = _find_thread_by_id(rec, active_tid) if active_tid else None
+        if (
+            active_thread is not None
+            and active_thread.get("id") != target_tid
+            and active_thread.get("messages")
+            and isinstance(current_checkpoint, dict)
+            and isinstance(current_checkpoint.get("session_metadata"), list)
+            and current_checkpoint["session_metadata"]
+            and current_checkpoint["session_metadata"][0]
+        ):
+            active_thread["_checkpoint"] = current_checkpoint
+
+        # Dọn các thread nháp rỗng khác
+        rec["threads"] = [
+            t for t in rec["threads"] if t.get("id") == target_tid or (t.get("messages") or [])
+        ]
+        rec["active_thread_id"] = target_tid
+        msgs = _persist_conv_history_record_unlocked(conv_key, rec, all_hist, all_chats)
+        payload = _build_thread_list_payload(rec)
+        return {
+            "found": True,
+            "messages": msgs,
+            "restore_checkpoint": _thread_restore_checkpoint(target),
+            **payload,
+        }
+
+
+def delete_panel_thread(conv_key: str, thread_id: str = "") -> Dict[str, Any]:
+    """Xóa 1 thread khỏi Lịch sử của phiên; trả về danh sách `remote_cid` cần xóa trên Google Web."""
+    with _FILE_THREAD_LOCK:
+        rec, all_hist, all_chats = _load_conv_history_record_unlocked(conv_key)
+        cur_active_tid = str(rec.get("active_thread_id") or "")
+        target_tid = (thread_id or "").strip() or cur_active_tid
+        target = _find_thread_by_id(rec, target_tid) if target_tid else None
+
+        if target is None:
+            return {
+                "found": False,
+                "deleted_thread_id": target_tid,
+                "deleted_was_active": target_tid == cur_active_tid or not target_tid,
+                "remote_cids": [],
+                "messages": [],
+                "restore_checkpoint": None,
+                **_build_thread_list_payload(rec),
+            }
+
+        deleted_was_active = target.get("id") == cur_active_tid
+        remote_cids: List[str] = []
+        rcid = str(target.get("remote_cid") or "").strip()
+        if rcid.startswith("c_"):
+            remote_cids.append(rcid)
+        for c in _extract_remote_cids_from_messages(target.get("messages") or []):
+            if c not in remote_cids:
+                remote_cids.append(c)
+
+        rec["threads"] = [
+            t
+            for t in rec["threads"]
+            if t.get("id") != target.get("id") and (t.get("messages") or [])
+        ]
+
+        new_active_obj: Optional[Dict[str, Any]] = None
+        if deleted_was_active:
+            if rec["threads"]:
+                new_active_obj = max(rec["threads"], key=lambda x: int(x.get("updated_at") or 0))
+                rec["active_thread_id"] = str(new_active_obj.get("id") or "")
+            else:
+                rec["active_thread_id"] = ""
+        else:
+            new_active_obj = _find_thread_by_id(rec, cur_active_tid)
+
+        active_msgs = _persist_conv_history_record_unlocked(conv_key, rec, all_hist, all_chats)
+        return {
+            "found": True,
+            "deleted_thread_id": str(target.get("id") or ""),
+            "deleted_was_active": deleted_was_active,
+            "remote_cids": remote_cids,
+            "messages": active_msgs,
+            "restore_checkpoint": _thread_restore_checkpoint(new_active_obj) if deleted_was_active else None,
+            **_build_thread_list_payload(rec),
+        }
 
 
 def revert_panel_chat_from(
@@ -267,12 +666,14 @@ def revert_panel_chat_from(
     message_text: str = "",
 ) -> Dict[str, Any]:
     """
-    Cắt bỏ tin nhắn `user` mục tiêu cùng toàn bộ các lượt phía sau trong `panel_chats.json`.
-    Trả về checkpoint cần khôi phục để đồng bộ ngược lại `ChatSession` của Gemini Web.
+    Cắt bỏ tin nhắn `user` mục tiêu cùng toàn bộ các lượt phía sau trong thread đang mở.
+    Giữ nguyên các thread khác đã lưu trong Lịch sử.
     """
     with _FILE_THREAD_LOCK:
-        all_chats = _read_all_panel_chats()
-        cur = list(all_chats.get(conv_key) or [])
+        rec, all_hist, all_chats = _load_conv_history_record_unlocked(conv_key)
+        active_tid = str(rec.get("active_thread_id") or "")
+        active_thread = _find_thread_by_id(rec, active_tid) if active_tid else None
+        cur = list(active_thread.get("messages") or []) if active_thread is not None else []
         cut_idx = -1
 
         if message_ts and message_ts > 0:
@@ -295,7 +696,7 @@ def revert_panel_chat_from(
                     cut_idx = i
                     break
 
-        if cut_idx < 0:
+        if cut_idx < 0 or active_thread is None:
             return {
                 "found": False,
                 "cut_idx": -1,
@@ -311,6 +712,8 @@ def revert_panel_chat_from(
 
         if not kept:
             restore_checkpoint: Optional[Dict[str, Any]] = None
+            rec["threads"] = [t for t in rec["threads"] if t.get("id") != active_thread.get("id")]
+            rec["active_thread_id"] = ""
         else:
             cp_b = target_user.get("_cp_before")
             cp_a = kept[-1].get("_cp_after") if isinstance(kept[-1], dict) else None
@@ -324,12 +727,15 @@ def revert_panel_chat_from(
                     "session_model_tag": "",
                     "synced_step": None,
                 }
+            active_thread["messages"] = kept
+            active_thread["updated_at"] = int(kept[-1].get("ts") or time.time() * 1000)
+            active_thread["title"] = _derive_thread_title(kept)
+            if restore_checkpoint and restore_checkpoint.get("session_metadata"):
+                active_thread["_checkpoint"] = restore_checkpoint
+            else:
+                active_thread.pop("_checkpoint", None)
 
-        if kept:
-            all_chats[conv_key] = kept
-        else:
-            all_chats.pop(conv_key, None)
-        _write_all_panel_chats(all_chats)
+        _persist_conv_history_record_unlocked(conv_key, rec, all_hist, all_chats)
 
         return {
             "found": True,
@@ -341,13 +747,74 @@ def revert_panel_chat_from(
         }
 
 
-def clear_panel_chat_history(conv_key: str) -> None:
-    """Xóa lịch sử chat trực tiếp đã lưu của một phiên."""
+def clear_panel_chat_history(conv_key: str) -> List[str]:
+    """Xóa toàn bộ lịch sử (mọi thread) của 1 phiên và trả danh sách `remote_cid` để đồng bộ xóa."""
     with _FILE_THREAD_LOCK:
-        all_chats = _read_all_panel_chats()
-        if conv_key in all_chats:
-            del all_chats[conv_key]
+        rec, all_hist, all_chats = _load_conv_history_record_unlocked(conv_key)
+        remote_cids: List[str] = []
+        seen = set()
+        for t in rec.get("threads") or []:
+            if not isinstance(t, dict):
+                continue
+            rcid = str(t.get("remote_cid") or "").strip()
+            if rcid.startswith("c_") and rcid not in seen:
+                seen.add(rcid)
+                remote_cids.append(rcid)
+            for c in _extract_remote_cids_from_messages(t.get("messages") or []):
+                if c not in seen:
+                    seen.add(c)
+                    remote_cids.append(c)
+        all_hist.pop(conv_key, None)
+        all_chats.pop(conv_key, None)
+        hist_file = _get_panel_history_file()
+        if hist_file.exists() or all_hist:
+            try:
+                _atomic_write_json(hist_file, all_hist)
+            except Exception:
+                pass
+        if _PANEL_CHATS_FILE.exists() or all_chats:
             _write_all_panel_chats(all_chats)
+        return remote_cids
+
+
+def clear_all_panel_chat_histories() -> Dict[str, Any]:
+    """Xóa toàn bộ lịch sử chat của TẤT CẢ phiên cục bộ; trả về `conv_keys` và `remote_cids`."""
+    with _FILE_THREAD_LOCK:
+        all_hist = _read_all_panel_histories()
+        all_chats = _read_all_panel_chats()
+        conv_keys = sorted(set(all_hist.keys()) | set(all_chats.keys()))
+        remote_cids: List[str] = []
+        seen = set()
+        for ck in conv_keys:
+            rec = all_hist.get(ck)
+            if isinstance(rec, dict) and isinstance(rec.get("threads"), list):
+                for t in rec["threads"]:
+                    if not isinstance(t, dict):
+                        continue
+                    rcid = str(t.get("remote_cid") or "").strip()
+                    if rcid.startswith("c_") and rcid not in seen:
+                        seen.add(rcid)
+                        remote_cids.append(rcid)
+                    for c in _extract_remote_cids_from_messages(t.get("messages") or []):
+                        if c not in seen:
+                            seen.add(c)
+                            remote_cids.append(c)
+            legacy_msgs = all_chats.get(ck)
+            if isinstance(legacy_msgs, list):
+                for c in _extract_remote_cids_from_messages(legacy_msgs):
+                    if c not in seen:
+                        seen.add(c)
+                        remote_cids.append(c)
+
+        hist_file = _get_panel_history_file()
+        if hist_file.exists():
+            try:
+                _atomic_write_json(hist_file, {})
+            except Exception:
+                pass
+        if _PANEL_CHATS_FILE.exists():
+            _write_all_panel_chats({})
+        return {"conv_keys": conv_keys, "remote_cids": remote_cids}
 
 
 def load_session_workspaces(cid: str) -> List[str]:
@@ -427,9 +894,43 @@ async def async_revert_panel_chat_from(
         )
 
 
-async def async_clear_panel_chat_history(conv_key: str) -> None:
+async def async_clear_panel_chat_history(conv_key: str) -> List[str]:
     async with get_persist_lock():
-        clear_panel_chat_history(conv_key)
+        return clear_panel_chat_history(conv_key)
+
+
+async def async_list_panel_chat_threads(conv_key: str) -> Dict[str, Any]:
+    async with get_persist_lock():
+        return list_panel_chat_threads(conv_key)
+
+
+async def async_create_new_panel_thread(
+    conv_key: str,
+    current_checkpoint: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    async with get_persist_lock():
+        return create_new_panel_thread(conv_key, current_checkpoint=current_checkpoint)
+
+
+async def async_select_panel_thread(
+    conv_key: str,
+    thread_id: str,
+    current_checkpoint: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    async with get_persist_lock():
+        return select_panel_thread(
+            conv_key, thread_id, current_checkpoint=current_checkpoint
+        )
+
+
+async def async_delete_panel_thread(conv_key: str, thread_id: str = "") -> Dict[str, Any]:
+    async with get_persist_lock():
+        return delete_panel_thread(conv_key, thread_id=thread_id)
+
+
+async def async_clear_all_panel_chat_histories() -> Dict[str, Any]:
+    async with get_persist_lock():
+        return clear_all_panel_chat_histories()
 
 
 async def async_load_session_workspaces(cid: str) -> List[str]:
@@ -1711,6 +2212,97 @@ class GeminiWebBridge:
                 del self._sessions[session_id]
                 return True
             return False
+
+    async def list_remote_chats(self, limit: int = 25) -> List[Dict[str, Any]]:
+        """Lấy danh sách lịch sử hội thoại trên tài khoản gemini.google.com/app."""
+        client = await self.init_client()
+        fetch_fn = getattr(client, "_fetch_recent_chats", None)
+        if callable(fetch_fn):
+            try:
+                await asyncio.wait_for(
+                    fetch_fn(recent=max(13, min(int(limit), 40))), timeout=15.0
+                )
+            except Exception:
+                pass
+        list_fn = getattr(client, "list_chats", None)
+        raw = list_fn() if callable(list_fn) else []
+        out: List[Dict[str, Any]] = []
+        for c in raw or []:
+            cid = str(getattr(c, "cid", "") or "").strip()
+            if not cid:
+                continue
+            ts = float(getattr(c, "timestamp", 0.0) or 0.0)
+            out.append(
+                {
+                    "cid": cid,
+                    "title": str(getattr(c, "title", "") or cid),
+                    "is_pinned": bool(getattr(c, "is_pinned", False)),
+                    "timestamp": ts,
+                    "updated_label": _format_rel_time_vi(ts),
+                }
+            )
+        out.sort(key=lambda x: (not x["is_pinned"], -x["timestamp"]))
+        return out
+
+    async def read_remote_chat(self, cid: str, limit: int = 12) -> Dict[str, Any]:
+        """Đọc chi tiết chỉ-đọc 1 cuộc trò chuyện trên gemini.google.com/app."""
+        clean_cid = (cid or "").strip()
+        if not clean_cid.startswith("c_"):
+            return {"ok": False, "cid": clean_cid, "error": "Mã cuộc trò chuyện Gemini Web không hợp lệ."}
+        client = await self.init_client()
+        read_fn = getattr(client, "read_chat", None)
+        if not callable(read_fn):
+            return {"ok": False, "cid": clean_cid, "error": "Phiên bản gemini_webapi chưa hỗ trợ read_chat."}
+        hist = await asyncio.wait_for(read_fn(clean_cid, limit=max(1, min(int(limit), 30))), timeout=20.0)
+        if hist is None:
+            return {"ok": False, "cid": clean_cid, "error": "Không đọc được nội dung cuộc trò chuyện (có thể đã bị xóa)."}
+        raw_turns = list(getattr(hist, "turns", None) or [])
+        turns_chrono: List[Dict[str, Any]] = []
+        for t in reversed(raw_turns):
+            role = "user" if getattr(t, "role", "") == "user" else "assistant"
+            mo = getattr(t, "model_output", None)
+            turns_chrono.append(
+                {
+                    "role": role,
+                    "text": str(getattr(t, "text", "") or ""),
+                    "thoughts": getattr(mo, "thoughts", None) if mo is not None else None,
+                }
+            )
+        return {"ok": True, "cid": clean_cid, "turns": turns_chrono}
+
+    async def delete_remote_chats(self, cids: List[str]) -> Dict[str, Any]:
+        """Xóa best-effort một hoặc nhiều cuộc trò chuyện trên gemini.google.com/app."""
+        unique_cids: List[str] = []
+        seen = set()
+        for c in cids or []:
+            cs = str(c or "").strip()
+            if cs.startswith("c_") and cs not in seen:
+                seen.add(cs)
+                unique_cids.append(cs)
+        if not unique_cids:
+            return {"deleted": [], "failed": []}
+
+        deleted: List[str] = []
+        failed: List[str] = []
+        try:
+            client = await self.init_client()
+        except Exception:
+            return {"deleted": [], "failed": unique_cids}
+
+        del_fn = getattr(client, "delete_chat", None)
+        if not callable(del_fn):
+            return {"deleted": [], "failed": unique_cids}
+
+        for cs in unique_cids:
+            try:
+                await asyncio.wait_for(del_fn(cs), timeout=10.0)
+                deleted.append(cs)
+                rc = getattr(client, "_recent_chats", None)
+                if isinstance(rc, list):
+                    client._recent_chats = [x for x in rc if getattr(x, "cid", "") != cs]
+            except Exception:
+                failed.append(cs)
+        return {"deleted": deleted, "failed": failed}
 
     async def deep_research(self, topic: str) -> Dict[str, Any]:
         """

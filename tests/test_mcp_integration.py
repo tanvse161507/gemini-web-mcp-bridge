@@ -1177,6 +1177,162 @@ class TestMcpIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Wrong refusal reply", seen_prompts[0])
         self.assertIn("Rewritten clear question", seen_prompts[0])
 
+    async def test_multi_thread_history_new_switch_delete_and_clear_isolation(self) -> None:
+        self._create_user_session(self.cid_a, "History Session A")
+        self._create_user_session(self.cid_b, "History Session B")
+        deleted_remote: list[str] = []
+        turn_no = {"n": 0}
+
+        class _HistSess:
+            def __init__(self, metadata=None, model=None):
+                self.metadata = list(metadata) if metadata else []
+                self.model = model
+
+            async def send_message(self, prompt: str, extended_thinking: bool = True):
+                turn_no["n"] += 1
+                k = turn_no["n"]
+                self.metadata = [f"c_remote_{k}", f"r_{k}", f"rc_{k}"]
+                return SimpleNamespace(text=f"Hist reply {k}", thoughts=None, citations=[], images=[])
+
+        class _HistClient(_FakeGeminiClient):
+            def start_chat(self, metadata=None, model=None):
+                return _HistSess(metadata=metadata, model=model)
+
+            async def delete_chat(self, cid: str):
+                deleted_remote.append(cid)
+
+        # Seed legacy single-array panel_chats.json for A (must auto-import as Thread 1)
+        self.chats_file.write_text(
+            json.dumps(
+                {
+                    self.cid_a: [
+                        {
+                            "role": "user",
+                            "text": "Legacy Thread 1 Q",
+                            "ts": 1001,
+                            "_cp_before": {"session_metadata": [], "session_model_tag": "", "synced_step": None},
+                        },
+                        {
+                            "role": "assistant",
+                            "text": "Legacy Thread 1 A",
+                            "ts": 1002,
+                            "model": "auto",
+                            "_cp_after": {
+                                "session_metadata": ["c_legacy_1", "r_leg_1", "rc_leg_1"],
+                                "session_model_tag": "auto",
+                                "synced_step": 1,
+                            },
+                        },
+                    ]
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        with patch.object(client_mod, "GeminiClient", side_effect=lambda *a, **kw: _HistClient()):
+            # Seed Session B (must stay isolated across all A deletes/clears)
+            await mcp_server.app_direct_chat("B Only Q", conversation_id=self.cid_b, client_ts=2001)
+            sel_a0 = await mcp_server.app_select_conversation(self.cid_a)
+            self.assertEqual(len(sel_a0.structured_content["chat_threads"]), 1)
+            t1_id = sel_a0.structured_content["chat_threads"][0]["id"]
+            self.assertEqual(sel_a0.structured_content["chat_threads"][0]["title"], "Legacy Thread 1 Q")
+
+            # "+ Mới" archives Thread 1 and opens empty Thread 2
+            new_res = await mcp_server.app_new_chat_thread(conversation_id=self.cid_a, sync_transcript=True)
+            self.assertFalse(new_res.is_error)
+            self.assertEqual(new_res.structured_content["chat_history"], [])
+            self.assertTrue(new_res.structured_content["is_new_empty"])
+            self.assertEqual(len(new_res.structured_content["chat_threads"]), 1)
+            self.assertFalse(self.bridge.has_session(f"panel_{self.cid_a}"))
+
+            # Chat in Thread 2
+            r2 = await mcp_server.app_direct_chat("Thread 2 Q", conversation_id=self.cid_a, client_ts=3001)
+            t2_id = r2.structured_content["active_thread_id"]
+            t2_remote = self.bridge.get_session_checkpoint(f"panel_{self.cid_a}")["session_metadata"][0]
+            self.assertEqual(len(r2.structured_content["chat_threads"]), 2)
+            self.assertNotEqual(t1_id, t2_id)
+
+            # Switch back to Thread 1 -> restores messages & Thread 1 checkpoint metadata
+            sw1 = await mcp_server.app_select_chat_thread(t1_id, conversation_id=self.cid_a, sync_transcript=True)
+            self.assertFalse(sw1.is_error)
+            self.assertEqual(sw1.structured_content["chat_history"][0]["text"], "Legacy Thread 1 Q")
+            cp1 = self.bridge.get_session_checkpoint(f"panel_{self.cid_a}")
+            self.assertEqual(cp1["session_metadata"], ["c_legacy_1", "r_leg_1", "rc_leg_1"])
+
+            # Delete Thread 2 -> syncs delete_chat(t2_remote), keeps Thread 1 active
+            del2 = await mcp_server.app_delete_chat_thread(
+                t2_id, conversation_id=self.cid_a, sync_transcript=True, delete_remote=True
+            )
+            self.assertFalse(del2.is_error)
+            self.assertIn(t2_remote, deleted_remote)
+            self.assertEqual(len(del2.structured_content["chat_threads"]), 1)
+            self.assertEqual(del2.structured_content["chat_threads"][0]["id"], t1_id)
+
+            # Clear all history for Session A -> deletes c_legacy_1, leaves Session B untouched
+            clr_a = await mcp_server.app_clear_chat_history(
+                conversation_id=self.cid_a, sync_transcript=True, scope="session", delete_remote=True
+            )
+            self.assertFalse(clr_a.is_error)
+            self.assertIn("c_legacy_1", deleted_remote)
+            self.assertEqual(clr_a.structured_content["chat_threads"], [])
+            self.assertFalse(self.bridge.has_session(f"panel_{self.cid_a}"))
+            self.assertTrue(self.bridge.has_session(f"panel_{self.cid_b}"))
+            self.assertEqual(len(client_mod.load_panel_chat_history(self.cid_b)), 1 + 1)
+
+    async def test_app_remote_history_list_read_redact_and_delete(self) -> None:
+        rem_items = [
+            SimpleNamespace(cid="c_alpha", title="Alpha Chat", is_pinned=False, timestamp=1700000000.0),
+            SimpleNamespace(cid="c_beta", title="Beta Pinned", is_pinned=True, timestamp=1699999000.0),
+        ]
+        deleted_cids: list[str] = []
+
+        class _RemoteClient(_FakeGeminiClient):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+                self._recent_chats = list(rem_items)
+
+            async def _fetch_recent_chats(self, recent: int = 13):
+                return None
+
+            def list_chats(self):
+                return list(self._recent_chats)
+
+            async def read_chat(self, cid: str, limit: int = 10):
+                return SimpleNamespace(
+                    cid=cid,
+                    turns=[
+                        SimpleNamespace(
+                            role="model",
+                            text="Answer with key ghp_1234567890abcdefghijklmnop",
+                            model_output=SimpleNamespace(thoughts="Secret thought sk-1234567890abcdef1234"),
+                        ),
+                        SimpleNamespace(role="user", text="User question", model_output=None),
+                    ],
+                )
+
+            async def delete_chat(self, cid: str):
+                deleted_cids.append(cid)
+
+        with patch.object(client_mod, "GeminiClient", side_effect=lambda *a, **kw: _RemoteClient()):
+            lst = await mcp_server.app_remote_history(action="list")
+            self.assertFalse(lst.is_error)
+            self.assertEqual([c["cid"] for c in lst.structured_content["remote_chats"]], ["c_beta", "c_alpha"])
+
+            rd = await mcp_server.app_remote_history(action="read", cid="c_alpha")
+            self.assertFalse(rd.is_error)
+            turns = rd.structured_content["turns"]
+            # Chronological order: user first, assistant second
+            self.assertEqual(turns[0]["role"], "user")
+            self.assertIn("[REDACTED]", turns[1]["text"])
+            self.assertNotIn("ghp_1234567890abcdefghijklmnop", turns[1]["text"])
+            self.assertIn("[REDACTED]", turns[1]["thoughts"])
+
+            dl = await mcp_server.app_remote_history(action="delete_batch", cids=["c_alpha", "c_beta"])
+            self.assertFalse(dl.is_error)
+            self.assertEqual(deleted_cids, ["c_alpha", "c_beta"])
+            self.assertEqual(dl.structured_content["deleted"], ["c_alpha", "c_beta"])
+
 
 if __name__ == "__main__":
     unittest.main()

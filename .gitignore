@@ -62,6 +62,8 @@ day_len_github.ps1
 ui_src/node_modules/
 panel_state.json
 panel_chats.json
+panel_chats_history.json
 panel_workspaces.json
+panel_*.json
 
 

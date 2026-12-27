@@ -33,6 +33,11 @@ from gemini2anti.client import (
     async_append_panel_chat_exchange,
     async_revert_panel_chat_from,
     async_clear_panel_chat_history,
+    async_list_panel_chat_threads,
+    async_create_new_panel_thread,
+    async_select_panel_thread,
+    async_delete_panel_thread,
+    async_clear_all_panel_chat_histories,
     async_load_session_workspaces,
     async_save_session_workspaces,
 )
@@ -269,6 +274,7 @@ async def _context_state_strict(
     """
     recent = list_recent_conversations(limit=12)
     if not sync_transcript:
+        tstate = await async_list_panel_chat_threads("standalone")
         return {
             "recent_conversations": recent,
             "active_conversation": None,
@@ -280,6 +286,7 @@ async def _context_state_strict(
             "chat_history": sanitize_chat_history_for_ui(
                 await async_load_panel_chat_history("standalone")
             ),
+            "thread_state": tstate,
             "error": None,
         }
 
@@ -298,6 +305,7 @@ async def _context_state_strict(
         chat_history = sanitize_chat_history_for_ui(
             await async_load_panel_chat_history(conv_id)
         )
+        tstate = await async_list_panel_chat_threads(conv_id)
         return {
             "recent_conversations": recent,
             "active_conversation": active_conv,
@@ -307,6 +315,7 @@ async def _context_state_strict(
             "conv_key": conv_id,
             "session_context": session_context,
             "chat_history": chat_history,
+            "thread_state": tstate,
             "error": None,
         }
 
@@ -319,6 +328,7 @@ async def _context_state_strict(
         "conv_key": "unpinned",
         "session_context": dict(_EMPTY_SESSION_CONTEXT),
         "chat_history": [],
+        "thread_state": {"active_thread_id": "", "is_new_empty": True, "threads": []},
         "error": res.get("error"),
     }
 
@@ -351,6 +361,9 @@ def _safe_status_payload_from_ctx_state(
         "ambiguous_candidates": ctx_state["ambiguous_candidates"],
         "session_context": ctx_state["session_context"],
         "chat_history": ctx_state["chat_history"],
+        "active_thread_id": (ctx_state.get("thread_state") or {}).get("active_thread_id", ""),
+        "is_new_empty": bool((ctx_state.get("thread_state") or {}).get("is_new_empty", True)),
+        "chat_threads": (ctx_state.get("thread_state") or {}).get("threads") or [],
         "host_conversation_id": host_conversation_id,
         "degraded_models": degraded,
         "active_job": _get_active_job_for_conv(ctx_state.get("conv_key") or ""),
@@ -523,6 +536,9 @@ async def app_select_conversation(
         "active_conversation": ctx_state["active_conversation"],
         "session_context": ctx_state["session_context"],
         "chat_history": ctx_state["chat_history"],
+        "active_thread_id": (ctx_state.get("thread_state") or {}).get("active_thread_id", ""),
+        "is_new_empty": bool((ctx_state.get("thread_state") or {}).get("is_new_empty", True)),
+        "chat_threads": (ctx_state.get("thread_state") or {}).get("threads") or [],
         "degraded_models": bridge.list_degraded_models(),
         "active_job": _get_active_job_for_conv(ctx_state.get("conv_key") or ""),
     }
@@ -1422,6 +1438,7 @@ async def _execute_direct_chat_core(
         if fallback_from:
             assistant_entry["fallback_from"] = fallback_from
         saved_chats = await async_append_panel_chat_exchange(conv_key, user_entry, assistant_entry)
+        tstate = await async_list_panel_chat_threads(conv_key)
 
         payload: Dict[str, Any] = {
             "ok": True,
@@ -1440,6 +1457,9 @@ async def _execute_direct_chat_core(
             "images": images,
             "session_id": eff_session_id,
             "chat_history": sanitize_chat_history_for_ui(saved_chats),
+            "active_thread_id": tstate["active_thread_id"],
+            "is_new_empty": tstate["is_new_empty"],
+            "chat_threads": tstate["threads"],
         }
         if fallback_from:
             payload["fallback_from"] = fallback_from
@@ -1724,6 +1744,7 @@ async def app_revert_chat(
     )
     if rev["found"]:
         await bridge.restore_session_checkpoint(eff_session_id, rev["restore_checkpoint"])
+    tstate = await async_list_panel_chat_threads(conv_key)
 
     target_user = rev.get("target_user") or {}
     return mcp_types.CallToolResult(
@@ -1744,8 +1765,250 @@ async def app_revert_chat(
             "restored_text": target_user.get("text", str(message_text or "")),
             "restored_attachments": target_user.get("attachments") or [],
             "chat_history": sanitize_chat_history_for_ui(rev["kept"]),
+            "active_thread_id": tstate["active_thread_id"],
+            "is_new_empty": tstate["is_new_empty"],
+            "chat_threads": tstate["threads"],
             "conv_key": conv_key,
         },
+    )
+
+
+@mcp.tool(name="app_new_chat_thread", meta=APP_ONLY_META)
+async def app_new_chat_thread(
+    conversation_id: str = "",
+    sync_transcript: bool = True,
+) -> mcp_types.CallToolResult:
+    """App-only: lưu đoạn chat hiện tại vào Lịch sử và tạo cuộc trò chuyện trống mới (thay cho /compact)."""
+    conv_key, eff_session_id, _, err_res = _validate_direct_chat_session(
+        sync_transcript=sync_transcript,
+        conversation_id=conversation_id,
+    )
+    if err_res is not None:
+        return err_res
+
+    await _cancel_active_jobs_for_conv(conv_key)
+    cp = bridge.get_session_checkpoint(eff_session_id)
+    tstate = await async_create_new_panel_thread(conv_key, current_checkpoint=cp)
+    await bridge.reset_session(session_id=eff_session_id)
+    return mcp_types.CallToolResult(
+        content=[mcp_types.TextContent(type="text", text="Created new chat thread")],
+        structured_content={
+            "ok": True,
+            "chat_history": [],
+            "active_thread_id": tstate["active_thread_id"],
+            "is_new_empty": True,
+            "chat_threads": tstate["threads"],
+            "conv_key": conv_key,
+        },
+    )
+
+
+@mcp.tool(name="app_select_chat_thread", meta=APP_ONLY_META)
+async def app_select_chat_thread(
+    thread_id: str,
+    conversation_id: str = "",
+    sync_transcript: bool = True,
+) -> mcp_types.CallToolResult:
+    """App-only: mở lại 1 cuộc trò chuyện đã lưu trong Lịch sử và khôi phục checkpoint `ChatSession`."""
+    conv_key, eff_session_id, _, err_res = _validate_direct_chat_session(
+        sync_transcript=sync_transcript,
+        conversation_id=conversation_id,
+    )
+    if err_res is not None:
+        return err_res
+
+    await _cancel_active_jobs_for_conv(conv_key)
+    cp = bridge.get_session_checkpoint(eff_session_id)
+    sel = await async_select_panel_thread(conv_key, thread_id, current_checkpoint=cp)
+    if not sel.get("found"):
+        msg = f"Không tìm thấy cuộc trò chuyện '{thread_id}' trong lịch sử phiên này."
+        return mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text=msg)],
+            structured_content={"ok": False, "error": msg},
+            is_error=True,
+        )
+
+    await bridge.restore_session_checkpoint(eff_session_id, sel.get("restore_checkpoint"))
+    return mcp_types.CallToolResult(
+        content=[mcp_types.TextContent(type="text", text=f"Selected thread {thread_id}")],
+        structured_content={
+            "ok": True,
+            "active_thread_id": sel["active_thread_id"],
+            "is_new_empty": sel["is_new_empty"],
+            "chat_threads": sel["threads"],
+            "chat_history": sanitize_chat_history_for_ui(sel["messages"]),
+            "conv_key": conv_key,
+        },
+    )
+
+
+@mcp.tool(name="app_delete_chat_thread", meta=APP_ONLY_META)
+async def app_delete_chat_thread(
+    thread_id: str = "",
+    conversation_id: str = "",
+    sync_transcript: bool = True,
+    delete_remote: bool = True,
+) -> mcp_types.CallToolResult:
+    """App-only: xóa 1 cuộc trò chuyện khỏi Lịch sử (và tùy chọn xóa đồng bộ trên gemini.google.com/app)."""
+    conv_key, eff_session_id, _, err_res = _validate_direct_chat_session(
+        sync_transcript=sync_transcript,
+        conversation_id=conversation_id,
+    )
+    if err_res is not None:
+        return err_res
+
+    if not (thread_id or "").strip():
+        await _cancel_active_jobs_for_conv(conv_key)
+    else:
+        tstate_before = await async_list_panel_chat_threads(conv_key)
+        if tstate_before.get("active_thread_id") == thread_id.strip():
+            await _cancel_active_jobs_for_conv(conv_key)
+
+    res = await async_delete_panel_thread(conv_key, thread_id=thread_id)
+    if res.get("deleted_was_active"):
+        if res.get("restore_checkpoint"):
+            await bridge.restore_session_checkpoint(eff_session_id, res["restore_checkpoint"])
+        else:
+            await bridge.reset_session(session_id=eff_session_id)
+
+    remote_deleted: List[str] = []
+    if delete_remote and res.get("remote_cids"):
+        rem = await bridge.delete_remote_chats(res["remote_cids"])
+        remote_deleted = rem.get("deleted") or []
+
+    return mcp_types.CallToolResult(
+        content=[mcp_types.TextContent(type="text", text="Deleted chat thread")],
+        structured_content={
+            "ok": True,
+            "found": bool(res.get("found")),
+            "deleted_was_active": bool(res.get("deleted_was_active")),
+            "remote_deleted": remote_deleted,
+            "active_thread_id": res.get("active_thread_id", ""),
+            "is_new_empty": bool(res.get("is_new_empty", True)),
+            "chat_threads": res.get("threads") or [],
+            "chat_history": sanitize_chat_history_for_ui(res.get("messages") or []),
+            "conv_key": conv_key,
+        },
+    )
+
+
+@mcp.tool(name="app_clear_chat_history", meta=APP_ONLY_META)
+async def app_clear_chat_history(
+    conversation_id: str = "",
+    sync_transcript: bool = True,
+    scope: str = "session",
+    delete_remote: bool = True,
+) -> mcp_types.CallToolResult:
+    """App-only: xóa toàn bộ lịch sử trò chuyện theo phiên (`scope='session'`) hoặc toàn cục (`scope='all'`)."""
+    sc_val = (scope or "session").strip().lower()
+    if sc_val == "all":
+        running_keys = {
+            str(j.get("conv_key") or "")
+            for j in list(_DIRECT_CHAT_JOBS.values())
+            if j.get("status") == "running"
+        }
+        for ck in running_keys:
+            if ck:
+                await _cancel_active_jobs_for_conv(ck)
+        cleared = await async_clear_all_panel_chat_histories()
+        for sid in list(bridge._sessions.keys()):
+            if sid.startswith("panel_"):
+                await bridge.reset_session(session_id=sid)
+        remote_deleted: List[str] = []
+        if delete_remote and cleared.get("remote_cids"):
+            rem = await bridge.delete_remote_chats(cleared["remote_cids"])
+            remote_deleted = rem.get("deleted") or []
+        return mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text="Cleared all chat history")],
+            structured_content={
+                "ok": True,
+                "scope": "all",
+                "remote_deleted": remote_deleted,
+                "chat_history": [],
+                "active_thread_id": "",
+                "is_new_empty": True,
+                "chat_threads": [],
+            },
+        )
+
+    conv_key, eff_session_id, _, err_res = _validate_direct_chat_session(
+        sync_transcript=sync_transcript,
+        conversation_id=conversation_id,
+    )
+    if err_res is not None:
+        return err_res
+
+    await _cancel_active_jobs_for_conv(conv_key)
+    remote_cids = await async_clear_panel_chat_history(conv_key)
+    await bridge.reset_session(session_id=eff_session_id)
+    remote_deleted = []
+    if delete_remote and remote_cids:
+        rem = await bridge.delete_remote_chats(remote_cids)
+        remote_deleted = rem.get("deleted") or []
+    return mcp_types.CallToolResult(
+        content=[mcp_types.TextContent(type="text", text="Cleared session chat history")],
+        structured_content={
+            "ok": True,
+            "scope": "session",
+            "remote_deleted": remote_deleted,
+            "chat_history": [],
+            "active_thread_id": "",
+            "is_new_empty": True,
+            "chat_threads": [],
+            "conv_key": conv_key,
+        },
+    )
+
+
+@mcp.tool(name="app_remote_history", meta=APP_ONLY_META)
+async def app_remote_history(
+    action: str = "list",
+    cid: str = "",
+    cids: Optional[List[str]] = None,
+) -> mcp_types.CallToolResult:
+    """App-only: xem, đọc trước hoặc xóa lịch sử trực tiếp trên tài khoản gemini.google.com/app."""
+    act = (action or "list").strip().lower()
+    if act == "list":
+        try:
+            items = await bridge.list_remote_chats(limit=25)
+            return mcp_types.CallToolResult(
+                content=[mcp_types.TextContent(type="text", text=f"{len(items)} remote chats")],
+                structured_content={"ok": True, "remote_chats": items},
+            )
+        except Exception as e:
+            return mcp_types.CallToolResult(
+                content=[mcp_types.TextContent(type="text", text=str(e))],
+                structured_content={"ok": False, "error": str(e), "remote_chats": []},
+                is_error=True,
+            )
+    if act == "read":
+        r = await bridge.read_remote_chat(cid, limit=15)
+        if r.get("ok"):
+            for t in r.get("turns") or []:
+                t["text"] = redact_secrets(str(t.get("text") or ""))
+                if t.get("thoughts"):
+                    t["thoughts"] = redact_secrets(str(t["thoughts"]))
+        return mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text="Read remote chat" if r.get("ok") else str(r.get("error")))],
+            structured_content=r,
+            is_error=not bool(r.get("ok")),
+        )
+    if act == "delete":
+        d = await bridge.delete_remote_chats([cid])
+        return mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text="Deleted remote chat")],
+            structured_content={"ok": True, **d},
+        )
+    if act == "delete_batch":
+        d = await bridge.delete_remote_chats(list(cids or []))
+        return mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text=f"Deleted {len(d.get('deleted') or [])} remote chats")],
+            structured_content={"ok": True, **d},
+        )
+    return mcp_types.CallToolResult(
+        content=[mcp_types.TextContent(type="text", text=f"Unsupported action: {act}")],
+        structured_content={"ok": False, "error": f"Hành động không hỗ trợ: {act}"},
+        is_error=True,
     )
 
 

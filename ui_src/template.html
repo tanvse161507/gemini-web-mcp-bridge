@@ -1391,6 +1391,147 @@
       white-space: nowrap;
     }
     .host-mode-text strong { font-weight: 650; }
+
+    /* History Drawer, Thread Cards & Safe 2-Click Delete Controls */
+    .history-card {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      padding: 8px 9px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--bg);
+      transition: border-color 0.14s, background 0.14s;
+    }
+    .history-card:hover {
+      border-color: var(--border-strong);
+      background: var(--bg-elevated);
+    }
+    .history-card.active {
+      border-color: var(--accent-border);
+      background: var(--accent-soft);
+    }
+    .history-card-top {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .history-card-title {
+      flex: 1;
+      min-width: 0;
+      font-size: 12px;
+      font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      cursor: pointer;
+    }
+    .history-card-title:hover { color: var(--accent); }
+    .history-card-meta {
+      font-size: 10.5px;
+      color: var(--fg-muted);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .history-card-preview {
+      font-size: 11px;
+      color: var(--fg-muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      cursor: pointer;
+    }
+    .history-del-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 24px;
+      height: 24px;
+      border-radius: var(--radius-sm);
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--fg-muted);
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .history-del-btn:hover:not(:disabled) {
+      color: var(--err);
+      background: var(--err-soft);
+      border-color: rgba(239, 68, 68, 0.35);
+    }
+    .history-del-btn:disabled { opacity: 0.45; cursor: default; }
+    .history-empty-btn {
+      margin-top: 4px;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 5px 11px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background: var(--bg-elevated);
+      color: var(--fg);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .history-empty-btn:hover {
+      border-color: var(--accent-border);
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+    .new-chat-hint-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 10px;
+      border-radius: var(--radius-md);
+      border: 1px dashed var(--border-strong);
+      background: var(--bg-surface);
+      font-size: 11.5px;
+      color: var(--fg-muted);
+    }
+    .danger-zone {
+      background: var(--bg-surface);
+      border: 1px solid rgba(239, 68, 68, 0.3);
+      border-radius: var(--radius-md);
+      padding: 9px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .danger-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .btn-danger {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 28px;
+      padding: 0 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid rgba(239, 68, 68, 0.45);
+      background: var(--err-soft);
+      color: var(--err);
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn-danger:hover:not(:disabled) {
+      border-color: rgba(239, 68, 68, 0.8);
+      filter: brightness(1.06);
+    }
+    .btn-danger.confirming {
+      background: #dc2626;
+      border-color: #dc2626;
+      color: #fff;
+    }
+    .btn-danger:disabled { opacity: 0.5; cursor: default; }
   </style>
 </head>
 <body>
@@ -1411,7 +1552,7 @@
           <select id="composerModelSelect" class="toolbar-select" title="Chọn Model Gemini Web"></select>
           <select id="composerEffortSelect" class="toolbar-select" title="Cấp độ tư duy"></select>
           <button type="button" id="btnAttachContext" class="toolbar-icon-btn" title="Đính kèm ngữ cảnh (@)">@ Ngữ cảnh</button>
-          <button type="button" id="btnResetChat" class="toolbar-icon-btn" title="Xóa lịch sử phiên chat này"></button>
+          <button type="button" id="btnResetChat" class="toolbar-icon-btn" title="Xóa đoạn chat đang mở khỏi lịch sử"></button>
           <span class="toolbar-spacer"></span>
           <button type="button" id="btnSendAgent" class="toolbar-icon-btn" title="Giao cho Agent Antigravity thực hiện"></button>
           <button type="button" id="btnSendDirect" class="btn-send"></button>
@@ -1422,6 +1563,7 @@
     <div id="settingsPopover" class="popover"></div>
     <div id="drawerBackdrop" class="drawer-backdrop"></div>
     <aside id="contextDrawer" class="drawer" aria-label="Context Inspector"></aside>
+    <aside id="historyDrawer" class="drawer" aria-label="Lịch sử trò chuyện"></aside>
   </div>
 
   <div id="toast" class="toast"></div>
