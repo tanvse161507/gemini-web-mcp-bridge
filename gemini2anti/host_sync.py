@@ -25,6 +25,8 @@ FULL_TRANSCRIPT_CEILING_TOKENS = 400_000
 COMPACT_TRANSCRIPT_CEILING_TOKENS = 175_000
 _CONTEXT_HEALTH_CACHE: Dict[Tuple[str, str], Tuple[int, int, Dict[str, Any]]] = {}
 _MAX_CONTEXT_HEALTH_CACHE = 64
+_ANNOTATION_VIEW_CACHE: Dict[str, Tuple[int, Optional[Dict[str, Any]]]] = {}
+_MAX_ANNOTATION_VIEW_CACHE = 256
 
 _FAMILY_LABELS = {
     "neon": "Gemini Neon",
@@ -228,6 +230,139 @@ def build_sidebar(limit: int = 40) -> Dict[str, Any]:
             loose.append(item)
 
     return {"projects": list(projects.values()), "conversations": loose}
+
+
+def read_summary_workspace_dirs(conversation_id: str) -> List[str]:
+    """Đọc nhanh danh sách workspace_uris từ conversation_summaries.db (chỉ-đọc, timeout ngắn)."""
+    cid = (conversation_id or "").strip()
+    if not cid or not transcript_reader._CONV_ID_RE.fullmatch(cid):
+        return []
+    db_path = _antigravity_root() / "conversation_summaries.db"
+    if not db_path.is_file():
+        return []
+    con = None
+    try:
+        con = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=0.5)
+        row = con.execute(
+            "SELECT workspace_uris FROM conversation_summaries WHERE conversation_id = ? LIMIT 1",
+            (cid,),
+        ).fetchone()
+    except Exception:
+        return []
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
+    if not row or not row[0]:
+        return []
+    try:
+        uris = json.loads(row[0])
+    except Exception:
+        return []
+    if not isinstance(uris, list):
+        return []
+    out: List[str] = []
+    for raw in uris:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        val = raw.strip()
+        if val.lower().startswith("file://"):
+            try:
+                parsed = urlparse(val)
+                val = url2pathname(unquote(parsed.path))
+            except Exception:
+                continue
+        if val:
+            out.append(val)
+    return out
+
+
+def detect_viewed_conversation() -> Optional[str]:
+    """
+    Nhận diện cuộc trò chuyện người dùng ĐANG XEM trong Antigravity dựa trên:
+      1. `annotations/<cid>.pbtxt` (`last_user_view_time` ns + `st_mtime_ns`), bỏ qua phiên `archived: true` & subagent.
+      2. Phiên mới tạo (`+ New Conversation`) vừa có `transcript.jsonl` trong vòng <= 15s mà chưa kịp ghi `.pbtxt`.
+    """
+    ann_dir = _antigravity_root() / "annotations"
+    best_cid: Optional[str] = None
+    best_score: Tuple[int, int] = (-1, -1)
+    best_view_ns = 0
+
+    if ann_dir.is_dir():
+        try:
+            with os.scandir(ann_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    if not name.endswith(".pbtxt"):
+                        continue
+                    cid = name[:-6]
+                    if not transcript_reader._CONV_ID_RE.fullmatch(cid):
+                        continue
+                    try:
+                        st = entry.stat()
+                    except OSError:
+                        continue
+                    cache_key = entry.path
+                    cached = _ANNOTATION_VIEW_CACHE.get(cache_key)
+                    if cached is not None and cached[0] == st.st_mtime_ns:
+                        parsed = cached[1]
+                    else:
+                        try:
+                            txt = Path(entry.path).read_text(encoding="utf-8", errors="replace")
+                        except OSError:
+                            continue
+                        if not txt.strip():
+                            continue
+                        if re.search(r"\barchived:\s*true\b", txt):
+                            parsed = {"archived": True, "view_ns": 0}
+                        else:
+                            m = re.search(
+                                r"last_user_view_time:\s*\{\s*seconds:\s*(\d+)(?:\s+nanos:\s*(\d+))?",
+                                txt,
+                            )
+                            if not m:
+                                # Không cache file có thể đang bị ghi dở
+                                continue
+                            secs = int(m.group(1))
+                            nanos = int(m.group(2) or 0)
+                            parsed = {
+                                "archived": False,
+                                "view_ns": secs * 1_000_000_000 + nanos,
+                            }
+                        if len(_ANNOTATION_VIEW_CACHE) >= _MAX_ANNOTATION_VIEW_CACHE:
+                            _ANNOTATION_VIEW_CACHE.pop(next(iter(_ANNOTATION_VIEW_CACHE)), None)
+                        _ANNOTATION_VIEW_CACHE[cache_key] = (st.st_mtime_ns, parsed)
+
+                    if not parsed or parsed.get("archived"):
+                        continue
+                    view_ns = int(parsed.get("view_ns") or 0)
+                    score = (view_ns, st.st_mtime_ns)
+                    if score <= best_score:
+                        continue
+                    if not transcript_reader.is_user_conversation(cid):
+                        continue
+                    best_score = score
+                    best_view_ns = view_ns
+                    best_cid = cid
+        except OSError:
+            pass
+
+    # Bắt trường hợp người dùng bấm `+ New Conversation` và gửi tin nhắn trước khi Antigravity kịp ghi .pbtxt
+    # Chỉ chọn nếu có DUY NHẤT 1 phiên mới tạo (<= 15s) chưa có annotation để giữ nguyên bảo vệ chống mơ hồ.
+    try:
+        brand_new = [
+            c for c in transcript_reader.list_recent_conversations(limit=3)
+            if c.get("age_sec", 999999) <= 15
+            and int(float(c.get("mtime") or 0) * 1_000_000_000) > best_view_ns + 1_000_000_000
+        ]
+        if len(brand_new) == 1:
+            best_cid = brand_new[0]["id"]
+    except Exception:
+        pass
+
+    return best_cid
 
 
 def read_context_health(conversation_id: str, threshold_pct: int = 75) -> Optional[Dict[str, Any]]:

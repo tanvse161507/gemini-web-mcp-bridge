@@ -124,6 +124,8 @@ class TestUiBundle(unittest.TestCase):
             "btnTriggerCompactBar",
             "btnToggleCompactGuard",
             "selectCompactThreshold",
+            "viewed_conversation_id",
+            "lastObservedViewedCid",
         ):
             with self.subTest(hook=hook):
                 self.assertIn(hook, self.html)

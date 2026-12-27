@@ -24,6 +24,8 @@ BRAIN_DIR = Path(
     os.getenv("ANTIGRAVITY_BRAIN_DIR")
     or (Path.home() / ".gemini" / "antigravity" / "brain")
 )
+_PATH_HINTS_CACHE: Dict[Tuple[str, str], Tuple[int, int, Dict[str, Any]]] = {}
+_MAX_PATH_HINTS_CACHE = 64
 
 _CONV_ID_RE = re.compile(r"^[0-9a-fA-F-]{8,64}$")
 _USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
@@ -671,20 +673,94 @@ def _iter_transcript_objects(
         return
 
 
+def _iter_tail_transcript_objects(
+    conversation_id: str,
+    full: bool = False,
+    tail_bytes: int = 2_097_152,
+) -> Iterator[Dict[str, Any]]:
+    """
+    Đọc nhanh các dòng JSONL ở cuối file (O(1)) thay vì quét từ byte 0 đối với transcript 30–100+ MB.
+    Tự động bỏ dòng đầu bị cắt dở khi seek; nếu vùng tail chưa có dict hợp lệ nào (1 dòng khổng lồ),
+    nới 1 lần lên tối đa 8 MiB.
+    """
+    tp = _transcript_path(conversation_id, full=full)
+    if tp is None or not tp.is_file():
+        return
+    try:
+        file_size = tp.stat().st_size
+    except OSError:
+        return
+    if file_size <= tail_bytes:
+        yield from _iter_transcript_objects(conversation_id, full=full)
+        return
+
+    def _scan_tail(window: int) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        offset = max(0, file_size - window)
+        try:
+            with tp.open("rb") as f:
+                if offset > 0:
+                    f.seek(offset - 1)
+                    prev_byte = f.read(1)
+                    if prev_byte != b"\n":
+                        f.readline()  # bỏ phần đuôi dòng bị cắt dở
+                for raw_bytes in f:
+                    line = raw_bytes.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    if isinstance(obj, dict):
+                        out.append(obj)
+        except OSError:
+            return out
+        return out
+
+    items = _scan_tail(tail_bytes)
+    if not items and file_size > tail_bytes:
+        items = _scan_tail(min(file_size, 8_388_608))
+    yield from items
+
+
 def extract_session_path_hints(conversation_id: str) -> Dict[str, Any]:
     """
     Trích xuất gợi ý đường dẫn & ngữ cảnh metadata chỉ từ đúng `transcript.jsonl` của phiên này.
+    Với file > 1 MiB, chỉ đọc Head 192 KiB + Tail 768 KiB và cache theo (st_mtime_ns, st_size).
     Không bao giờ suy đoán từ phiên khác.
     """
     if not is_user_conversation(conversation_id):
         return {"active_document": "", "cursor_line": None, "paths": []}
 
+    tp = _transcript_path(conversation_id, full=False)
+    if tp is None or not tp.is_file():
+        return {"active_document": "", "cursor_line": None, "paths": []}
+
+    try:
+        st = tp.stat()
+    except OSError:
+        return {"active_document": "", "cursor_line": None, "paths": []}
+
+    cache_key = (conversation_id, str(tp))
+    cached = _PATH_HINTS_CACHE.get(cache_key)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        c_val = cached[2]
+        return {
+            "active_document": c_val["active_document"],
+            "cursor_line": c_val["cursor_line"],
+            "paths": list(c_val["paths"]),
+        }
+
     active_document = ""
     cursor_line: Optional[int] = None
     paths: List[str] = []
     seen_paths = set()
+    max_paths = 48
 
     def _add_path(p: str) -> None:
+        if len(paths) >= max_paths:
+            return
         cleaned = (p or "").strip()
         if not cleaned or _is_inside_gemini_dir(cleaned):
             return
@@ -693,7 +769,8 @@ def extract_session_path_hints(conversation_id: str) -> Dict[str, Any]:
             seen_paths.add(key)
             paths.append(cleaned)
 
-    for obj in _iter_transcript_objects(conversation_id, full=False):
+    def _consume_obj(obj: Dict[str, Any]) -> None:
+        nonlocal active_document, cursor_line
         src = obj.get("source")
         tp_name = obj.get("type")
         if src == "USER_EXPLICIT" and tp_name == "USER_INPUT":
@@ -709,11 +786,90 @@ def extract_session_path_hints(conversation_id: str) -> Dict[str, Any]:
             for p in tc_paths:
                 _add_path(p)
 
-    return {
+    if st.st_size <= 1_048_576:
+        for obj in _iter_transcript_objects(conversation_id, full=False):
+            _consume_obj(obj)
+    else:
+        head_objs: List[Dict[str, Any]] = []
+        tail_objs: List[Dict[str, Any]] = []
+        try:
+            with tp.open("rb") as f:
+                read_bytes = 0
+                head_cap = 196_608
+                while read_bytes < head_cap:
+                    raw_line = f.readline()
+                    if not raw_line:
+                        break
+                    read_bytes += len(raw_line)
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    if isinstance(obj, dict):
+                        head_objs.append(obj)
+
+                tail_cap = 786_432
+                offset = max(0, st.st_size - tail_cap)
+                if offset > 0:
+                    f.seek(offset - 1)
+                    if f.read(1) != b"\n":
+                        f.readline()
+                for raw_line in f:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    if isinstance(obj, dict):
+                        tail_objs.append(obj)
+        except OSError:
+            pass
+
+        # Đọc active_document/cursor_line mới nhất từ tail trước (đảo ngược để ưu tiên path mới nhất),
+        # rồi bổ sung path mở đầu từ head.
+        for obj in tail_objs:
+            if obj.get("source") == "USER_EXPLICIT" and obj.get("type") == "USER_INPUT":
+                meta = _extract_additional_metadata(obj.get("content") or "")
+                if meta.get("active_document"):
+                    active_document = meta["active_document"]
+                if meta.get("cursor_line") is not None:
+                    cursor_line = meta["cursor_line"]
+        for obj in reversed(tail_objs):
+            _consume_obj_paths_only(obj, _add_path)
+        for obj in head_objs:
+            _consume_obj_paths_only(obj, _add_path)
+
+    result = {
         "active_document": active_document,
         "cursor_line": cursor_line,
         "paths": paths,
     }
+    if len(_PATH_HINTS_CACHE) >= _MAX_PATH_HINTS_CACHE:
+        _PATH_HINTS_CACHE.pop(next(iter(_PATH_HINTS_CACHE)), None)
+    _PATH_HINTS_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, dict(result))
+    return {
+        "active_document": result["active_document"],
+        "cursor_line": result["cursor_line"],
+        "paths": list(result["paths"]),
+    }
+
+
+def _consume_obj_paths_only(obj: Dict[str, Any], add_path: Any) -> None:
+    src = obj.get("source")
+    tp_name = obj.get("type")
+    if src == "USER_EXPLICIT" and tp_name == "USER_INPUT":
+        meta = _extract_additional_metadata(obj.get("content") or "")
+        for p in meta.get("path_hints") or []:
+            add_path(p)
+    elif src == "MODEL" and tp_name == "PLANNER_RESPONSE":
+        _, tc_paths = _summarize_tool_calls(obj.get("tool_calls"))
+        for p in tc_paths:
+            add_path(p)
 
 
 def read_step_from_transcript_full(
@@ -828,7 +984,12 @@ def read_conversation_turns(
     recent_buf: deque = deque(maxlen=max(max_turns * 6, 80))
     latest_step = min_step_index
 
-    for obj in _iter_transcript_objects(cid, full=False):
+    obj_iter = (
+        _iter_tail_transcript_objects(cid, full=False, tail_bytes=2_097_152)
+        if min_step_index <= 0
+        else _iter_transcript_objects(cid, full=False)
+    )
+    for obj in obj_iter:
         src = obj.get("source")
         tp_name = obj.get("type")
         step_idx = obj.get("step_index")

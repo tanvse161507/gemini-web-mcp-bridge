@@ -26,6 +26,8 @@ _INITIAL_BRAIN_DIR = transcript_reader.BRAIN_DIR
 BRAIN_DIR = _INITIAL_BRAIN_DIR
 
 _WORKSPACE_MARKERS = (".git", "pyproject.toml", "package.json", "Cargo.toml", "go.mod")
+_DISCOVERED_WS_CACHE: Dict[Tuple[str, str], Tuple[int, int, List[str]]] = {}
+_MAX_DISCOVERED_WS_CACHE = 64
 _EXCLUDED_DIR_NAMES = {
     ".git",
     "node_modules",
@@ -306,8 +308,35 @@ def discover_session_workspaces(
         if valid_mcp:
             return _dedup_cap(valid_mcp)
 
-    orig = transcript_reader.BRAIN_DIR
+    home_resolved = Path.home().resolve(strict=False)
     cur_brain = _get_brain_dir()
+    tp_cache_path = cur_brain / conversation_id / ".system_generated" / "logs" / "transcript.jsonl"
+    cache_key: Optional[Tuple[str, str]] = None
+    cache_stamp: Optional[Tuple[int, int]] = None
+    try:
+        st_tx = tp_cache_path.stat()
+        cache_key = (conversation_id, str(tp_cache_path))
+        cache_stamp = (st_tx.st_mtime_ns, st_tx.st_size)
+        cached_ws = _DISCOVERED_WS_CACHE.get(cache_key)
+        if cached_ws is not None and cached_ws[0] == cache_stamp[0] and cached_ws[1] == cache_stamp[1]:
+            return list(cached_ws[2])
+    except OSError:
+        pass
+
+    inferred: List[Path] = []
+    # Ưu tiên metadata có cấu trúc từ conversation_summaries.db (không phụ thuộc độ dài transcript)
+    if cur_brain == transcript_reader.BRAIN_DIR:
+        try:
+            from gemini2anti import host_sync as _hs
+
+            for raw_ws in _hs.read_summary_workspace_dirs(conversation_id):
+                p_ws = _canonical_valid_workspace_dir(raw_ws)
+                if p_ws is not None:
+                    inferred.append(p_ws)
+        except Exception:
+            pass
+
+    orig = transcript_reader.BRAIN_DIR
     if cur_brain != orig:
         transcript_reader.BRAIN_DIR = cur_brain
         try:
@@ -317,9 +346,9 @@ def discover_session_workspaces(
     else:
         hints = transcript_reader.extract_session_path_hints(conversation_id)
 
-    home_resolved = Path.home().resolve(strict=False)
-    inferred: List[Path] = []
     for raw_p in hints.get("paths") or []:
+        if len(inferred) >= 3:
+            break
         if _validate_raw_path(raw_p) is not None:
             continue
         try:
@@ -357,7 +386,12 @@ def discover_session_workspaces(
         ):
             inferred.append(final_dir)
 
-    return _dedup_cap(inferred)
+    result_roots = _dedup_cap(inferred)
+    if cache_key is not None and cache_stamp is not None:
+        if len(_DISCOVERED_WS_CACHE) >= _MAX_DISCOVERED_WS_CACHE:
+            _DISCOVERED_WS_CACHE.pop(next(iter(_DISCOVERED_WS_CACHE)), None)
+        _DISCOVERED_WS_CACHE[cache_key] = (cache_stamp[0], cache_stamp[1], list(result_roots))
+    return result_roots
 
 
 class SafeSessionReader:

@@ -294,7 +294,7 @@ async def _context_state_strict(
     - Không fallback sang phiên khác khi ID sai/thiếu/subagent.
     - Khi có >= 2 phiên vừa hoạt động trong 180s mà không có ID rõ ràng -> `pin_status="ambiguous"`.
     """
-    recent = list_recent_conversations(limit=12)
+    recent = await asyncio.to_thread(list_recent_conversations, 12)
     if not sync_transcript:
         tstate = await async_list_panel_chat_threads("standalone")
         return {
@@ -313,7 +313,7 @@ async def _context_state_strict(
         }
 
     cid_arg = (conversation_id or "").strip()
-    res = resolve_conversation_id_strict(cid_arg, max_auto_age_sec=180)
+    res = await asyncio.to_thread(resolve_conversation_id_strict, cid_arg, 180)
     if res["status"] == "pinned" and res["active_conversation"] is not None:
         active_conv = res["active_conversation"]
         conv_id = active_conv["id"]
@@ -323,7 +323,11 @@ async def _context_state_strict(
             ctx=ctx,
             persist_explicit=persist_workspace,
         )
-        session_context = _build_session_context_payload(conv_id, workspace_roots=ws_roots)
+        session_context = await asyncio.to_thread(
+            _build_session_context_payload,
+            conv_id,
+            ws_roots,
+        )
         chat_history = sanitize_chat_history_for_ui(
             await async_load_panel_chat_history(conv_id)
         )
@@ -396,6 +400,7 @@ def _safe_status_payload_from_ctx_state(
         "is_new_empty": bool((ctx_state.get("thread_state") or {}).get("is_new_empty", True)),
         "chat_threads": (ctx_state.get("thread_state") or {}).get("threads") or [],
         "host_conversation_id": host_conversation_id,
+        "viewed_conversation_id": host_conversation_id,
         "degraded_models": degraded,
         "context_health": context_health,
         "active_job": _get_active_job_for_conv(ctx_state.get("conv_key") or ""),
@@ -506,12 +511,14 @@ async def gemini_web_panel(
     (từ `<user_information>`) và `workspace_dir` (nếu có) để ghim cứng bảng vào đúng phiên đó.
     """
     host_cid = _extract_cid_from_ctx(ctx)
+    viewed_cid = (await asyncio.to_thread(host_sync.detect_viewed_conversation)) or ""
+    effective_host_cid = host_cid or viewed_cid
     cid_arg = (conversation_id or "").strip()
-    pinned_cid = cid_arg if cid_arg else host_cid
+    pinned_cid = cid_arg if cid_arg else effective_host_cid
     summary, payload = await _build_panel_payload(
         force_refresh=bool(refresh),
         conversation_id=pinned_cid,
-        host_conversation_id=host_cid,
+        host_conversation_id=effective_host_cid,
         workspace_dir=workspace_dir,
         ctx=ctx,
         persist_workspace=bool(workspace_dir.strip()),
@@ -532,12 +539,14 @@ async def app_get_status(
     """App-only: lấy hoặc làm mới trạng thái & quota Gemini Web theo đúng `conversation_id` của tab."""
     cid = (conversation_id or "").strip()
     host_cid = _extract_cid_from_ctx(ctx)
-    effective_cid = cid if cid else host_cid
+    viewed_cid = (await asyncio.to_thread(host_sync.detect_viewed_conversation)) or ""
+    effective_host_cid = host_cid or viewed_cid
+    effective_cid = cid if cid else effective_host_cid
     summary, payload = await _build_panel_payload(
         force_refresh=bool(force_refresh),
         conversation_id=effective_cid,
         sync_transcript=bool(sync_transcript),
-        host_conversation_id=host_cid,
+        host_conversation_id=effective_host_cid,
         ctx=ctx,
     )
     return mcp_types.CallToolResult(
@@ -570,6 +579,7 @@ async def app_select_conversation(
         if isinstance(ac, dict) and ac.get("id")
         else None
     )
+    viewed_cid = (await asyncio.to_thread(host_sync.detect_viewed_conversation)) or ""
     payload: Dict[str, Any] = {
         "ok": not has_err,
         "pin_status": ctx_state["pin_status"],
@@ -584,6 +594,7 @@ async def app_select_conversation(
         "chat_threads": (ctx_state.get("thread_state") or {}).get("threads") or [],
         "degraded_models": bridge.list_degraded_models(),
         "context_health": context_health,
+        "viewed_conversation_id": viewed_cid,
         "active_job": _get_active_job_for_conv(ctx_state.get("conv_key") or ""),
     }
     if has_err:
@@ -619,6 +630,7 @@ async def app_sync_host(conversation_id: str = "") -> mcp_types.CallToolResult:
         host_mode["upstream_degraded"] = is_deg
         host_mode["effective_panel_model"] = "auto" if is_deg else pm
     sidebar = await asyncio.to_thread(host_sync.build_sidebar)
+    viewed_cid = (await asyncio.to_thread(host_sync.detect_viewed_conversation)) or ""
     return mcp_types.CallToolResult(
         content=[mcp_types.TextContent(type="text", text="Host synced")],
         structured_content={
@@ -627,6 +639,7 @@ async def app_sync_host(conversation_id: str = "") -> mcp_types.CallToolResult:
             "context_health": context_health,
             "sidebar": sidebar,
             "degraded_models": degraded,
+            "viewed_conversation_id": viewed_cid,
         },
     )
 

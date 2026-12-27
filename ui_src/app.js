@@ -79,6 +79,9 @@ const state = {
   pinnedConversationId: "",
   pinSource: "",
   lastHostCid: "",
+  lastObservedViewedCid: "",
+  switchingConv: false,
+  selectReqSeq: 0,
   pinStatus: "unpinned",
   ambiguousCandidates: [],
   syncTranscript: true,
@@ -391,7 +394,15 @@ function applyPayload(payload, { fromPinnedFetch = false } = {}) {
   if (incomingHostCid) {
     state.lastHostCid = incomingHostCid;
   }
-  const effectiveHostCid = incomingHostCid || state.lastHostCid;
+  const viewedCid =
+    typeof payload.viewed_conversation_id === "string"
+      ? payload.viewed_conversation_id.trim()
+      : "";
+  if (viewedCid) {
+    state.lastObservedViewedCid = viewedCid;
+    if (!incomingHostCid) state.lastHostCid = viewedCid;
+  }
+  const effectiveHostCid = incomingHostCid || viewedCid || state.lastHostCid;
   const hostSuperseded =
     Boolean(effectiveHostCid) &&
     effectiveHostCid !== state.pinnedConversationId &&
@@ -768,6 +779,7 @@ async function savePrefs(partial, updatePillIfActive = true) {
 }
 
 async function selectTabConversation(cid, pinSource = "manual", silent = false) {
+  const reqSeq = ++state.selectReqSeq;
   try {
     const res = await callTool(
       "app_select_conversation",
@@ -775,10 +787,14 @@ async function selectTabConversation(cid, pinSource = "manual", silent = false) 
         conversation_id: cid,
         sync_transcript: Boolean(state.syncTranscript),
       },
-      20000
+      45000
     );
+    if (reqSeq !== state.selectReqSeq) return;
     const payload = parseStructured(res);
     if (payload) {
+      if (typeof payload.viewed_conversation_id === "string" && payload.viewed_conversation_id.trim()) {
+        state.lastObservedViewedCid = payload.viewed_conversation_id.trim();
+      }
       state.hasTranscriptFeature = true;
       state.recentConversations = payload.recent_conversations || [];
       state.pinStatus = payload.pin_status || (payload.active_conversation ? "pinned" : "unpinned");
@@ -845,7 +861,7 @@ async function selectTabConversation(cid, pinSource = "manual", silent = false) 
 }
 
 async function syncHost() {
-  if (state.syncingHost || state.busyChat) return;
+  if (state.syncingHost || state.switchingConv) return;
   if (typeof document !== "undefined" && document.hidden) return;
   state.syncingHost = true;
   try {
@@ -858,6 +874,14 @@ async function syncHost() {
     );
     const payload = parseStructured(res);
     if (!payload?.ok) return;
+    const viewedCid =
+      typeof payload.viewed_conversation_id === "string"
+        ? payload.viewed_conversation_id.trim()
+        : "";
+    if (viewedCid) {
+      state.lastHostCid = viewedCid;
+      state.lastObservedViewedCid = viewedCid;
+    }
     const prevSidebar = JSON.stringify(state.sidebar);
     const prevDegraded = state.degradedModels.join(",");
     const prevHealthKey = state.contextHealth
@@ -879,6 +903,27 @@ async function syncHost() {
     const modeChanged = key !== state.lastMirrorKey;
     state.hostMode = hm;
     state.lastMirrorKey = key;
+
+    if (
+      state.syncTranscript &&
+      viewedCid &&
+      state.pinSource !== "manual" &&
+      viewedCid !== state.pinnedConversationId &&
+      !state.busyChat
+    ) {
+      state.switchingConv = true;
+      try {
+        await selectTabConversation(viewedCid, "host", true);
+        const ac = state.activeConversation;
+        if (ac?.id === viewedCid) {
+          showToast(`Đã tự chuyển sang phiên #${ac.short_id} · ${ac.title}`);
+        }
+      } finally {
+        state.switchingConv = false;
+      }
+      return;
+    }
+
     if (hm && state.mirrorMode && modeChanged && !state.busyChat) {
       const isDegraded =
         Boolean(hm.upstream_degraded) || state.degradedModels.includes(hm.panel_model);
@@ -905,7 +950,11 @@ async function syncHost() {
 }
 
 async function followHostTracking() {
-  const hostCid = extractHostCid(app.getHostContext?.()) || state.lastHostCid || "";
+  const hostCid =
+    extractHostCid(app.getHostContext?.()) ||
+    state.lastObservedViewedCid ||
+    state.lastHostCid ||
+    "";
   state.pinSource = "";
   if (hostCid) {
     state.pinnedConversationId = hostCid;
@@ -2318,7 +2367,7 @@ function renderBanners() {
   };
 
   ambBox.querySelectorAll("[data-pick-cid]").forEach((btn) => {
-    btn.onclick = () => selectTabConversation(btn.dataset.pickCid, "manual");
+    btn.onclick = () => selectTabConversation(btn.dataset.pickCid, "auto_viewed");
   });
 }
 
@@ -3727,7 +3776,11 @@ async function init() {
     }
     render();
     syncHost();
-    setInterval(syncHost, 6000);
+    setInterval(syncHost, 2500);
+    window.addEventListener("focus", () => syncHost());
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) syncHost();
+    });
     if (restoredFromViewState) {
       refreshStatus(false);
     } else {
