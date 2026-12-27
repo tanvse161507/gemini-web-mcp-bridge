@@ -46,6 +46,7 @@ from gemini2anti.session_context import (
     discover_session_workspaces,
     build_session_snapshot,
     run_with_readonly_tools,
+    strip_streaming_readonly_directives,
     _canonical_valid_workspace_dir,
 )
 
@@ -886,6 +887,7 @@ async def _call_bridge_chat(
     expected_generation: int,
     cancel_event: Optional[asyncio.Event] = None,
     stream_progress_cb: Optional[Callable[[int, bool], None]] = None,
+    stream_chunk_cb: Optional[Callable[[str, Optional[str]], None]] = None,
 ) -> Dict[str, Any]:
     if bridge.get_session_generation(session_id) != expected_generation:
         return {
@@ -909,6 +911,8 @@ async def _call_bridge_chat(
         kwargs["cancel_event"] = cancel_event
     if stream_progress_cb is not None and _accepts_kwarg(bridge.chat, "stream_progress_cb"):
         kwargs["stream_progress_cb"] = stream_progress_cb
+    if stream_chunk_cb is not None and _accepts_kwarg(bridge.chat, "stream_chunk_cb"):
+        kwargs["stream_chunk_cb"] = stream_chunk_cb
     return await bridge.chat(**kwargs)
 
 
@@ -917,17 +921,20 @@ async def _call_readonly_tools(
     reader: SafeSessionReader,
     initial_prompt: str,
     check_cancelled: Any,
+    on_round_tools: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
 ) -> Dict[str, Any]:
     kwargs: Dict[str, Any] = {}
     if _accepts_kwarg(run_with_readonly_tools, "check_cancelled"):
         kwargs["check_cancelled"] = check_cancelled
+    if on_round_tools is not None and _accepts_kwarg(run_with_readonly_tools, "on_round_tools"):
+        kwargs["on_round_tools"] = on_round_tools
     return await run_with_readonly_tools(send_fn, reader, initial_prompt, **kwargs)
 
 
 _DIRECT_CHAT_JOBS: Dict[str, Dict[str, Any]] = {}
 _CHAT_IDEMPOTENCY_MAP: Dict[Tuple[str, str], str] = {}
 _MAX_FINISHED_CHAT_JOBS = 40
-_FINISHED_JOB_TTL_SEC = 600.0
+_FINISHED_JOB_TTL_SEC = 1800.0
 
 
 def _prune_chat_jobs() -> None:
@@ -960,11 +967,18 @@ def _get_active_job_for_conv(conv_key: str) -> Optional[Dict[str, Any]]:
             and task is not None
             and not task.done()
         ):
+            live = job.get("live") if isinstance(job.get("live"), dict) else {}
             return {
                 "job_id": job["job_id"],
                 "status": "running",
                 "stage": job.get("stage") or "Đang xử lý...",
                 "elapsed_sec": round(time.time() - float(job.get("started_at") or time.time()), 1),
+                "phase": live.get("phase") or "thinking",
+                "partial_text": live.get("partial_text") or "",
+                "partial_thoughts": live.get("partial_thoughts") or "",
+                "thinking_sec": int(live.get("thinking_sec") or 0),
+                "inspected_items": list(live.get("inspected_items") or []),
+                "synced_turns": int(live.get("synced_turns") or 0),
             }
     return None
 
@@ -1025,6 +1039,7 @@ async def _execute_direct_chat_core(
     conversation_id: str = "",
     attachments: Optional[List[Dict[str, str]]] = None,
     progress_cb: Optional[Callable[[str], None]] = None,
+    live_state_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
     cancel_event: Optional[asyncio.Event] = None,
 ) -> mcp_types.CallToolResult:
     def _set_stage(stage: str) -> None:
@@ -1066,8 +1081,54 @@ async def _execute_direct_chat_core(
     reader: Optional[SafeSessionReader] = None
     attached_items: List[Dict[str, Any]] = []
 
+    completed_thoughts: List[str] = []
+    live_box: Dict[str, Any] = {
+        "current_round_thoughts": "",
+        "current_partial_text": "",
+        "live_inspected": [],
+        "thinking_acc_sec": 0.0,
+        "round_think_start": None,
+        "round_text_started": False,
+        "phase": "preparing",
+        "stage": "Đang chuẩn bị ngữ cảnh...",
+    }
+
+    def _current_thinking_sec() -> int:
+        acc = float(live_box["thinking_acc_sec"])
+        r_start = live_box["round_think_start"]
+        if r_start is not None and not live_box["round_text_started"]:
+            acc += max(0.0, time.time() - float(r_start))
+        return max(0, round(acc))
+
+    def _joined_live_thoughts() -> str:
+        parts_th = list(completed_thoughts)
+        cur_th = str(live_box["current_round_thoughts"] or "").strip()
+        if cur_th and (not parts_th or parts_th[-1] != cur_th):
+            parts_th.append(cur_th)
+        return "\n\n".join(parts_th)
+
+    def _emit_live(phase: str, stage: str) -> None:
+        live_box["phase"] = phase
+        live_box["stage"] = stage
+        _set_stage(stage)
+        if live_state_cb is not None:
+            try:
+                live_state_cb(
+                    {
+                        "phase": phase,
+                        "stage": stage,
+                        "partial_text": str(live_box["current_partial_text"] or ""),
+                        "partial_thoughts": _joined_live_thoughts(),
+                        "thinking_sec": _current_thinking_sec(),
+                        "inspected_items": list(live_box["live_inspected"]),
+                        "synced_turns": synced_turns,
+                    }
+                )
+            except Exception:
+                pass
+
     if active_conv:
-        _set_stage(f"Đang đọc ngữ cảnh phiên #{active_conv['short_id']}...")
+        _emit_live("preparing", f"Đang đọc ngữ cảnh phiên #{active_conv['short_id']}...")
         saved_ws = await async_load_session_workspaces(conv_key)
         prev_step = bridge.get_synced_step(eff_session_id)
         is_initial = (not bridge.has_session(eff_session_id)) or (prev_step is None)
@@ -1111,49 +1172,97 @@ async def _execute_direct_chat_core(
                 or bool(cancel_event is not None and cancel_event.is_set())
             )
 
-        def _advance_round_stage() -> None:
+        def _begin_round() -> None:
             round_counter["n"] += 1
+            live_box["round_think_start"] = time.time()
+            live_box["round_text_started"] = False
+            live_box["current_partial_text"] = ""
+            live_box["current_round_thoughts"] = ""
             if round_counter["n"] == 1:
-                _set_stage(f"Đang suy luận trên Gemini Web ({sel_model} · {sel_thinking})...")
+                _emit_live("thinking", f"Đang suy luận trên Gemini Web ({sel_model} · {sel_thinking})...")
             else:
-                _set_stage(f"Đang đọc dữ liệu chỉ-đọc & tổng hợp (vòng {round_counter['n']})...")
+                _emit_live("thinking", f"Đang phân tích dữ liệu chỉ-đọc & tổng hợp (vòng {round_counter['n']})...")
+
+        def _finish_round_state() -> None:
+            r_start = live_box["round_think_start"]
+            if not live_box["round_text_started"] and r_start is not None:
+                live_box["thinking_acc_sec"] += max(0.0, time.time() - float(r_start))
+            live_box["round_think_start"] = None
+            cur_th = str(live_box["current_round_thoughts"] or "").strip()
+            if cur_th and (not completed_thoughts or completed_thoughts[-1] != cur_th):
+                completed_thoughts.append(cur_th)
+            live_box["current_round_thoughts"] = ""
 
         def _on_stream_progress(char_count: int, has_thoughts: bool) -> None:
             if char_count > 0:
-                _set_stage(f"Đang nhận phản hồi từ Gemini Web ({char_count} ký tự)...")
+                stage_txt = f"Đang nhận phản hồi từ Gemini Web ({char_count} ký tự)..."
+                _emit_live("streaming", stage_txt)
             elif has_thoughts:
-                _set_stage(f"Đang suy luận sâu trên Gemini Web ({sel_model} · {sel_thinking})...")
+                _emit_live("thinking", f"Đang suy luận sâu trên Gemini Web ({sel_model} · {sel_thinking})...")
+
+        def _on_stream_chunk(raw_txt: str, raw_thoughts: Optional[str]) -> None:
+            if isinstance(raw_thoughts, str) and raw_thoughts.strip():
+                live_box["current_round_thoughts"] = raw_thoughts.strip()
+            clean_partial = strip_streaming_readonly_directives(raw_txt or "")
+            if clean_partial.strip() and not live_box["round_text_started"]:
+                r_start = live_box["round_think_start"]
+                if r_start is not None:
+                    live_box["thinking_acc_sec"] += max(0.0, time.time() - float(r_start))
+                live_box["round_text_started"] = True
+            live_box["current_partial_text"] = clean_partial
+            phase = "streaming" if clean_partial.strip() else "thinking"
+            stage_txt = (
+                f"Đang nhận phản hồi từ Gemini Web ({len(clean_partial)} ký tự)..."
+                if clean_partial.strip()
+                else f"Đang suy luận sâu trên Gemini Web ({sel_model} · {sel_thinking})..."
+            )
+            _emit_live(phase, stage_txt)
+
+        def _on_round_tools(items: List[Dict[str, Any]]) -> None:
+            live_box["live_inspected"] = list(items)
+            live_box["current_partial_text"] = ""
+            _emit_live("tool", f"Đã đọc {len(items)} nguồn ngữ cảnh chỉ-đọc...")
 
         if reader is not None:
             async def _send_panel(p: str) -> Dict[str, Any]:
-                _advance_round_stage()
-                return await _call_bridge_chat(
-                    message=p,
-                    session_id=eff_session_id,
-                    model=sel_model,
-                    extended_thinking=ext,
-                    expected_generation=gen_before,
-                    cancel_event=cancel_event,
-                    stream_progress_cb=_on_stream_progress,
-                )
+                _begin_round()
+                try:
+                    round_res = await _call_bridge_chat(
+                        message=p,
+                        session_id=eff_session_id,
+                        model=sel_model,
+                        extended_thinking=ext,
+                        expected_generation=gen_before,
+                        cancel_event=cancel_event,
+                        stream_progress_cb=_on_stream_progress,
+                        stream_chunk_cb=_on_stream_chunk,
+                    )
+                finally:
+                    _finish_round_state()
+                return round_res
 
             res = await _call_readonly_tools(
                 _send_panel,
                 reader,
                 final_prompt,
                 check_cancelled=_is_cancelled,
+                on_round_tools=_on_round_tools,
             )
         else:
-            _advance_round_stage()
-            res = await _call_bridge_chat(
-                message=final_prompt,
-                session_id=eff_session_id,
-                model=sel_model,
-                extended_thinking=ext,
-                expected_generation=gen_before,
-                cancel_event=cancel_event,
-                stream_progress_cb=_on_stream_progress,
-            )
+            _begin_round()
+            try:
+                res = await _call_bridge_chat(
+                    message=final_prompt,
+                    session_id=eff_session_id,
+                    model=sel_model,
+                    extended_thinking=ext,
+                    expected_generation=gen_before,
+                    cancel_event=cancel_event,
+                    stream_progress_cb=_on_stream_progress,
+                    stream_chunk_cb=_on_stream_chunk,
+                )
+            finally:
+                _finish_round_state()
             res["inspected_items"] = []
 
         if cancel_event is not None and cancel_event.is_set():
@@ -1171,6 +1280,7 @@ async def _execute_direct_chat_core(
             )
 
         elapsed = round(time.time() - t0, 1)
+        total_thinking_sec = _current_thinking_sec()
         if active_conv and latest_step is not None:
             bridge.set_synced_step(eff_session_id, latest_step)
 
@@ -1194,6 +1304,7 @@ async def _execute_direct_chat_core(
             "role": "assistant",
             "text": reply_text,
             "thoughts": thoughts,
+            "thinking_sec": total_thinking_sec,
             "citations": citations,
             "inspected_items": inspected_items,
             "attachments": attached_items,
@@ -1212,6 +1323,7 @@ async def _execute_direct_chat_core(
             "ok": True,
             "reply": reply_text,
             "thoughts": thoughts,
+            "thinking_sec": total_thinking_sec,
             "citations": citations,
             "inspected_items": inspected_items,
             "attachments": attached_items,
@@ -1304,6 +1416,15 @@ async def app_start_direct_chat(
         "request_id": req_key,
         "status": "running",
         "stage": initial_stage,
+        "live": {
+            "phase": "preparing",
+            "stage": initial_stage,
+            "partial_text": "",
+            "partial_thoughts": "",
+            "thinking_sec": 0,
+            "inspected_items": [],
+            "synced_turns": 0,
+        },
         "started_at": time.time(),
         "finished_at": None,
         "conv_key": conv_key,
@@ -1316,6 +1437,14 @@ async def app_start_direct_chat(
     def _on_progress(stage: str) -> None:
         if job.get("status") == "running":
             job["stage"] = stage
+            if isinstance(job.get("live"), dict):
+                job["live"]["stage"] = stage
+
+    def _on_live_state(live_snap: Dict[str, Any]) -> None:
+        if job.get("status") == "running":
+            job["live"] = dict(live_snap)
+            if live_snap.get("stage"):
+                job["stage"] = live_snap["stage"]
 
     async def _runner() -> None:
         try:
@@ -1327,6 +1456,7 @@ async def app_start_direct_chat(
                 conversation_id=conversation_id,
                 attachments=attachments,
                 progress_cb=_on_progress,
+                live_state_cb=_on_live_state,
                 cancel_event=cancel_event,
             )
             sc = dict(res.structured_content or {}) if isinstance(res.structured_content, dict) else {}
@@ -1390,6 +1520,7 @@ async def app_poll_direct_chat(job_id: str) -> mcp_types.CallToolResult:
 
     task = job.get("task")
     if job.get("status") == "running" and task is not None and not task.done():
+        live = job.get("live") if isinstance(job.get("live"), dict) else {}
         return mcp_types.CallToolResult(
             content=[mcp_types.TextContent(type="text", text=str(job.get("stage") or "Đang xử lý..."))],
             structured_content={
@@ -1398,6 +1529,12 @@ async def app_poll_direct_chat(job_id: str) -> mcp_types.CallToolResult:
                 "status": "running",
                 "stage": job.get("stage") or "Đang xử lý...",
                 "elapsed_sec": round(time.time() - float(job.get("started_at") or time.time()), 1),
+                "phase": live.get("phase") or "thinking",
+                "partial_text": live.get("partial_text") or "",
+                "partial_thoughts": live.get("partial_thoughts") or "",
+                "thinking_sec": int(live.get("thinking_sec") or 0),
+                "inspected_items": list(live.get("inspected_items") or []),
+                "synced_turns": int(live.get("synced_turns") or 0),
             },
         )
 

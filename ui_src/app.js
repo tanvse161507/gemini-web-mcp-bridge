@@ -91,6 +91,13 @@ const state = {
   busyStartedAt: 0,
   busyTimer: null,
   activeJobId: "",
+  livePhase: "",
+  livePartialText: "",
+  livePartialThoughts: "",
+  liveThinkingSec: 0,
+  liveInspectedItems: [],
+  liveSyncedTurns: 0,
+  liveThoughtOpen: false,
   busyRefresh: false,
   autoHealedOnce: false,
   hostCaps: {},
@@ -464,7 +471,7 @@ function applyPayload(payload, { fromPinnedFetch = false } = {}) {
   render();
 
   if (payload.active_job?.job_id && payload.active_job.status === "running" && !state.busyChat) {
-    attachToRunningJob(payload.active_job.job_id, payload.active_job.stage);
+    attachToRunningJob(payload.active_job.job_id, payload.active_job.stage, payload.active_job);
   }
 }
 
@@ -509,13 +516,42 @@ function callTool(name, args, timeoutMs = 30000) {
 }
 
 function updateBusyIndicator() {
-  const txtEl = el("busyStatusText");
-  if (!txtEl) return;
   const elapsed = state.busyStartedAt
     ? Math.max(0, Math.floor((Date.now() - state.busyStartedAt) / 1000))
     : 0;
-  const baseStage = state.busyStage || "Đang đọc ngữ cảnh & suy luận trên Gemini Web...";
-  txtEl.textContent = elapsed > 0 ? `${baseStage} (${elapsed}s)` : baseStage;
+  const txtEl = el("busyStatusText");
+  if (txtEl) {
+    const baseStage = state.busyStage || "Đang đọc ngữ cảnh & suy luận trên Gemini Web...";
+    txtEl.textContent = elapsed > 0 ? `${baseStage} (${elapsed}s)` : baseStage;
+  }
+  const thinkLbl = el("liveThoughtLabel");
+  if (thinkLbl) {
+    const hasStreamText = Boolean(String(state.livePartialText || "").trim());
+    const sec = hasStreamText && state.liveThinkingSec > 0 ? state.liveThinkingSec : Math.max(state.liveThinkingSec || 0, elapsed);
+    thinkLbl.textContent = hasStreamText
+      ? (sec > 0 ? `Thought · ${sec}s` : "Thought · Gemini Web")
+      : (sec > 0 ? `Thinking ${sec}s` : "Thinking...");
+  }
+}
+
+function resetLiveTurnState() {
+  state.livePhase = "";
+  state.livePartialText = "";
+  state.livePartialThoughts = "";
+  state.liveThinkingSec = 0;
+  state.liveInspectedItems = [];
+  state.liveSyncedTurns = 0;
+  state.liveThoughtOpen = false;
+}
+
+function isChatNearBottom() {
+  const list = el("chatList");
+  if (!list) return true;
+  return list.scrollHeight - list.scrollTop - list.clientHeight < 90;
+}
+
+function scrollChatIfNearBottom(wasNearBottom) {
+  if (wasNearBottom) scrollChatToBottom();
 }
 
 function startBusyTimer() {
@@ -622,6 +658,7 @@ function applyDirectChatPayload(payload) {
     role: "assistant",
     text: payload.reply || "",
     thoughts: payload.thoughts || null,
+    thinking_sec: Number(payload.thinking_sec || 0),
     citations: Array.isArray(payload.citations) ? payload.citations : [],
     inspected_items: Array.isArray(payload.inspected_items) ? payload.inspected_items : [],
     attachments: Array.isArray(payload.attachments) ? payload.attachments : [],
@@ -721,7 +758,7 @@ async function selectTabConversation(cid, pinSource = "manual", silent = false) 
       render();
       scrollChatToBottom();
       if (payload.active_job?.job_id && payload.active_job.status === "running" && !state.busyChat) {
-        attachToRunningJob(payload.active_job.job_id, payload.active_job.stage);
+        attachToRunningJob(payload.active_job.job_id, payload.active_job.stage, payload.active_job);
       }
     }
   } catch (err) {
@@ -827,7 +864,8 @@ async function pollDirectChatJob(jobId) {
   let transientErrs = 0;
   let finalPayload = null;
   while (state.activeJobId === jobId) {
-    await new Promise((r) => setTimeout(r, 900));
+    const delayMs = transientErrs > 0 ? 1200 : 900;
+    await new Promise((r) => setTimeout(r, delayMs));
     if (state.activeJobId !== jobId) break;
     let pollRes;
     try {
@@ -835,14 +873,48 @@ async function pollDirectChatJob(jobId) {
       transientErrs = 0;
     } catch (pollErr) {
       transientErrs += 1;
-      if (transientErrs >= 3) throw pollErr;
+      if (transientErrs >= 8) throw pollErr;
       continue;
     }
     if (state.activeJobId !== jobId) break;
     const pollPayload = parseStructured(pollRes);
     if (pollPayload?.status === "running") {
+      const nextPhase = typeof pollPayload.phase === "string" ? pollPayload.phase : state.livePhase;
+      const nextText = typeof pollPayload.partial_text === "string" ? pollPayload.partial_text : state.livePartialText;
+      const nextThoughts =
+        typeof pollPayload.partial_thoughts === "string"
+          ? pollPayload.partial_thoughts
+          : state.livePartialThoughts;
+      const nextThinkSec =
+        typeof pollPayload.thinking_sec === "number" ? pollPayload.thinking_sec : state.liveThinkingSec;
+      const nextItems = Array.isArray(pollPayload.inspected_items)
+        ? pollPayload.inspected_items
+        : state.liveInspectedItems;
+      const nextSynced =
+        typeof pollPayload.synced_turns === "number" ? pollPayload.synced_turns : state.liveSyncedTurns;
+
+      const changedLive =
+        nextPhase !== state.livePhase ||
+        nextText !== state.livePartialText ||
+        nextThoughts !== state.livePartialThoughts ||
+        nextSynced !== state.liveSyncedTurns ||
+        JSON.stringify(nextItems) !== JSON.stringify(state.liveInspectedItems);
+
       state.busyStage = pollPayload.stage || state.busyStage;
-      updateBusyIndicator();
+      state.livePhase = nextPhase;
+      state.livePartialText = nextText;
+      state.livePartialThoughts = nextThoughts;
+      state.liveThinkingSec = nextThinkSec;
+      state.liveInspectedItems = nextItems;
+      state.liveSyncedTurns = nextSynced;
+
+      if (changedLive) {
+        const nearBottom = isChatNearBottom();
+        renderChatList();
+        scrollChatIfNearBottom(nearBottom);
+      } else {
+        updateBusyIndicator();
+      }
       continue;
     }
     finalPayload = pollPayload;
@@ -870,12 +942,26 @@ async function pollDirectChatJob(jobId) {
   }
 }
 
-async function attachToRunningJob(jobId, initialStage = "") {
+async function attachToRunningJob(jobId, initialStage = "", initialJob = null) {
   if (!jobId || state.busyChat) return;
+  resetLiveTurnState();
   state.busyChat = true;
   state.activeJobId = jobId;
   state.busyStage = initialStage || "Đang tiếp tục theo dõi tiến trình...";
-  state.busyStartedAt = Date.now();
+  if (initialJob && typeof initialJob === "object") {
+    if (typeof initialJob.phase === "string") state.livePhase = initialJob.phase;
+    if (typeof initialJob.partial_text === "string") state.livePartialText = initialJob.partial_text;
+    if (typeof initialJob.partial_thoughts === "string") state.livePartialThoughts = initialJob.partial_thoughts;
+    if (typeof initialJob.thinking_sec === "number") state.liveThinkingSec = initialJob.thinking_sec;
+    if (Array.isArray(initialJob.inspected_items)) state.liveInspectedItems = initialJob.inspected_items;
+    if (typeof initialJob.synced_turns === "number") state.liveSyncedTurns = initialJob.synced_turns;
+    state.busyStartedAt =
+      typeof initialJob.elapsed_sec === "number"
+        ? Date.now() - Math.max(0, initialJob.elapsed_sec * 1000)
+        : Date.now();
+  } else {
+    state.busyStartedAt = Date.now();
+  }
   startBusyTimer();
   render();
   scrollChatToBottom();
@@ -889,6 +975,7 @@ async function attachToRunningJob(jobId, initialStage = "") {
     });
   } finally {
     stopBusyTimer();
+    resetLiveTurnState();
     state.busyChat = false;
     state.busyStage = "";
     state.busyStartedAt = 0;
@@ -923,6 +1010,7 @@ async function sendDirectChat() {
     attachments: state.pendingAttachments.map((a) => ({ ...a })),
   });
   state.pendingAttachments = [];
+  resetLiveTurnState();
   state.busyChat = true;
   state.busyStage = "Đang chuẩn bị ngữ cảnh...";
   state.busyStartedAt = Date.now();
@@ -966,7 +1054,7 @@ async function sendDirectChat() {
       state.busyStage = "Đang suy luận trên Gemini Web...";
       updateBusyIndicator();
       const { request_id: _omitReqId, ...legacyArgs } = chatArgs;
-      const legacyRes = await callTool("app_direct_chat", legacyArgs, 240000);
+      const legacyRes = await callTool("app_direct_chat", legacyArgs, 1800000);
       const legacyPayload = parseStructured(legacyRes);
       if (legacyPayload?.ok) {
         applyDirectChatPayload(legacyPayload);
@@ -1013,6 +1101,7 @@ async function sendDirectChat() {
     });
   } finally {
     stopBusyTimer();
+    resetLiveTurnState();
     state.busyChat = false;
     state.busyStage = "";
     state.busyStartedAt = 0;
@@ -1539,12 +1628,16 @@ function renderChatList() {
           `;
         }
 
+        const thoughtLabel =
+          Number(msg.thinking_sec) > 0
+            ? `Thought · ${Number(msg.thinking_sec)}s`
+            : "Thought · Gemini Web";
         const thoughtHtml = msg.thoughts
           ? `
             <details class="thought-block">
               <summary class="thought-summary">
                 ${ICON_BRAIN}
-                <span>Thought · Gemini Web</span>
+                <span>${escapeHtml(thoughtLabel)}</span>
                 <span class="thought-chevron">${ICON_CHEVRON}</span>
               </summary>
               <div class="thought-body">${escapeHtml(msg.thoughts)}</div>
@@ -1612,9 +1705,66 @@ function renderChatList() {
       })
       .join("") +
     (state.busyChat
-      ? `<div class="msg msg-assistant msg-loading"><span class="spin-spark">${ICON_SPARK}</span><span id="busyStatusText">${escapeHtml(state.busyStage || "Đang đọc ngữ cảnh & suy luận trên Gemini Web...")}</span><button type="button" id="btnCancelChat" class="btn-stop-chat" title="Dừng câu hỏi đang xử lý">Dừng</button></div>`
+      ? (() => {
+          const elapsed = state.busyStartedAt
+            ? Math.max(0, Math.floor((Date.now() - state.busyStartedAt) / 1000))
+            : 0;
+          const hasStreamText = Boolean(String(state.livePartialText || "").trim());
+          const hasLiveThoughts = Boolean(String(state.livePartialThoughts || "").trim());
+          const showLiveThought = hasLiveThoughts || state.livePhase === "thinking";
+          const thinkSec =
+            hasStreamText && state.liveThinkingSec > 0
+              ? state.liveThinkingSec
+              : Math.max(state.liveThinkingSec || 0, elapsed);
+          const liveThoughtLabel = hasStreamText
+            ? (thinkSec > 0 ? `Thought · ${thinkSec}s` : "Thought · Gemini Web")
+            : (thinkSec > 0 ? `Thinking ${thinkSec}s` : "Thinking...");
+          const liveThoughtHtml = showLiveThought
+            ? `
+              <details id="liveThoughtDetails" class="thought-block thought-live"${state.liveThoughtOpen ? " open" : ""}>
+                <summary class="thought-summary">
+                  ${ICON_BRAIN}
+                  <span id="liveThoughtLabel">${escapeHtml(liveThoughtLabel)}</span>
+                  <span class="thought-chevron">${ICON_CHEVRON}</span>
+                </summary>
+                <div class="thought-body">${escapeHtml(hasLiveThoughts ? state.livePartialThoughts : "Đang suy luận sâu trên Google Gemini Web...")}</div>
+              </details>
+            `
+            : "";
+
+          const liveChips = [];
+          if (state.liveSyncedTurns > 0) {
+            liveChips.push(
+              `<span class="inspected-card ok">${ICON_FILE}<span class="inspected-text">Read transcript.jsonl (+${Number(state.liveSyncedTurns)} turns)</span></span>`
+            );
+          }
+          if (Array.isArray(state.liveInspectedItems)) {
+            for (const item of state.liveInspectedItems) {
+              const okCls = item?.ok === false ? "fail" : "ok";
+              const label = item?.summary || `${item?.kind || "read"} ${item?.target || ""}`;
+              liveChips.push(
+                `<span class="inspected-card ${okCls}">${inspectedIcon(item?.kind)}<span class="inspected-text">${escapeHtml(label)}</span></span>`
+              );
+            }
+          }
+          const liveInspectedHtml = liveChips.length
+            ? `<div class="inspected-list">${liveChips.join("")}</div>`
+            : "";
+
+          const liveProseHtml = hasStreamText
+            ? `<div class="md-prose">${renderMarkdown(state.livePartialText)}</div>`
+            : "";
+
+          return `<div class="msg msg-assistant msg-live">${liveThoughtHtml}${liveInspectedHtml}${liveProseHtml}<div class="msg-loading-row"><span class="spin-spark">${ICON_SPARK}</span><span id="busyStatusText">${escapeHtml(state.busyStage || "Đang đọc ngữ cảnh & suy luận trên Gemini Web...")}</span><button type="button" id="btnCancelChat" class="btn-stop-chat" title="Dừng câu hỏi đang xử lý">Dừng</button></div></div>`;
+        })()
       : "");
 
+  const liveDetails = el("liveThoughtDetails");
+  if (liveDetails) {
+    liveDetails.ontoggle = () => {
+      state.liveThoughtOpen = Boolean(liveDetails.open);
+    };
+  }
   const btnCancel = el("btnCancelChat");
   if (btnCancel) {
     btnCancel.onclick = () => cancelActiveChat();

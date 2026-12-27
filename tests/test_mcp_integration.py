@@ -237,7 +237,7 @@ class TestMcpIntegration(unittest.IsolatedAsyncioTestCase):
         sc = res.structured_content
         self.assertTrue(sc["ok"])
         self.assertEqual(sc["reply"], "Found print('ok') in hello.py.")
-        self.assertEqual(sc["thoughts"], "Verified hello.py contents.")
+        self.assertEqual(sc["thoughts"], "Checking hello.py\n\nVerified hello.py contents.")
         self.assertEqual(
             sc["citations"],
             [{"id": "c1", "title": "hello.py", "url": "https://example.com/hello"}],
@@ -250,7 +250,7 @@ class TestMcpIntegration(unittest.IsolatedAsyncioTestCase):
         chats_data = json.loads(self.chats_file.read_text(encoding="utf-8"))
         self.assertEqual(list(chats_data.keys()), [self.cid_a])
         assistant_entry = chats_data[self.cid_a][-1]
-        self.assertEqual(assistant_entry["thoughts"], "Verified hello.py contents.")
+        self.assertEqual(assistant_entry["thoughts"], "Checking hello.py\n\nVerified hello.py contents.")
         self.assertEqual(assistant_entry["citations"][0]["id"], "c1")
         self.assertEqual(assistant_entry["inspected_items"][0]["target"], "hello.py")
 
@@ -872,6 +872,170 @@ class TestMcpIntegration(unittest.IsolatedAsyncioTestCase):
             await self.bridge.get_status(force_refresh=True)
             self.assertEqual(len(self.fake_clients), 3)
             self.assertEqual(mock_cookies.call_count, 2)
+
+    async def test_unbounded_defaults_and_init_client_timeout_watchdog(self) -> None:
+        self.assertIsNone(client_mod.HELIUM_TTFT_TIMEOUT_SEC)
+        self.assertIsNone(client_mod.AUTO_TTFT_TIMEOUT_SEC)
+        self.assertIsNone(client_mod.STREAM_CHUNK_IDLE_TIMEOUT_SEC)
+        self.assertIsNone(client_mod.TOTAL_TURN_TIMEOUT_SEC)
+        self.assertGreaterEqual(client_mod.CLIENT_GENERATION_TIMEOUT_SEC, 1800.0)
+        self.assertEqual(client_mod.WEB_STREAM_WATCHDOG_SEC, 120.0)
+
+        captured_init: list[dict] = []
+
+        class _CaptureInitClient(_FakeGeminiClient):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+                self.watchdog_timeout = 35.0
+
+            async def init(self, timeout: int = 180):
+                captured_init.append({"timeout": timeout})
+                self._running = True
+
+        with patch.object(client_mod, "GeminiClient", side_effect=lambda *a, **kw: _CaptureInitClient()):
+            cl = await self.bridge.init_client(force_refresh=True)
+            self.assertEqual(len(captured_init), 1)
+            self.assertGreaterEqual(captured_init[0]["timeout"], 1800)
+            self.assertEqual(cl.watchdog_timeout, 120.0)
+
+    async def test_empty_skeleton_candidates_frame_does_not_arm_idle_timeout(self) -> None:
+        self.assertFalse(
+            client_mod._has_valid_output(
+                SimpleNamespace(text="", thoughts=None, images=[], candidates=[{"rcid": "r1"}])
+            )
+        )
+        self.assertTrue(
+            client_mod._has_valid_output(
+                SimpleNamespace(text="", thoughts="Thinking deeply...", images=[], candidates=[{"rcid": "r1"}])
+            )
+        )
+
+        class _SkeletonSess:
+            def __init__(self, metadata=None, model=None):
+                self.metadata = list(metadata) if metadata else []
+                self.model = model
+
+            async def send_message(self, prompt: str, extended_thinking: bool = True):
+                raise AssertionError("Should stream")
+
+            async def send_message_stream(self, prompt: str, extended_thinking: bool = True):
+                # Emit empty skeleton frame with non-empty candidates first
+                yield SimpleNamespace(text="", thoughts=None, images=[], citations=[], candidates=[{"rcid": "r1"}])
+                await asyncio.sleep(0.16)
+                yield SimpleNamespace(text="Final after pause", thoughts="Deep thought", images=[], citations=[], candidates=[{"rcid": "r1"}])
+
+        class _SkeletonClient(_FakeGeminiClient):
+            def start_chat(self, metadata=None, model=None):
+                return _SkeletonSess(metadata=metadata, model=model)
+
+        with (
+            patch.object(client_mod, "GeminiClient", side_effect=lambda *a, **kw: _SkeletonClient()),
+            patch.object(client_mod, "STREAM_CHUNK_IDLE_TIMEOUT_SEC", 0.08),
+        ):
+            res = await self.bridge.chat("deep q", session_id="s_skel", model="auto")
+            self.assertEqual(res["text"], "Final after pause")
+            self.assertEqual(res["thoughts"], "Deep thought")
+
+    async def test_poll_streams_live_thoughts_tools_and_sanitized_partial_text(self) -> None:
+        ws = self.root_tmp / "live_ws"
+        ws.mkdir()
+        (ws / "note.txt").write_text("LIVE_FILE_CONTENT\n", encoding="utf-8")
+        self._create_user_session(self.cid_a, "Live Stream Session")
+        await mcp_server.app_bind_workspace(self.cid_a, str(ws))
+
+        release_r1 = asyncio.Event()
+        release_r2 = asyncio.Event()
+        r1_emitted = asyncio.Event()
+        r2_emitted = asyncio.Event()
+        round_no = {"n": 0}
+
+        class _LiveSess:
+            def __init__(self, metadata=None, model=None):
+                self.metadata = list(metadata) if metadata else []
+                self.model = model
+
+            async def send_message(self, prompt: str, extended_thinking: bool = True):
+                raise AssertionError("Should stream")
+
+            async def send_message_stream(self, prompt: str, extended_thinking: bool = True):
+                round_no["n"] += 1
+                if round_no["n"] == 1:
+                    yield SimpleNamespace(
+                        text='[[SESSION_TOOL: {"op": "read_file", "path": "note.txt"}]]',
+                        thoughts="Step 1 thought",
+                        images=[],
+                        citations=[],
+                    )
+                    r1_emitted.set()
+                    await release_r1.wait()
+                else:
+                    yield SimpleNamespace(
+                        text='Hello live!\n[[SESSION_TOOL: {"op": "read_fi',
+                        thoughts="Step 2 thought",
+                        images=[],
+                        citations=[],
+                    )
+                    r2_emitted.set()
+                    await release_r2.wait()
+                    yield SimpleNamespace(
+                        text="Hello live! Done.",
+                        thoughts="Step 2 thought",
+                        images=[],
+                        citations=[],
+                    )
+
+        class _LiveClient(_FakeGeminiClient):
+            def start_chat(self, metadata=None, model=None):
+                return _LiveSess(metadata=metadata, model=model)
+
+        with patch.object(client_mod, "GeminiClient", side_effect=lambda *a, **kw: _LiveClient()):
+            start = await mcp_server.app_start_direct_chat(
+                message="Stream live",
+                model="auto",
+                thinking_level="high",
+                sync_transcript=True,
+                conversation_id=self.cid_a,
+            )
+            jid = start.structured_content["job_id"]
+            await asyncio.wait_for(r1_emitted.wait(), timeout=2.0)
+            await asyncio.sleep(0.01)
+
+            p1 = await mcp_server.app_poll_direct_chat(jid)
+            sc1 = p1.structured_content
+            self.assertEqual(sc1["status"], "running")
+            self.assertEqual(sc1["partial_thoughts"], "Step 1 thought")
+            self.assertNotIn("SESSION_TOOL", sc1["partial_text"])
+
+            release_r1.set()
+            await asyncio.wait_for(r2_emitted.wait(), timeout=2.0)
+            await asyncio.sleep(0.01)
+
+            p2 = await mcp_server.app_poll_direct_chat(jid)
+            sc2 = p2.structured_content
+            self.assertEqual(sc2["status"], "running")
+            self.assertIn("Step 1 thought", sc2["partial_thoughts"])
+            self.assertIn("Step 2 thought", sc2["partial_thoughts"])
+            self.assertIn("Hello live!", sc2["partial_text"])
+            self.assertNotIn("SESSION_TOOL", sc2["partial_text"])
+            self.assertEqual(len(sc2["inspected_items"]), 1)
+            self.assertEqual(sc2["inspected_items"][0]["target"], "note.txt")
+
+            release_r2.set()
+            final = None
+            for _ in range(30):
+                await asyncio.sleep(0.02)
+                pf = await mcp_server.app_poll_direct_chat(jid)
+                if pf.structured_content.get("status") != "running":
+                    final = pf
+                    break
+            self.assertIsNotNone(final)
+            scf = final.structured_content
+            self.assertEqual(scf["status"], "done")
+            self.assertEqual(scf["reply"], "Hello live! Done.")
+            self.assertIn("Step 1 thought", scf["thoughts"])
+            self.assertIn("Step 2 thought", scf["thoughts"])
+            self.assertIn("thinking_sec", scf)
+            self.assertEqual(len(scf["inspected_items"]), 1)
 
 
 if __name__ == "__main__":

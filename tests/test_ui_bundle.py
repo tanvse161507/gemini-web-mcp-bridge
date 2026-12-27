@@ -89,6 +89,13 @@ class TestUiBundle(unittest.TestCase):
             "request_id",
             "upstream_degraded",
             "--bg-float",
+            "liveThoughtDetails",
+            "liveThoughtLabel",
+            "thought-live",
+            "msg-live",
+            "partial_thoughts",
+            "partial_text",
+            "thinking_sec",
         ):
             with self.subTest(hook=hook):
                 self.assertIn(hook, self.html)

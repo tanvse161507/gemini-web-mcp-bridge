@@ -51,15 +51,18 @@ def get_persist_lock() -> asyncio.Lock:
 VALID_MODELS = ("auto", "gemini-neon", "gemini-helium")
 VALID_THINKING_LEVELS = ("low", "medium", "high")
 
-MODEL_SPECIFIC_TIMEOUT_SEC: float = 18.0
-HELIUM_TTFT_TIMEOUT_SEC: float = 20.0
-HELIUM_TIMEOUT_SEC: float = HELIUM_TTFT_TIMEOUT_SEC
-AUTO_TTFT_TIMEOUT_SEC: float = 40.0
-STREAM_CHUNK_IDLE_TIMEOUT_SEC: float = 45.0
-TOTAL_TURN_TIMEOUT_SEC: float = 120.0
-AUTO_TURN_TIMEOUT_SEC: float = 95.0
+MODEL_SPECIFIC_TIMEOUT_SEC: float = 25.0
+HELIUM_TTFT_TIMEOUT_SEC: Optional[float] = None
+HELIUM_TIMEOUT_SEC: Optional[float] = HELIUM_TTFT_TIMEOUT_SEC
+AUTO_TTFT_TIMEOUT_SEC: Optional[float] = None
+STREAM_CHUNK_IDLE_TIMEOUT_SEC: Optional[float] = None
+TOTAL_TURN_TIMEOUT_SEC: Optional[float] = None
+HARD_SAFETY_TURN_TIMEOUT_SEC: float = 1800.0
+AUTO_TURN_TIMEOUT_SEC: float = 1800.0
+CLIENT_GENERATION_TIMEOUT_SEC: float = 1800.0
+WEB_STREAM_WATCHDOG_SEC: float = 120.0
 MODEL_DEGRADED_COOLDOWN_SEC: float = 180.0
-CLIENT_INIT_TIMEOUT_SEC: float = 25.0
+CLIENT_INIT_TIMEOUT_SEC: float = 30.0
 STATUS_CACHE_TTL_SEC: float = 45.0
 COOKIE_MEM_CACHE_TTL_SEC: float = 60.0
 
@@ -84,7 +87,7 @@ def _is_specific_model(model_name: Optional[str]) -> bool:
     return (model_name or "").strip().lower() not in _AUTO_MODEL_ALIASES
 
 
-def _model_ttft_timeout(model_name: Optional[str]) -> float:
+def _model_ttft_timeout(model_name: Optional[str]) -> Optional[float]:
     low = (model_name or "").strip().lower()
     if "neon" in low:
         return MODEL_SPECIFIC_TIMEOUT_SEC
@@ -93,7 +96,7 @@ def _model_ttft_timeout(model_name: Optional[str]) -> float:
     return AUTO_TTFT_TIMEOUT_SEC
 
 
-def _model_turn_timeout(model_name: Optional[str]) -> float:
+def _model_turn_timeout(model_name: Optional[str]) -> Optional[float]:
     return _model_ttft_timeout(model_name)
 
 
@@ -101,10 +104,11 @@ def _has_valid_output(chunk: Any) -> bool:
     if chunk is None:
         return False
     return bool(
-        getattr(chunk, "text", None)
-        or getattr(chunk, "thoughts", None)
+        (getattr(chunk, "text", None) or "").strip()
+        or (getattr(chunk, "thoughts", None) or "").strip()
         or getattr(chunk, "images", None)
-        or getattr(chunk, "candidates", None)
+        or getattr(chunk, "videos", None)
+        or getattr(chunk, "media", None)
     )
 
 
@@ -379,6 +383,7 @@ class EphemeralChatHandle:
         extended_thinking: Optional[bool] = None,
         cancel_event: Optional[asyncio.Event] = None,
         stream_progress_cb: Optional[Callable[[int, bool], None]] = None,
+        stream_chunk_cb: Optional[Callable[[str, Optional[str]], None]] = None,
     ) -> Dict[str, Any]:
         if extended_thinking is None:
             extended_thinking = get_default_extended_thinking()
@@ -428,6 +433,7 @@ class EphemeralChatHandle:
                         total_sec=TOTAL_TURN_TIMEOUT_SEC,
                         cancel_event=cancel_event,
                         stream_progress_cb=stream_progress_cb,
+                        stream_chunk_cb=stream_chunk_cb,
                     )
                 else:
                     try:
@@ -447,6 +453,7 @@ class EphemeralChatHandle:
                                 total_sec=TOTAL_TURN_TIMEOUT_SEC,
                                 cancel_event=cancel_event,
                                 stream_progress_cb=stream_progress_cb,
+                                stream_chunk_cb=stream_chunk_cb,
                             )
                         except Exception as exc:
                             if use_meta and _is_model_inconsistent_error(exc):
@@ -462,33 +469,59 @@ class EphemeralChatHandle:
                                     total_sec=TOTAL_TURN_TIMEOUT_SEC,
                                     cancel_event=cancel_event,
                                     stream_progress_cb=stream_progress_cb,
+                                    stream_chunk_cb=stream_chunk_cb,
                                 )
                             else:
                                 raise
                         self.chat_session = attempt_session
                         if is_specific:
                             self._bridge.record_model_success(req_model)
-                    except TimeoutError:
+                    except (TimeoutError, ModelInvalidError, APIError) as exc:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise asyncio.CancelledError("Chat cancelled")
                         if not is_specific:
-                            raise
-                        self._bridge.mark_model_degraded(req_model, reason="ttft_timeout")
-                        fallback_from = req_model
-                        effective_label = "auto"
-                        client_obj = await self._bridge.init_client(force_refresh=True, refresh_cookies=False)
-                        self._client = client_obj
-                        auto_model = self._bridge._resolve_model(client_obj, "auto")
-                        self.chat_session = client_obj.start_chat(metadata=None, model=auto_model)
-                        self.chat_session.model = auto_model
-                        sf, cf = _make_factories(self.chat_session)
-                        response = await self._bridge._run_streaming_or_bounded(
-                            client_obj,
-                            stream_factory=sf,
-                            coro_factory=cf,
-                            ttft_sec=AUTO_TTFT_TIMEOUT_SEC,
-                            total_sec=TOTAL_TURN_TIMEOUT_SEC,
-                            cancel_event=cancel_event,
-                            stream_progress_cb=stream_progress_cb,
-                        )
+                            if isinstance(exc, APIError):
+                                client_obj = await self._bridge.init_client(
+                                    force_refresh=True, refresh_cookies=False
+                                )
+                                self._client = client_obj
+                                auto_model = self._bridge._resolve_model(client_obj, "auto")
+                                self.chat_session = client_obj.start_chat(metadata=None, model=auto_model)
+                                self.chat_session.model = auto_model
+                                sf, cf = _make_factories(self.chat_session)
+                                response = await self._bridge._run_streaming_or_bounded(
+                                    client_obj,
+                                    stream_factory=sf,
+                                    coro_factory=cf,
+                                    ttft_sec=AUTO_TTFT_TIMEOUT_SEC,
+                                    total_sec=TOTAL_TURN_TIMEOUT_SEC,
+                                    cancel_event=cancel_event,
+                                    stream_progress_cb=stream_progress_cb,
+                                    stream_chunk_cb=stream_chunk_cb,
+                                )
+                            else:
+                                raise
+                        else:
+                            reason = "ttft_timeout" if isinstance(exc, TimeoutError) else type(exc).__name__.lower()
+                            self._bridge.mark_model_degraded(req_model, reason=reason)
+                            fallback_from = req_model
+                            effective_label = "auto"
+                            client_obj = await self._bridge.init_client(force_refresh=True, refresh_cookies=False)
+                            self._client = client_obj
+                            auto_model = self._bridge._resolve_model(client_obj, "auto")
+                            self.chat_session = client_obj.start_chat(metadata=None, model=auto_model)
+                            self.chat_session.model = auto_model
+                            sf, cf = _make_factories(self.chat_session)
+                            response = await self._bridge._run_streaming_or_bounded(
+                                client_obj,
+                                stream_factory=sf,
+                                coro_factory=cf,
+                                ttft_sec=AUTO_TTFT_TIMEOUT_SEC,
+                                total_sec=TOTAL_TURN_TIMEOUT_SEC,
+                                cancel_event=cancel_event,
+                                stream_progress_cb=stream_progress_cb,
+                                stream_chunk_cb=stream_chunk_cb,
+                            )
         result: Dict[str, Any] = {
             "text": response.text,
             "model": effective_label,
@@ -684,21 +717,32 @@ class GeminiWebBridge:
         *,
         stream_factory: Optional[Callable[[], Any]],
         coro_factory: Callable[[], Any],
-        ttft_sec: float,
-        total_sec: float,
+        ttft_sec: Optional[float],
+        total_sec: Optional[float],
         cancel_event: Optional[asyncio.Event] = None,
         stream_progress_cb: Optional[Callable[[int, bool], None]] = None,
+        stream_chunk_cb: Optional[Callable[[str, Optional[str]], None]] = None,
     ) -> Any:
+        effective_total = (
+            float(total_sec)
+            if (total_sec is not None and total_sec > 0)
+            else HARD_SAFETY_TURN_TIMEOUT_SEC
+        )
         if stream_factory is None:
+            bounded_timeout = (
+                float(ttft_sec)
+                if (ttft_sec is not None and ttft_sec > 0)
+                else effective_total
+            )
             return await self._await_turn_bounded(
                 client_obj,
                 coro_factory(),
-                timeout_sec=ttft_sec,
+                timeout_sec=bounded_timeout,
                 cancel_event=cancel_event,
             )
 
         started = time.monotonic()
-        state: Dict[str, Any] = {"got_first": False, "last_output": None}
+        state: Dict[str, Any] = {"got_first": False, "last_output": None, "last_chunk": None}
 
         async def _consume_stream() -> Any:
             agen = stream_factory()
@@ -708,14 +752,22 @@ class GeminiWebBridge:
                     raise asyncio.CancelledError("Chat cancelled")
                 elapsed = time.monotonic() - started
                 if not state["got_first"]:
-                    step_timeout = ttft_sec - elapsed
-                    if step_timeout <= 0:
-                        raise TimeoutError(f"TTFT timed out after {ttft_sec}s")
+                    if ttft_sec is not None and ttft_sec > 0:
+                        step_timeout = float(ttft_sec) - elapsed
+                        if step_timeout <= 0:
+                            raise TimeoutError(f"TTFT timed out after {ttft_sec}s")
+                    else:
+                        step_timeout = effective_total - elapsed
+                        if step_timeout <= 0:
+                            raise TimeoutError(f"Total turn timed out after {effective_total}s")
                 else:
-                    rem_total = total_sec - elapsed
+                    rem_total = effective_total - elapsed
                     if rem_total <= 0:
-                        raise TimeoutError(f"Total turn timed out after {total_sec}s")
-                    step_timeout = min(STREAM_CHUNK_IDLE_TIMEOUT_SEC, rem_total)
+                        raise TimeoutError(f"Total turn timed out after {effective_total}s")
+                    if STREAM_CHUNK_IDLE_TIMEOUT_SEC is not None and STREAM_CHUNK_IDLE_TIMEOUT_SEC > 0:
+                        step_timeout = min(float(STREAM_CHUNK_IDLE_TIMEOUT_SEC), rem_total)
+                    else:
+                        step_timeout = rem_total
 
                 next_task = asyncio.create_task(it.__anext__())
                 wait_set = {next_task}
@@ -744,21 +796,28 @@ class GeminiWebBridge:
                         cancel_waiter.cancel()
                         await asyncio.gather(cancel_waiter, return_exceptions=True)
 
+                if chunk is not None:
+                    state["last_chunk"] = chunk
                 if _has_valid_output(chunk):
                     state["got_first"] = True
                     state["last_output"] = chunk
+                    c_text = str(getattr(chunk, "text", None) or "")
+                    c_thoughts = getattr(chunk, "thoughts", None)
                     if stream_progress_cb is not None:
                         try:
-                            stream_progress_cb(
-                                len(getattr(chunk, "text", None) or ""),
-                                bool(getattr(chunk, "thoughts", None)),
-                            )
+                            stream_progress_cb(len(c_text), bool(c_thoughts))
+                        except Exception:
+                            pass
+                    if stream_chunk_cb is not None:
+                        try:
+                            stream_chunk_cb(c_text, c_thoughts)
                         except Exception:
                             pass
 
-            if state["last_output"] is None:
+            out = state["last_output"] if state["last_output"] is not None else state["last_chunk"]
+            if out is None:
                 raise TimeoutError("Stream ended without valid output")
-            return state["last_output"]
+            return out
 
         stream_task = asyncio.create_task(_consume_stream())
         cancel_waiter_outer: Optional[asyncio.Task] = None
@@ -767,7 +826,7 @@ class GeminiWebBridge:
             if cancel_event is not None:
                 cancel_waiter_outer = asyncio.create_task(cancel_event.wait())
                 wait_set_outer.add(cancel_waiter_outer)
-            hard_cap = max(ttft_sec, total_sec) + 2.0
+            hard_cap = max(float(ttft_sec or 0.0), effective_total) + 5.0
             done, _ = await asyncio.wait(
                 wait_set_outer,
                 timeout=hard_cap,
@@ -935,11 +994,11 @@ class GeminiWebBridge:
                     try:
                         cand_client = _make_client()
                         await asyncio.wait_for(
-                            cand_client.init(timeout=60),
+                            cand_client.init(timeout=int(CLIENT_GENERATION_TIMEOUT_SEC)),
                             timeout=CLIENT_INIT_TIMEOUT_SEC,
                         )
                         if hasattr(cand_client, "watchdog_timeout"):
-                            cand_client.watchdog_timeout = 35
+                            cand_client.watchdog_timeout = WEB_STREAM_WATCHDOG_SEC
                         acc_name = getattr(getattr(cand_client, "account_status", None), "name", "")
                         if acc_name == "UNAUTHENTICATED" and attempt < 2:
                             raise RuntimeError("Phiên cache chưa xác thực, đang thử lại bằng cookie trình duyệt mới...")
@@ -1267,6 +1326,7 @@ class GeminiWebBridge:
         expected_generation: Optional[int] = None,
         cancel_event: Optional[asyncio.Event] = None,
         stream_progress_cb: Optional[Callable[[int, bool], None]] = None,
+        stream_chunk_cb: Optional[Callable[[str, Optional[str]], None]] = None,
     ) -> Dict[str, Any]:
         """
         Gửi tin nhắn trong phiên hội thoại nhiều lượt với Circuit Breaker, TTFT streaming timeout
@@ -1352,6 +1412,7 @@ class GeminiWebBridge:
                         total_sec=TOTAL_TURN_TIMEOUT_SEC,
                         cancel_event=cancel_event,
                         stream_progress_cb=stream_progress_cb,
+                        stream_chunk_cb=stream_chunk_cb,
                     )
                 except Exception as exc:
                     if attempt_meta and _is_model_inconsistent_error(exc):
@@ -1367,40 +1428,68 @@ class GeminiWebBridge:
                             total_sec=TOTAL_TURN_TIMEOUT_SEC,
                             cancel_event=cancel_event,
                             stream_progress_cb=stream_progress_cb,
+                            stream_chunk_cb=stream_chunk_cb,
                         )
                     else:
                         raise
                 if is_specific and fallback_from is None:
                     self.record_model_success(model)
-            except TimeoutError:
-                if not is_specific or fallback_from is not None:
-                    raise
+            except (TimeoutError, ModelInvalidError, APIError) as exc:
                 if cancel_event is not None and cancel_event.is_set():
                     raise asyncio.CancelledError("Chat cancelled")
-                self.mark_model_degraded(model, reason="ttft_timeout")
-                fallback_from = model
-                target_model_name = "auto"
-                cur_tag = "auto"
-                client = await self.init_client(force_refresh=True, refresh_cookies=False)
-                auto_resolved = self._resolve_model(client, "auto")
-                async with self._lock:
-                    cur_gen_mid = self._session_generations.get(session_id, 0)
-                    if cur_gen_mid != gen_at_start or (
-                        expected_generation is not None and cur_gen_mid != expected_generation
-                    ):
-                        return _aborted_payload(auto_resolved)
-                attempt_session = client.start_chat(metadata=None, model=auto_resolved)
-                attempt_session.model = auto_resolved
-                sf, cf = _make_session_factories(attempt_session)
-                response = await self._run_streaming_or_bounded(
-                    client,
-                    stream_factory=sf,
-                    coro_factory=cf,
-                    ttft_sec=AUTO_TTFT_TIMEOUT_SEC,
-                    total_sec=TOTAL_TURN_TIMEOUT_SEC,
-                    cancel_event=cancel_event,
-                    stream_progress_cb=stream_progress_cb,
-                )
+                if not is_specific or fallback_from is not None:
+                    if isinstance(exc, APIError):
+                        client = await self.init_client(force_refresh=True, refresh_cookies=False)
+                        retry_resolved = self._resolve_model(client, target_model_name)
+                        async with self._lock:
+                            cur_gen_mid = self._session_generations.get(session_id, 0)
+                            if cur_gen_mid != gen_at_start or (
+                                expected_generation is not None and cur_gen_mid != expected_generation
+                            ):
+                                return _aborted_payload(retry_resolved)
+                        attempt_session = client.start_chat(metadata=None, model=retry_resolved)
+                        if retry_resolved is not None or fallback_from is not None:
+                            attempt_session.model = retry_resolved
+                        sf, cf = _make_session_factories(attempt_session)
+                        response = await self._run_streaming_or_bounded(
+                            client,
+                            stream_factory=sf,
+                            coro_factory=cf,
+                            ttft_sec=AUTO_TTFT_TIMEOUT_SEC,
+                            total_sec=TOTAL_TURN_TIMEOUT_SEC,
+                            cancel_event=cancel_event,
+                            stream_progress_cb=stream_progress_cb,
+                            stream_chunk_cb=stream_chunk_cb,
+                        )
+                    else:
+                        raise
+                else:
+                    reason = "ttft_timeout" if isinstance(exc, TimeoutError) else type(exc).__name__.lower()
+                    self.mark_model_degraded(model, reason=reason)
+                    fallback_from = model
+                    target_model_name = "auto"
+                    cur_tag = "auto"
+                    client = await self.init_client(force_refresh=True, refresh_cookies=False)
+                    auto_resolved = self._resolve_model(client, "auto")
+                    async with self._lock:
+                        cur_gen_mid = self._session_generations.get(session_id, 0)
+                        if cur_gen_mid != gen_at_start or (
+                            expected_generation is not None and cur_gen_mid != expected_generation
+                        ):
+                            return _aborted_payload(auto_resolved)
+                    attempt_session = client.start_chat(metadata=None, model=auto_resolved)
+                    attempt_session.model = auto_resolved
+                    sf, cf = _make_session_factories(attempt_session)
+                    response = await self._run_streaming_or_bounded(
+                        client,
+                        stream_factory=sf,
+                        coro_factory=cf,
+                        ttft_sec=AUTO_TTFT_TIMEOUT_SEC,
+                        total_sec=TOTAL_TURN_TIMEOUT_SEC,
+                        cancel_event=cancel_event,
+                        stream_progress_cb=stream_progress_cb,
+                        stream_chunk_cb=stream_chunk_cb,
+                    )
 
             async with self._lock:
                 cur_gen_after = self._session_generations.get(session_id, 0)

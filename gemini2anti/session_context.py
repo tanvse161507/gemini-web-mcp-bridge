@@ -1509,6 +1509,20 @@ def _strip_all_standalone_directives(text: str) -> str:
     return "\n".join(clean_lines).strip()
 
 
+_TRAILING_PARTIAL_TOOL_RE = re.compile(r"(?:^|\n)[ \t]*\[\[SESSION_TOOL:[^\n]*$")
+
+
+def strip_streaming_readonly_directives(raw_text: str) -> str:
+    """Làm sạch text đang stream: ẩn các dòng [[SESSION_TOOL: ...]] hoàn chỉnh và mảnh cuối chưa đóng."""
+    if not raw_text:
+        return ""
+    cleaned = _strip_all_standalone_directives(raw_text)
+    if not cleaned:
+        return ""
+    cleaned = _TRAILING_PARTIAL_TOOL_RE.sub("", cleaned).strip()
+    return cleaned
+
+
 def parse_readonly_requests(text: str) -> Tuple[List[Dict[str, Any]], str]:
     """
     Quét từng dòng ngoài fenced code blocks (``` hoặc ~~~) và chỉ trích xuất + gỡ bỏ
@@ -1685,17 +1699,19 @@ async def run_with_readonly_tools(
     send_fn: Callable[[str], Awaitable[Any]],
     reader: SafeSessionReader,
     initial_prompt: str,
-    max_rounds: int = 3,
-    max_per_round: int = 3,
+    max_rounds: int = 6,
+    max_per_round: int = 4,
     check_cancelled: Optional[Callable[[], bool]] = None,
+    on_round_tools: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
 ) -> Dict[str, Any]:
     """
     Vòng lặp gọi model kèm công cụ chỉ-đọc giới hạn tối đa `max_rounds` vòng và `max_per_round` lệnh/vòng.
-    Hỗ trợ hủy giữa chừng qua `check_cancelled`.
+    Hỗ trợ hủy giữa chừng qua `check_cancelled`, callback tiến độ `on_round_tools`, và gom `thoughts` qua nhiều vòng.
     Trả về dict kết quả của `send_fn` đã gộp `"text"` sạch và `"inspected_items"`.
     """
     current_prompt = initial_prompt
     inspected_items: List[Dict[str, Any]] = []
+    collected_thoughts: List[str] = []
     last_res: Dict[str, Any] = {}
     rounds_limit = max(0, int(max_rounds))
 
@@ -1711,6 +1727,11 @@ async def run_with_readonly_tools(
         if isinstance(raw_res, dict):
             last_res = dict(raw_res)
             raw_text = str(raw_res.get("text") or "")
+            raw_thoughts = raw_res.get("thoughts")
+            if isinstance(raw_thoughts, str) and raw_thoughts.strip():
+                th_clean = raw_thoughts.strip()
+                if not collected_thoughts or collected_thoughts[-1] != th_clean:
+                    collected_thoughts.append(th_clean)
         else:
             last_res = {"text": str(raw_res or "")}
             raw_text = last_res["text"]
@@ -1720,6 +1741,8 @@ async def run_with_readonly_tools(
             final_text = _strip_all_standalone_directives(clean_text)
             last_res["text"] = final_text
             last_res["inspected_items"] = inspected_items
+            if collected_thoughts:
+                last_res["thoughts"] = "\n\n".join(collected_thoughts)
             return last_res
 
         results = execute_readonly_requests(
@@ -1744,6 +1767,12 @@ async def run_with_readonly_tools(
                 f"### {item['op']} ({item['target']})\n{payload_json}"
             )
 
+        if on_round_tools is not None:
+            try:
+                on_round_tools(list(inspected_items))
+            except Exception:
+                pass
+
         is_final_next = (round_idx + 1) >= rounds_limit
         closing_note = (
             "Đây là lượt cuối cùng; hãy trả lời đầy đủ dựa trên dữ liệu đã đọc và KHÔNG phát thêm bất kỳ dòng [[SESSION_TOOL: ...]] nào."
@@ -1758,4 +1787,6 @@ async def run_with_readonly_tools(
 
     last_res["text"] = _strip_all_standalone_directives(str(last_res.get("text") or ""))
     last_res["inspected_items"] = inspected_items
+    if collected_thoughts:
+        last_res["thoughts"] = "\n\n".join(collected_thoughts)
     return last_res
