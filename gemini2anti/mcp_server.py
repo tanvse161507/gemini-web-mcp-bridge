@@ -28,8 +28,10 @@ from gemini2anti.client import (
     load_panel_prefs,
     save_panel_prefs,
     resolve_thinking_and_prompt,
+    sanitize_chat_history_for_ui,
     async_load_panel_chat_history,
     async_append_panel_chat_exchange,
+    async_revert_panel_chat_from,
     async_clear_panel_chat_history,
     async_load_session_workspaces,
     async_save_session_workspaces,
@@ -275,7 +277,9 @@ async def _context_state_strict(
             "ambiguous_candidates": [],
             "conv_key": "standalone",
             "session_context": dict(_EMPTY_SESSION_CONTEXT),
-            "chat_history": await async_load_panel_chat_history("standalone"),
+            "chat_history": sanitize_chat_history_for_ui(
+                await async_load_panel_chat_history("standalone")
+            ),
             "error": None,
         }
 
@@ -291,7 +295,9 @@ async def _context_state_strict(
             persist_explicit=persist_workspace,
         )
         session_context = _build_session_context_payload(conv_id, workspace_roots=ws_roots)
-        chat_history = await async_load_panel_chat_history(conv_id)
+        chat_history = sanitize_chat_history_for_ui(
+            await async_load_panel_chat_history(conv_id)
+        )
         return {
             "recent_conversations": recent,
             "active_conversation": active_conv,
@@ -1030,6 +1036,71 @@ def _validate_direct_chat_session(
     return conv_key, f"panel_{conv_key}", active_conv, None
 
 
+def _format_prior_panel_history(
+    history: List[Dict[str, Any]],
+    max_messages: int = 12,
+    max_chars: int = 4500,
+) -> str:
+    """Chuyển các lượt còn sống trong `panel_chats.json` thành khối ngữ cảnh gọn khi tái tạo session."""
+    if not history:
+        return ""
+    tail = history[-max_messages:]
+    lines: List[str] = []
+    total_len = 0
+    for item in tail:
+        if not isinstance(item, dict):
+            continue
+        role = item.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        raw_txt = redact_secrets(str(item.get("text") or "").strip())
+        if not raw_txt:
+            continue
+        if len(raw_txt) > 900:
+            raw_txt = raw_txt[:900] + "..."
+        label = "Người dùng" if role == "user" else "Gemini Web"
+        entry = f"- {label}: {raw_txt}"
+        if total_len + len(entry) > max_chars and lines:
+            break
+        lines.append(entry)
+        total_len += len(entry) + 1
+    if not lines:
+        return ""
+    return (
+        "[LỊCH SỬ TRAO ĐỔI TRƯỚC ĐÓ TRÊN BẢNG GEMINI WEB (CHỈ GIỮ CÁC LƯỢT CHƯA HOÀN TÁC)]\n"
+        + "\n".join(lines)
+    )
+
+
+async def _cancel_active_jobs_for_conv(conv_key: str) -> int:
+    """Hủy mọi tiến trình chat đang chạy của `conv_key` (dùng trước khi hoàn tác/xóa phiên)."""
+    if not conv_key:
+        return 0
+    matched: List[Dict[str, Any]] = []
+    for job in list(_DIRECT_CHAT_JOBS.values()):
+        task = job.get("task")
+        if (
+            job.get("conv_key") == conv_key
+            and job.get("status") == "running"
+            and task is not None
+            and not task.done()
+        ):
+            ev: Optional[asyncio.Event] = job.get("cancel_event")
+            if ev is not None:
+                ev.set()
+            job["status"] = "cancelled"
+            matched.append(job)
+    if matched:
+        await bridge.abort_inflight_client()
+        tasks = {j.get("task") for j in matched if j.get("task") is not None and not j["task"].done()}
+        if tasks:
+            await asyncio.wait(tasks, timeout=2.0)
+        now_ts = time.time()
+        for j in matched:
+            j["finished_at"] = j.get("finished_at") or now_ts
+    return len(matched)
+
+
 async def _execute_direct_chat_core(
     *,
     message: str,
@@ -1038,6 +1109,7 @@ async def _execute_direct_chat_core(
     sync_transcript: bool = True,
     conversation_id: str = "",
     attachments: Optional[List[Dict[str, str]]] = None,
+    client_ts: int = 0,
     progress_cb: Optional[Callable[[str], None]] = None,
     live_state_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
     cancel_event: Optional[asyncio.Event] = None,
@@ -1073,7 +1145,29 @@ async def _execute_direct_chat_core(
         return err_res
 
     recent = await asyncio.to_thread(list_recent_conversations, 12)
+    prior_history_raw = await async_load_panel_chat_history(conv_key)
+    if not bridge.has_session(eff_session_id) and prior_history_raw:
+        last_item = prior_history_raw[-1]
+        last_cp = last_item.get("_cp_after") if isinstance(last_item, dict) else None
+        if (
+            isinstance(last_cp, dict)
+            and isinstance(last_cp.get("session_metadata"), list)
+            and last_cp["session_metadata"]
+            and last_cp["session_metadata"][0]
+        ):
+            await bridge.restore_session_checkpoint(eff_session_id, last_cp)
+
+    need_panel_rehydrate = (not bridge.has_session(eff_session_id)) and bool(prior_history_raw)
+    rehydrated_panel_block = (
+        _format_prior_panel_history(prior_history_raw) if need_panel_rehydrate else ""
+    )
+    cp_before = bridge.get_session_checkpoint(eff_session_id)
     gen_before = bridge.get_session_generation(eff_session_id)
+    user_ts = (
+        int(client_ts)
+        if (isinstance(client_ts, (int, float)) and client_ts > 0)
+        else int(time.time() * 1000)
+    )
 
     synced_turns = 0
     latest_step: Optional[int] = None
@@ -1153,10 +1247,16 @@ async def _execute_direct_chat_core(
         parts: List[str] = []
         if snap.get("context_text"):
             parts.append(snap["context_text"])
+        if rehydrated_panel_block:
+            parts.append(rehydrated_panel_block)
         if attach_text:
             parts.append(attach_text)
         parts.append(f"Câu hỏi / yêu cầu hiện tại của người dùng:\n{message}")
         prompt_to_send = "\n\n".join(parts)
+    elif rehydrated_panel_block:
+        prompt_to_send = (
+            f"{rehydrated_panel_block}\n\nCâu hỏi / yêu cầu hiện tại của người dùng:\n{message}"
+        )
 
     if cancel_event is not None and cancel_event.is_set():
         return _cancelled_result()
@@ -1283,6 +1383,7 @@ async def _execute_direct_chat_core(
         total_thinking_sec = _current_thinking_sec()
         if active_conv and latest_step is not None:
             bridge.set_synced_step(eff_session_id, latest_step)
+        cp_after = bridge.get_session_checkpoint(eff_session_id)
 
         reply_text = res.get("text", "")
         thoughts = res.get("thoughts")
@@ -1295,7 +1396,8 @@ async def _execute_direct_chat_core(
         user_entry: Dict[str, Any] = {
             "role": "user",
             "text": message,
-            "ts": int(time.time() * 1000),
+            "ts": user_ts,
+            "_cp_before": cp_before,
         }
         if attached_items:
             user_entry["attachments"] = attached_items
@@ -1314,10 +1416,12 @@ async def _execute_direct_chat_core(
             "synced_turns": synced_turns,
             "conv_short_id": active_conv["short_id"] if active_conv else "",
             "images": images,
+            "ts": int(time.time() * 1000),
+            "_cp_after": cp_after,
         }
         if fallback_from:
             assistant_entry["fallback_from"] = fallback_from
-        await async_append_panel_chat_exchange(conv_key, user_entry, assistant_entry)
+        saved_chats = await async_append_panel_chat_exchange(conv_key, user_entry, assistant_entry)
 
         payload: Dict[str, Any] = {
             "ok": True,
@@ -1335,6 +1439,7 @@ async def _execute_direct_chat_core(
             "recent_conversations": recent,
             "images": images,
             "session_id": eff_session_id,
+            "chat_history": sanitize_chat_history_for_ui(saved_chats),
         }
         if fallback_from:
             payload["fallback_from"] = fallback_from
@@ -1361,6 +1466,7 @@ async def app_direct_chat(
     sync_transcript: bool = True,
     conversation_id: str = "",
     attachments: Optional[List[Dict[str, str]]] = None,
+    client_ts: int = 0,
 ) -> mcp_types.CallToolResult:
     """App-only: gửi tin nhắn trực tiếp từ Panel tới Gemini Web, chỉ đọc đúng ngữ cảnh của `conversation_id` được ghim."""
     return await _execute_direct_chat_core(
@@ -1370,6 +1476,7 @@ async def app_direct_chat(
         sync_transcript=sync_transcript,
         conversation_id=conversation_id,
         attachments=attachments,
+        client_ts=client_ts,
     )
 
 
@@ -1382,6 +1489,7 @@ async def app_start_direct_chat(
     conversation_id: str = "",
     attachments: Optional[List[Dict[str, str]]] = None,
     request_id: str = "",
+    client_ts: int = 0,
 ) -> mcp_types.CallToolResult:
     """App-only: khởi chạy câu hỏi Gemini Web ở nền (có hỗ trợ idempotency qua `request_id`) và trả `job_id` ngay lập tức."""
     _prune_chat_jobs()
@@ -1455,6 +1563,7 @@ async def app_start_direct_chat(
                 sync_transcript=sync_transcript,
                 conversation_id=conversation_id,
                 attachments=attachments,
+                client_ts=client_ts,
                 progress_cb=_on_progress,
                 live_state_cb=_on_live_state,
                 cancel_event=cancel_event,
@@ -1590,6 +1699,56 @@ async def app_cancel_direct_chat(job_id: str) -> mcp_types.CallToolResult:
     )
 
 
+@mcp.tool(name="app_revert_chat", meta=APP_ONLY_META)
+async def app_revert_chat(
+    conversation_id: str = "",
+    sync_transcript: bool = True,
+    message_index: int = -1,
+    message_ts: int = 0,
+    message_text: str = "",
+) -> mcp_types.CallToolResult:
+    """App-only: hoàn tác từ 1 tin nhắn người dùng (cắt lịch sử & khôi phục checkpoint `ChatSession` đúng phiên)."""
+    conv_key, eff_session_id, _, err_res = _validate_direct_chat_session(
+        sync_transcript=sync_transcript,
+        conversation_id=conversation_id,
+    )
+    if err_res is not None:
+        return err_res
+
+    await _cancel_active_jobs_for_conv(conv_key)
+    rev = await async_revert_panel_chat_from(
+        conv_key,
+        message_index=int(message_index),
+        message_ts=int(message_ts or 0),
+        message_text=str(message_text or ""),
+    )
+    if rev["found"]:
+        await bridge.restore_session_checkpoint(eff_session_id, rev["restore_checkpoint"])
+
+    target_user = rev.get("target_user") or {}
+    return mcp_types.CallToolResult(
+        content=[
+            mcp_types.TextContent(
+                type="text",
+                text=(
+                    f"Reverted {len(rev['removed'])} message(s)"
+                    if rev["found"]
+                    else "Message not persisted; local revert only"
+                ),
+            )
+        ],
+        structured_content={
+            "ok": True,
+            "found": bool(rev["found"]),
+            "removed_count": len(rev["removed"]),
+            "restored_text": target_user.get("text", str(message_text or "")),
+            "restored_attachments": target_user.get("attachments") or [],
+            "chat_history": sanitize_chat_history_for_ui(rev["kept"]),
+            "conv_key": conv_key,
+        },
+    )
+
+
 @mcp.tool(name="app_reset_chat", meta=APP_ONLY_META)
 async def app_reset_chat(
     conversation_id: str = "",
@@ -1603,6 +1762,7 @@ async def app_reset_chat(
     else:
         conv_key = "standalone"
     eff_session_id = f"panel_{conv_key}"
+    await _cancel_active_jobs_for_conv(conv_key)
     await async_clear_panel_chat_history(conv_key)
     success = await bridge.reset_session(session_id=eff_session_id)
     return mcp_types.CallToolResult(

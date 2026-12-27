@@ -96,6 +96,13 @@ class TestUiBundle(unittest.TestCase):
             "partial_thoughts",
             "partial_text",
             "thinking_sec",
+            "app_revert_chat",
+            "data-undo-user",
+            "data-edit-user",
+            "data-retry",
+            "inlineEditInput",
+            "btnSubmitInlineEdit",
+            "btnCancelInlineEdit",
         ):
             with self.subTest(hook=hook):
                 self.assertIn(hook, self.html)

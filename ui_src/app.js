@@ -27,6 +27,8 @@ const ICON_BRAIN = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" 
 const ICON_SEARCH = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>`;
 const ICON_INFO = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>`;
 const ICON_TIP = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18h6"/><path d="M10 22h4"/><path d="M12 2a7 7 0 0 0-4 12.7c.6.5 1 1.2 1.2 2h5.6c.2-.8.6-1.5 1.2-2A7 7 0 0 0 12 2z"/></svg>`;
+const ICON_UNDO = `<svg width="11.5" height="11.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14L4 9l5-5"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>`;
+const ICON_EDIT = `<svg width="11.5" height="11.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>`;
 
 const MODELS = [
   { id: "auto", name: "Tự động", short: "Tự động", locked: false },
@@ -98,6 +100,9 @@ const state = {
   liveInspectedItems: [],
   liveSyncedTurns: 0,
   liveThoughtOpen: false,
+  editingMsgIdx: -1,
+  editingMsgText: "",
+  busyRevert: false,
   busyRefresh: false,
   autoHealedOnce: false,
   hostCaps: {},
@@ -675,7 +680,11 @@ function applyDirectChatPayload(payload) {
       `Model ${modelMeta(payload.fallback_from).short} đang phản hồi chậm trên Google Web, đã tự chuyển sang Tự động`
     );
   }
-  state.messages.push(msgEntry);
+  if (Array.isArray(payload.chat_history)) {
+    state.messages = payload.chat_history;
+  } else {
+    state.messages.push(msgEntry);
+  }
 }
 
 async function savePrefs(partial, updatePillIfActive = true) {
@@ -734,6 +743,8 @@ async function selectTabConversation(cid, pinSource = "manual", silent = false) 
         state.activeConversation = payload.active_conversation;
         state.messages = Array.isArray(payload.chat_history) ? payload.chat_history : [];
         state.pendingAttachments = [];
+        state.editingMsgIdx = -1;
+        state.editingMsgText = "";
         state.cachedFiles = [];
         state.cachedFilesCid = "";
         state.inspectorPreview = null;
@@ -985,31 +996,149 @@ async function attachToRunningJob(jobId, initialStage = "", initialJob = null) {
   }
 }
 
-async function sendDirectChat() {
+async function revertToUserMessage(userIdx, { restoreToComposer = true } = {}) {
+  const msg = state.messages[userIdx];
+  if (!msg || msg.role !== "user" || state.busyRevert) return null;
+
+  const savedText = String(msg.text || "");
+  const savedAttachments = Array.isArray(msg.attachments)
+    ? msg.attachments.map((a) => ({
+        kind: a.kind,
+        target: a.target,
+        root: a.root || "",
+        label: a.label || a.target,
+      }))
+    : [];
+
+  state.busyRevert = true;
+  if (state.activeJobId) {
+    state.activeJobId = "";
+  }
+  stopBusyTimer();
+  resetLiveTurnState();
+  state.busyChat = false;
+  state.busyStage = "";
+  state.busyStartedAt = 0;
+  state.editingMsgIdx = -1;
+  state.editingMsgText = "";
+  render();
+
+  try {
+    const res = await callTool(
+      "app_revert_chat",
+      {
+        conversation_id: state.syncTranscript ? state.pinnedConversationId || "" : "",
+        sync_transcript: Boolean(state.syncTranscript),
+        message_index: userIdx,
+        message_ts: Number(msg.ts || 0),
+        message_text: savedText,
+      },
+      25000
+    );
+    const payload = parseStructured(res);
+    if (payload?.ok && payload.found && Array.isArray(payload.chat_history)) {
+      state.messages = payload.chat_history;
+    } else {
+      state.messages = state.messages.slice(0, userIdx);
+    }
+  } catch {
+    state.messages = state.messages.slice(0, userIdx);
+  } finally {
+    state.busyRevert = false;
+  }
+
+  if (restoreToComposer) {
+    const input = el("promptInput");
+    if (input) {
+      input.value = savedText;
+      autoGrow(input);
+    }
+    state.pendingAttachments = savedAttachments;
+    render();
+    if (input) {
+      input.focus?.();
+      try {
+        input.setSelectionRange?.(savedText.length, savedText.length);
+      } catch {}
+    }
+    showToast("Đã hoàn tác tin nhắn — bạn có thể sửa lại rồi gửi");
+  } else {
+    render();
+  }
+  return { text: savedText, attachments: savedAttachments };
+}
+
+async function submitInlineEdit(userIdx) {
+  const editEl = el("inlineEditInput");
+  const editedText = String(editEl ? editEl.value : state.editingMsgText || "").trim();
+  if (!editedText) {
+    showToast("Nội dung tin nhắn không được để trống", true);
+    return;
+  }
+  const origAttachments = Array.isArray(state.messages[userIdx]?.attachments)
+    ? state.messages[userIdx].attachments.map((a) => ({
+        kind: a.kind,
+        target: a.target,
+        root: a.root || "",
+        label: a.label || a.target,
+      }))
+    : [];
+  await revertToUserMessage(userIdx, { restoreToComposer: false });
+  await sendDirectChat({ text: editedText, attachments: origAttachments });
+}
+
+async function retryFromAssistantMessage(assistantIdx) {
+  if (state.busyChat || state.busyRevert) return;
+  let uIdx = -1;
+  for (let i = Math.min(assistantIdx, state.messages.length - 1); i >= 0; i -= 1) {
+    if (state.messages[i]?.role === "user") {
+      uIdx = i;
+      break;
+    }
+  }
+  if (uIdx < 0) return;
+  const restored = await revertToUserMessage(uIdx, { restoreToComposer: false });
+  if (restored && restored.text) {
+    await sendDirectChat({ text: restored.text, attachments: restored.attachments });
+  }
+}
+
+async function sendDirectChat(overridePayload = null) {
   const input = el("promptInput");
-  if (!input || state.busyChat) return;
-  const text = input.value.trim();
+  if (state.busyChat) return;
+
+  const isOverride = Boolean(overridePayload && typeof overridePayload.text === "string");
+  if (!isOverride && !input) return;
+  const text = isOverride ? overridePayload.text.trim() : input.value.trim();
   if (!text) return;
 
-  const attachmentsPayload = state.pendingAttachments.map((a) => ({
+  const rawAttachments = isOverride
+    ? (Array.isArray(overridePayload.attachments) ? overridePayload.attachments : [])
+    : state.pendingAttachments;
+  const attachmentsPayload = rawAttachments.map((a) => ({
     kind: a.kind,
     target: a.target,
     root: a.root || "",
   }));
 
+  const userTs = Date.now();
   const requestId =
-    "req_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 8);
+    "req_" + userTs.toString(36) + "_" + Math.random().toString(36).slice(2, 8);
 
-  input.value = "";
-  autoGrow(input);
+  if (!isOverride && input) {
+    input.value = "";
+    autoGrow(input);
+    state.pendingAttachments = [];
+  }
   state.atPickerOpen = false;
+  state.editingMsgIdx = -1;
+  state.editingMsgText = "";
   state.messages.push({
     role: "user",
     text,
-    ts: Date.now(),
-    attachments: state.pendingAttachments.map((a) => ({ ...a })),
+    ts: userTs,
+    attachments: rawAttachments.map((a) => ({ ...a })),
   });
-  state.pendingAttachments = [];
   resetLiveTurnState();
   state.busyChat = true;
   state.busyStage = "Đang chuẩn bị ngữ cảnh...";
@@ -1027,6 +1156,7 @@ async function sendDirectChat() {
     conversation_id: state.syncTranscript ? state.pinnedConversationId || "" : "",
     attachments: attachmentsPayload,
     request_id: requestId,
+    client_ts: userTs,
   };
 
   try {
@@ -1053,7 +1183,7 @@ async function sendDirectChat() {
     if (useLegacySync) {
       state.busyStage = "Đang suy luận trên Gemini Web...";
       updateBusyIndicator();
-      const { request_id: _omitReqId, ...legacyArgs } = chatArgs;
+      const { request_id: _omitReqId, client_ts: _omitTs, ...legacyArgs } = chatArgs;
       const legacyRes = await callTool("app_direct_chat", legacyArgs, 1800000);
       const legacyPayload = parseStructured(legacyRes);
       if (legacyPayload?.ok) {
@@ -1173,6 +1303,8 @@ async function resetChat() {
     await cancelActiveChat();
   }
   state.messages = [];
+  state.editingMsgIdx = -1;
+  state.editingMsgText = "";
   render();
   try {
     await callTool(
@@ -1611,10 +1743,28 @@ function renderChatList() {
                   )
                   .join("")}</div>`
               : "";
+          if (state.editingMsgIdx === idx) {
+            return `
+              <div class="msg msg-user-wrap msg-editing-wrap">
+                ${attHtml}
+                <div class="msg-edit-box">
+                  <textarea id="inlineEditInput" class="inline-edit-textarea" rows="2">${escapeHtml(state.editingMsgText)}</textarea>
+                  <div class="inline-edit-actions">
+                    <button type="button" id="btnCancelInlineEdit" class="btn-edit-cancel">Hủy</button>
+                    <button type="button" id="btnSubmitInlineEdit" class="btn-edit-submit" ${state.busyChat || state.busyRevert ? "disabled" : ""}>Gửi lại</button>
+                  </div>
+                </div>
+              </div>
+            `;
+          }
           return `
             <div class="msg msg-user-wrap">
               ${attHtml}
               <div class="msg msg-user">${formatMessageHtml(msg.text)}</div>
+              <div class="msg-user-actions">
+                <button type="button" class="user-action-btn" data-undo-user="${idx}" title="Hoàn tác từ tin nhắn này và đưa về ô nhập" ${state.busyRevert ? "disabled" : ""}>${ICON_UNDO}<span>Hoàn tác</span></button>
+                <button type="button" class="user-action-btn" data-edit-user="${idx}" title="Sửa nội dung và gửi lại từ đây" ${state.busyChat || state.busyRevert ? "disabled" : ""}>${ICON_EDIT}<span>Sửa</span></button>
+              </div>
             </div>
           `;
         }
@@ -1623,7 +1773,10 @@ function renderChatList() {
           return `
             <div class="msg msg-assistant msg-error">
               <div class="md-prose">${escapeHtml(msg.text).replace(/\n/g, "<br>")}</div>
-              <div class="msg-footer"><span class="msg-meta">Lỗi xử lý</span></div>
+              <div class="msg-footer">
+                <button type="button" class="icon-btn" data-retry="${idx}" title="Thử lại câu hỏi này" ${state.busyChat || state.busyRevert ? "disabled" : ""}>${ICON_REFRESH}<span>Thử lại</span></button>
+                <span class="msg-meta">Lỗi xử lý</span>
+              </div>
             </div>
           `;
         }
@@ -1697,6 +1850,7 @@ function renderChatList() {
             ${citationsHtml}
             <div class="msg-footer">
               <button type="button" class="icon-btn" data-copy="${idx}" title="Sao chép phản hồi">${ICON_COPY}<span>Copy</span></button>
+              <button type="button" class="icon-btn" data-retry="${idx}" title="Thử lại câu hỏi này với model/thinking hiện tại" ${state.busyChat || state.busyRevert ? "disabled" : ""}>${ICON_REFRESH}<span>Thử lại</span></button>
               ${canMessage ? `<button type="button" class="icon-btn icon-btn-outline" data-forward="${idx}" title="Chuyển kết quả cho Agent ghi file">${ICON_SEND_FILE}<span>Gửi Agent ghi file</span></button>` : ""}
               <span class="msg-meta">${escapeHtml(metaParts.join(" · "))}</span>
             </div>
@@ -1808,6 +1962,72 @@ function renderChatList() {
       if (msg) forwardReplyToAgent(msg.text);
     };
   });
+
+  chatList.querySelectorAll("[data-undo-user]").forEach((btn) => {
+    btn.onclick = () => {
+      revertToUserMessage(Number(btn.dataset.undoUser), { restoreToComposer: true });
+    };
+  });
+
+  chatList.querySelectorAll("[data-edit-user]").forEach((btn) => {
+    btn.onclick = () => {
+      const i = Number(btn.dataset.editUser);
+      const target = state.messages[i];
+      if (!target || target.role !== "user") return;
+      state.editingMsgIdx = i;
+      state.editingMsgText = String(target.text || "");
+      renderChatList();
+      const editInput = el("inlineEditInput");
+      if (editInput) {
+        autoGrow(editInput);
+        editInput.focus?.();
+        try {
+          editInput.setSelectionRange?.(editInput.value.length, editInput.value.length);
+        } catch {}
+      }
+    };
+  });
+
+  chatList.querySelectorAll("[data-retry]").forEach((btn) => {
+    btn.onclick = () => {
+      retryFromAssistantMessage(Number(btn.dataset.retry));
+    };
+  });
+
+  const inlineEditEl = el("inlineEditInput");
+  if (inlineEditEl) {
+    inlineEditEl.addEventListener("input", () => {
+      state.editingMsgText = inlineEditEl.value;
+      autoGrow(inlineEditEl);
+    });
+    inlineEditEl.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        state.editingMsgIdx = -1;
+        state.editingMsgText = "";
+        renderChatList();
+        return;
+      }
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        submitInlineEdit(state.editingMsgIdx);
+      }
+    });
+  }
+  const btnCancelEdit = el("btnCancelInlineEdit");
+  if (btnCancelEdit) {
+    btnCancelEdit.onclick = () => {
+      state.editingMsgIdx = -1;
+      state.editingMsgText = "";
+      renderChatList();
+    };
+  }
+  const btnSubmitEdit = el("btnSubmitInlineEdit");
+  if (btnSubmitEdit) {
+    btnSubmitEdit.onclick = () => {
+      submitInlineEdit(state.editingMsgIdx);
+    };
+  }
 }
 
 function renderComposerAttachments() {

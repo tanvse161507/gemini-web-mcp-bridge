@@ -1037,6 +1037,146 @@ class TestMcpIntegration(unittest.IsolatedAsyncioTestCase):
             self.assertIn("thinking_sec", scf)
             self.assertEqual(len(scf["inspected_items"]), 1)
 
+    async def test_app_revert_chat_checkpoint_rollback_and_session_isolation(self) -> None:
+        ws = self.root_tmp / "revert_ws"
+        ws.mkdir()
+        (ws / "spec.txt").write_text("SPEC_CONTENT\n", encoding="utf-8")
+        self._create_user_session(self.cid_a, "Revert Session A")
+        self._create_user_session(self.cid_b, "Revert Session B")
+        await mcp_server.app_bind_workspace(self.cid_a, str(ws))
+
+        turn_counter = {"n": 0}
+
+        class _CpSess:
+            def __init__(self, metadata=None, model=None):
+                self.metadata = list(metadata) if metadata else []
+                self.model = model
+
+            async def send_message(self, prompt: str, extended_thinking: bool = True):
+                turn_counter["n"] += 1
+                n = turn_counter["n"]
+                self.metadata = [f"cid_{n}", f"rid_{n}", f"rcid_{n}"]
+                return SimpleNamespace(
+                    text=f"Reply {n}", thoughts=f"Thought {n}", citations=[], images=[]
+                )
+
+        class _CpClient(_FakeGeminiClient):
+            def start_chat(self, metadata=None, model=None):
+                return _CpSess(metadata=metadata, model=model)
+
+        with patch.object(client_mod, "GeminiClient", side_effect=lambda *a, **kw: _CpClient()):
+            # Seed Session B (must stay untouched)
+            await mcp_server.app_direct_chat("B Turn 1", conversation_id=self.cid_b, client_ts=2001)
+
+            # Session A: Turn 1 -> Turn 2 (with @attachment) -> Turn 3
+            await mcp_server.app_direct_chat("A Turn 1", conversation_id=self.cid_a, client_ts=1001)
+            cp_after_t1 = self.bridge.get_session_checkpoint(f"panel_{self.cid_a}")
+            self.assertTrue(cp_after_t1["session_metadata"])
+            step_after_t1 = cp_after_t1["synced_step"]
+
+            await mcp_server.app_direct_chat(
+                "A Turn 2 misunderstood",
+                conversation_id=self.cid_a,
+                attachments=[{"kind": "file", "target": "spec.txt", "root": ""}],
+                client_ts=1002,
+            )
+            await mcp_server.app_direct_chat("A Turn 3 follow-up", conversation_id=self.cid_a, client_ts=1003)
+
+            # UI history must never expose internal _cp_* keys
+            sel_before = await mcp_server.app_select_conversation(self.cid_a)
+            for m in sel_before.structured_content["chat_history"]:
+                self.assertFalse(any(k.startswith("_") for k in m.keys()))
+
+            # Revert from Turn 2 -> removes Turn 2 & Turn 3, restores Turn 1 checkpoint + Turn 2 text/attachments
+            rev = await mcp_server.app_revert_chat(
+                conversation_id=self.cid_a,
+                sync_transcript=True,
+                message_index=2,
+                message_ts=1002,
+                message_text="A Turn 2 misunderstood",
+            )
+            self.assertFalse(rev.is_error)
+            sc = rev.structured_content
+            self.assertTrue(sc["found"])
+            self.assertEqual(sc["removed_count"], 4)
+            self.assertEqual(sc["restored_text"], "A Turn 2 misunderstood")
+            self.assertEqual(sc["restored_attachments"][0]["target"], "spec.txt")
+            self.assertEqual(len(sc["chat_history"]), 2)
+            self.assertEqual(sc["chat_history"][0]["text"], "A Turn 1")
+
+            cp_restored = self.bridge.get_session_checkpoint(f"panel_{self.cid_a}")
+            self.assertEqual(cp_restored["session_metadata"], cp_after_t1["session_metadata"])
+            self.assertEqual(cp_restored["synced_step"], step_after_t1)
+
+            # Reverting Session A back to Turn 1 clears Session A ONLY, leaving Session B intact
+            rev0 = await mcp_server.app_revert_chat(
+                conversation_id=self.cid_a,
+                sync_transcript=True,
+                message_index=0,
+                message_ts=1001,
+                message_text="A Turn 1",
+            )
+            self.assertTrue(rev0.structured_content["found"])
+            self.assertEqual(rev0.structured_content["chat_history"], [])
+            self.assertFalse(self.bridge.has_session(f"panel_{self.cid_a}"))
+            self.assertTrue(self.bridge.has_session(f"panel_{self.cid_b}"))
+            b_hist = client_mod.load_panel_chat_history(self.cid_b)
+            self.assertEqual(len(b_hist), 2)
+
+    async def test_app_revert_chat_legacy_history_purges_session_and_rehydrates_cleanly(self) -> None:
+        self._create_user_session(self.cid_a, "Legacy Revert Session")
+        # Write legacy panel_chats.json entries WITHOUT _cp_before / _cp_after
+        self.chats_file.write_text(
+            json.dumps(
+                {
+                    self.cid_a: [
+                        {"role": "user", "text": "Keep this earlier question", "ts": 5001},
+                        {"role": "assistant", "text": "Keep this earlier answer", "ts": 5002},
+                        {"role": "user", "text": "Undo misunderstood msg", "ts": 5003},
+                        {"role": "assistant", "text": "Wrong refusal reply", "ts": 5004},
+                    ]
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        await self.bridge.init_client()
+        self.bridge._sessions[f"panel_{self.cid_a}"] = self.fake_clients[-1].start_chat(
+            metadata=["poisoned_cid", "poisoned_rid", "poisoned_rcid"], model="resolved:auto"
+        )
+
+        rev = await mcp_server.app_revert_chat(
+            conversation_id=self.cid_a,
+            sync_transcript=True,
+            message_index=2,
+            message_ts=5003,
+            message_text="Undo misunderstood msg",
+        )
+        self.assertTrue(rev.structured_content["found"])
+        self.assertEqual(len(rev.structured_content["chat_history"]), 2)
+        # Legacy turn has no metadata checkpoint -> live session purged so poisoned turn is forgotten
+        self.assertFalse(self.bridge.has_session(f"panel_{self.cid_a}"))
+
+        seen_prompts: list[str] = []
+
+        async def _capture(sess, prompt, ext):
+            seen_prompts.append(prompt)
+            return SimpleNamespace(text="Fresh clean answer", thoughts=None, citations=[], images=[])
+
+        self.fake_clients[-1].chat_handler = _capture
+        next_res = await mcp_server.app_direct_chat(
+            "Rewritten clear question",
+            conversation_id=self.cid_a,
+            client_ts=5005,
+        )
+        self.assertFalse(next_res.is_error)
+        self.assertEqual(len(seen_prompts), 1)
+        self.assertIn("Keep this earlier question", seen_prompts[0])
+        self.assertIn("Keep this earlier answer", seen_prompts[0])
+        self.assertNotIn("Undo misunderstood msg", seen_prompts[0])
+        self.assertNotIn("Wrong refusal reply", seen_prompts[0])
+        self.assertIn("Rewritten clear question", seen_prompts[0])
+
 
 if __name__ == "__main__":
     unittest.main()

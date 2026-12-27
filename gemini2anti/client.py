@@ -213,6 +213,26 @@ def _write_all_panel_chats(data: Dict[str, List[Dict[str, Any]]]) -> None:
         pass
 
 
+class _DeferredChatCheckpoint:
+    """Stub giữ metadata checkpoint sau revert/refresh trước khi init_client() chạy."""
+
+    __slots__ = ("metadata", "model")
+
+    def __init__(self, metadata: List[Any], model: Any = None):
+        self.metadata = list(metadata or [])
+        self.model = model
+
+
+def sanitize_chat_history_for_ui(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Loại bỏ các khóa nội bộ bắt đầu bằng '_' (vd `_cp_before`, `_cp_after`) trước khi gửi xuống UI."""
+    out: List[Dict[str, Any]] = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        out.append({k: v for k, v in item.items() if not (isinstance(k, str) and k.startswith("_"))})
+    return out
+
+
 def load_panel_chat_history(conv_key: str) -> List[Dict[str, Any]]:
     """Đọc lịch sử chat trực tiếp của một phiên hội thoại."""
     with _FILE_THREAD_LOCK:
@@ -225,7 +245,7 @@ def append_panel_chat_exchange(
     conv_key: str,
     user_msg: Dict[str, Any],
     assistant_msg: Dict[str, Any],
-    max_messages: int = 30,
+    max_messages: int = 60,
 ) -> List[Dict[str, Any]]:
     """Lưu thêm 1 cặp hỏi/đáp vào lịch sử chat của phiên (giới hạn max_messages)."""
     with _FILE_THREAD_LOCK:
@@ -238,6 +258,87 @@ def append_panel_chat_exchange(
         all_chats[conv_key] = cur
         _write_all_panel_chats(all_chats)
         return cur
+
+
+def revert_panel_chat_from(
+    conv_key: str,
+    message_index: int = -1,
+    message_ts: int = 0,
+    message_text: str = "",
+) -> Dict[str, Any]:
+    """
+    Cắt bỏ tin nhắn `user` mục tiêu cùng toàn bộ các lượt phía sau trong `panel_chats.json`.
+    Trả về checkpoint cần khôi phục để đồng bộ ngược lại `ChatSession` của Gemini Web.
+    """
+    with _FILE_THREAD_LOCK:
+        all_chats = _read_all_panel_chats()
+        cur = list(all_chats.get(conv_key) or [])
+        cut_idx = -1
+
+        if message_ts and message_ts > 0:
+            for i in range(len(cur) - 1, -1, -1):
+                if cur[i].get("role") == "user" and cur[i].get("ts") == message_ts:
+                    cut_idx = i
+                    break
+
+        if (
+            cut_idx < 0
+            and 0 <= message_index < len(cur)
+            and cur[message_index].get("role") == "user"
+            and (not message_text or cur[message_index].get("text") == message_text)
+        ):
+            cut_idx = message_index
+
+        if cut_idx < 0 and message_text:
+            for i in range(len(cur) - 1, -1, -1):
+                if cur[i].get("role") == "user" and cur[i].get("text") == message_text:
+                    cut_idx = i
+                    break
+
+        if cut_idx < 0:
+            return {
+                "found": False,
+                "cut_idx": -1,
+                "kept": cur,
+                "removed": [],
+                "target_user": None,
+                "restore_checkpoint": None,
+            }
+
+        target_user = cur[cut_idx]
+        removed = cur[cut_idx:]
+        kept = cur[:cut_idx]
+
+        if not kept:
+            restore_checkpoint: Optional[Dict[str, Any]] = None
+        else:
+            cp_b = target_user.get("_cp_before")
+            cp_a = kept[-1].get("_cp_after") if isinstance(kept[-1], dict) else None
+            if isinstance(cp_b, dict) and isinstance(cp_b.get("session_metadata"), list) and cp_b["session_metadata"]:
+                restore_checkpoint = cp_b
+            elif isinstance(cp_a, dict) and isinstance(cp_a.get("session_metadata"), list) and cp_a["session_metadata"]:
+                restore_checkpoint = cp_a
+            else:
+                restore_checkpoint = {
+                    "session_metadata": [],
+                    "session_model_tag": "",
+                    "synced_step": None,
+                }
+
+        if kept:
+            all_chats[conv_key] = kept
+        else:
+            all_chats.pop(conv_key, None)
+        _write_all_panel_chats(all_chats)
+
+        return {
+            "found": True,
+            "cut_idx": cut_idx,
+            "kept": kept,
+            "removed": removed,
+            "target_user": target_user,
+            "restore_checkpoint": restore_checkpoint,
+        }
 
 
 def clear_panel_chat_history(conv_key: str) -> None:
@@ -303,11 +404,26 @@ async def async_append_panel_chat_exchange(
     conv_key: str,
     user_msg: Dict[str, Any],
     assistant_msg: Dict[str, Any],
-    max_messages: int = 30,
+    max_messages: int = 60,
 ) -> List[Dict[str, Any]]:
     async with get_persist_lock():
         return append_panel_chat_exchange(
             conv_key, user_msg, assistant_msg, max_messages=max_messages
+        )
+
+
+async def async_revert_panel_chat_from(
+    conv_key: str,
+    message_index: int = -1,
+    message_ts: int = 0,
+    message_text: str = "",
+) -> Dict[str, Any]:
+    async with get_persist_lock():
+        return revert_panel_chat_from(
+            conv_key,
+            message_index=message_index,
+            message_ts=message_ts,
+            message_text=message_text,
         )
 
 
@@ -1029,6 +1145,8 @@ class GeminiWebBridge:
             if preserved_sessions:
                 rebound: Dict[str, Any] = {}
                 for sid, (old_meta, old_model) in preserved_sessions.items():
+                    if old_model is None and self._session_model_tags.get(sid):
+                        old_model = self._resolve_model(client, self._session_model_tags[sid])
                     rebound[sid] = client.start_chat(metadata=old_meta, model=old_model)
                 self._sessions = rebound
 
@@ -1521,6 +1639,65 @@ class GeminiWebBridge:
         if self._client is not None and getattr(self._client, "_running", False) and getattr(self._client, "usage_info", None):
             self._snapshot_status_from_client(self._client)
         return result
+
+    def get_session_checkpoint(self, session_id: str) -> Dict[str, Any]:
+        """Chụp trạng thái checkpoint `[cid, rid, rcid]` + model_tag + synced_step của phiên chat."""
+        sess = self._sessions.get(session_id)
+        meta_raw = copy.deepcopy(list(getattr(sess, "metadata", None) or [])) if sess is not None else []
+        meta = meta_raw if (meta_raw and meta_raw[0]) else []
+        return {
+            "session_metadata": meta,
+            "session_model_tag": self._session_model_tags.get(session_id, ""),
+            "synced_step": self._synced_steps.get(session_id),
+        }
+
+    async def restore_session_checkpoint(
+        self,
+        session_id: str,
+        checkpoint: Optional[Dict[str, Any]],
+    ) -> None:
+        """
+        Khôi phục chính xác `ChatSession` của phiên về checkpoint trước đó (hoặc xóa sạch
+        nếu hoàn tác về đầu phiên / hoàn tác lượt cũ không có metadata).
+        """
+        async with self._lock:
+            self._session_generations[session_id] = (
+                self._session_generations.get(session_id, 0) + 1
+            )
+            if not checkpoint or not isinstance(checkpoint, dict):
+                self._sessions.pop(session_id, None)
+                self._session_model_tags.pop(session_id, None)
+                self._synced_steps.pop(session_id, None)
+                return
+
+            raw_meta = checkpoint.get("session_metadata")
+            meta = list(raw_meta) if (isinstance(raw_meta, list) and raw_meta and raw_meta[0]) else []
+            model_tag = str(checkpoint.get("session_model_tag") or "").strip()
+            synced_step = checkpoint.get("synced_step")
+
+            if meta:
+                if synced_step is not None:
+                    self._synced_steps[session_id] = int(synced_step)
+                else:
+                    self._synced_steps.pop(session_id, None)
+                if model_tag:
+                    self._session_model_tags[session_id] = model_tag
+                else:
+                    self._session_model_tags.pop(session_id, None)
+
+                if self._client is not None and bool(getattr(self._client, "_running", False)):
+                    resolved = self._resolve_model(self._client, model_tag or "auto")
+                    sess = self._client.start_chat(metadata=list(meta), model=resolved)
+                    sess.model = resolved
+                    self._sessions[session_id] = sess
+                else:
+                    self._sessions[session_id] = _DeferredChatCheckpoint(
+                        metadata=list(meta), model=None
+                    )
+            else:
+                self._sessions.pop(session_id, None)
+                self._session_model_tags.pop(session_id, None)
+                self._synced_steps.pop(session_id, None)
 
     async def reset_session(self, session_id: str = "default") -> bool:
         """Đặt lại phiên hội thoại và tăng bộ đếm thế hệ để hủy ghi kết quả in-flight."""
