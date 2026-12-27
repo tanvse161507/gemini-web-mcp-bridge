@@ -13,6 +13,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import subprocess
 import time
 import uuid
@@ -47,6 +48,9 @@ from gemini2anti.transcript_reader import (
     resolve_conversation_id_strict,
     extract_session_path_hints,
     redact_secrets,
+    is_user_conversation,
+    read_conversation_turns,
+    _iter_tail_transcript_objects,
 )
 from gemini2anti import host_sync
 from gemini2anti.session_context import (
@@ -91,6 +95,11 @@ _CID_META_KEYS = (
     "cascadeId",
     "com.google.antigravity/conversationId",
 )
+
+_HANDOVER_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_COMPACT_HEADER_RE = re.compile(r"^\s*#\s*Resuming from a compaction[^\n]*\n+", re.IGNORECASE)
 
 _EMPTY_SESSION_CONTEXT: Dict[str, Any] = {
     "workspace_roots": [],
@@ -671,6 +680,233 @@ async def app_check_context_health(conversation_id: str = "") -> mcp_types.CallT
     return mcp_types.CallToolResult(
         content=[mcp_types.TextContent(type="text", text="Context health checked")],
         structured_content={"ok": True, "context_health": health, "prefs": prefs},
+    )
+
+
+def _extract_latest_checkpoint_summary(conversation_id: str, max_chars: int = 2200) -> str:
+    """Lấy tóm tắt `SYSTEM:CHECKPOINT` gần nhất ở đuôi transcript (ẩn secret, bỏ header boilerplate)."""
+    latest_text = ""
+    for use_full in (False, True):
+        for obj in _iter_tail_transcript_objects(conversation_id, full=use_full, tail_bytes=2_097_152):
+            if obj.get("source") == "SYSTEM" and obj.get("type") == "CHECKPOINT":
+                raw = str(obj.get("content") or "").strip()
+                if raw:
+                    latest_text = raw
+        if latest_text:
+            break
+    if not latest_text:
+        return ""
+    cleaned = _COMPACT_HEADER_RE.sub("", latest_text).strip()
+    cleaned = redact_secrets(cleaned)
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars].rstrip() + "\n...[đã rút gọn]"
+    return cleaned
+
+
+async def _build_session_handover_payload(conv_id: str) -> Dict[str, Any]:
+    """Đóng gói bản bàn giao ngữ cảnh gọn, đã che bí mật, sẵn sàng chuyển sang phiên mới 0% bloat."""
+    res = await asyncio.to_thread(resolve_conversation_id_strict, conv_id)
+    active_conv = res.get("active_conversation") if res.get("status") == "pinned" else None
+    if not active_conv:
+        return {
+            "ok": False,
+            "error": res.get("error") or "Phiên hội thoại không tồn tại hoặc mơ hồ.",
+        }
+
+    pinned_id = active_conv["id"]
+    short_id = active_conv.get("short_id") or pinned_id[:8]
+    title = active_conv.get("title") or short_id
+    ws_roots = await _resolve_workspaces_for_cid(pinned_id)
+
+    def _gather_sync() -> Tuple[List[str], str, List[Dict[str, Any]]]:
+        reader = SafeSessionReader(pinned_id, workspace_roots=ws_roots)
+        art_names: List[str] = []
+        if reader.valid:
+            ov = reader.overview()
+            for a in (ov.get("artifacts") or [])[:8]:
+                name = str(a.get("name") or "").strip() if isinstance(a, dict) else str(a or "").strip()
+                if name:
+                    art_names.append(name)
+        cp_summary = _extract_latest_checkpoint_summary(pinned_id, max_chars=2200)
+        turns, _ = read_conversation_turns(pinned_id, -1, 8, 3000, False)
+        return art_names, cp_summary, turns
+
+    artifact_names, cp_summary, recent_turns = await asyncio.to_thread(_gather_sync)
+    panel_hist = await async_load_panel_chat_history(pinned_id)
+    panel_block = _format_prior_panel_history(panel_hist, max_messages=6, max_chars=1200)
+
+    sections: List[str] = [
+        f"### Bàn giao ngữ cảnh gọn từ phiên #{short_id} ({title})",
+        f"Tham chiếu phiên cũ: [Phiên #{short_id}](conversation://{pinned_id})",
+    ]
+    if ws_roots:
+        ws_lines = "\n".join(f"- `{r}`" for r in ws_roots[:6])
+        sections.append(f"**Workspace:**\n{ws_lines}")
+    if artifact_names:
+        art_line = ", ".join(f"`{n}`" for n in artifact_names[:8])
+        sections.append(f"**Artifacts chính (tối đa 8):** {art_line}")
+    if cp_summary:
+        sections.append(f"**Tóm tắt Checkpoint gần nhất:**\n{cp_summary}")
+    if recent_turns:
+        turn_lines: List[str] = []
+        for t in recent_turns:
+            role = str(t.get("role") or "")
+            if role.upper() == "SYSTEM":
+                continue
+            txt = redact_secrets(str(t.get("text") or "").strip())
+            if not txt:
+                continue
+            if len(txt) > 520:
+                txt = txt[:520].rstrip() + "..."
+            turn_lines.append(f"- **{role}:** {txt}")
+        if turn_lines:
+            sections.append("**Trao đổi gần nhất (8 lượt cuối):**\n" + "\n".join(turn_lines))
+    if panel_block:
+        sections.append(panel_block)
+
+    handover_md = redact_secrets("\n\n".join(sections)).strip()
+    if len(handover_md) > 6000:
+        handover_md = handover_md[:5980].rstrip() + "\n...[đã rút gọn]"
+
+    return {
+        "ok": True,
+        "old_conversation_id": pinned_id,
+        "short_id": short_id,
+        "title": title,
+        "workspace_roots": ws_roots,
+        "handover_markdown": handover_md,
+    }
+
+
+@mcp.tool(name="app_build_session_handover", meta=APP_ONLY_META)
+async def app_build_session_handover(conversation_id: str = "") -> mcp_types.CallToolResult:
+    """App-only: tạo bản tóm tắt bàn giao gọn (đã ẩn secret) để chuyển sang phiên Antigravity mới."""
+    cid = (conversation_id or "").strip()
+    if not cid or cid.lower() in ("auto", "unpinned", "none", "off"):
+        err = "Chưa ghim phiên Antigravity để tạo bản bàn giao."
+        return mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text=err)],
+            structured_content={"ok": False, "error": err},
+            is_error=True,
+        )
+    res = await asyncio.to_thread(resolve_conversation_id_strict, cid)
+    if res["status"] != "pinned" or not res["conversation_id"]:
+        err = res.get("error") or "Phiên hội thoại không tồn tại hoặc mơ hồ."
+        return mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text=err)],
+            structured_content={"ok": False, "error": err},
+            is_error=True,
+        )
+    payload = await _build_session_handover_payload(res["conversation_id"])
+    ok = bool(payload.get("ok"))
+    return mcp_types.CallToolResult(
+        content=[mcp_types.TextContent(type="text", text="Built session handover" if ok else str(payload.get("error")))],
+        structured_content=payload,
+        is_error=not ok,
+    )
+
+
+@mcp.tool(name="app_finalize_new_session_handover", meta=APP_ONLY_META)
+async def app_finalize_new_session_handover(
+    old_conversation_id: str = "",
+    new_conversation_id: str = "",
+    wait_sec: float = 5.0,
+    ctx: Context = None,
+) -> mcp_types.CallToolResult:
+    """App-only: sao chép workspace sang phiên mới, chờ transcript sẵn sàng và trả trạng thái phiên mới."""
+    old_raw = (old_conversation_id or "").strip()
+    new_raw = (new_conversation_id or "").strip()
+
+    old_res = await asyncio.to_thread(resolve_conversation_id_strict, old_raw)
+    if old_res["status"] != "pinned" or not old_res["conversation_id"]:
+        err = old_res.get("error") or "Phiên cũ không hợp lệ hoặc mơ hồ."
+        return mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text=err)],
+            structured_content={"ok": False, "ready": False, "error": err},
+            is_error=True,
+        )
+    if not _HANDOVER_UUID_RE.fullmatch(new_raw):
+        err = f"new_conversation_id không đúng định dạng UUID: '{new_raw}'"
+        return mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text=err)],
+            structured_content={"ok": False, "ready": False, "error": err},
+            is_error=True,
+        )
+
+    old_cid = old_res["conversation_id"]
+    new_cid = new_raw
+    if new_cid.lower() == old_cid.lower():
+        err = "Phiên mới không được trùng với phiên cũ."
+        return mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text=err)],
+            structured_content={"ok": False, "ready": False, "error": err},
+            is_error=True,
+        )
+
+    ws_roots = await _resolve_workspaces_for_cid(old_cid)
+    if ws_roots:
+        await async_save_session_workspaces(new_cid, ws_roots)
+
+    max_wait = min(max(0.0, float(wait_sec)), 8.0)
+    deadline = time.monotonic() + max_wait
+    ready = await asyncio.to_thread(is_user_conversation, new_cid)
+    while not ready and time.monotonic() < deadline:
+        await asyncio.sleep(0.35)
+        ready = await asyncio.to_thread(is_user_conversation, new_cid)
+
+    if not ready:
+        return mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text="New session initializing")],
+            structured_content={
+                "ok": True,
+                "ready": False,
+                "old_conversation_id": old_cid,
+                "new_conversation_id": new_cid,
+                "workspace_roots": ws_roots,
+            },
+        )
+
+    prefs = load_panel_prefs()
+    ctx_state = await _context_state_strict(
+        conversation_id=new_cid,
+        sync_transcript=True,
+        ctx=ctx,
+    )
+    ac = ctx_state.get("active_conversation")
+    context_health = (
+        await asyncio.to_thread(
+            host_sync.read_context_health,
+            ac["id"],
+            int(prefs.get("compact_threshold_pct", 75)),
+        )
+        if isinstance(ac, dict) and ac.get("id")
+        else None
+    )
+    viewed_cid = (await asyncio.to_thread(host_sync.detect_viewed_conversation)) or ""
+    payload: Dict[str, Any] = {
+        "ok": True,
+        "ready": True,
+        "old_conversation_id": old_cid,
+        "new_conversation_id": new_cid,
+        "workspace_roots": ws_roots,
+        "pin_status": ctx_state["pin_status"],
+        "pin_source": "handover",
+        "ambiguous_candidates": ctx_state["ambiguous_candidates"],
+        "recent_conversations": ctx_state["recent_conversations"],
+        "active_conversation": ac,
+        "session_context": ctx_state["session_context"],
+        "chat_history": ctx_state["chat_history"],
+        "active_thread_id": (ctx_state.get("thread_state") or {}).get("active_thread_id", ""),
+        "is_new_empty": bool((ctx_state.get("thread_state") or {}).get("is_new_empty", True)),
+        "chat_threads": (ctx_state.get("thread_state") or {}).get("threads") or [],
+        "degraded_models": bridge.list_degraded_models(),
+        "context_health": context_health,
+        "viewed_conversation_id": viewed_cid,
+        "active_job": _get_active_job_for_conv(ctx_state.get("conv_key") or ""),
+    }
+    return mcp_types.CallToolResult(
+        content=[mcp_types.TextContent(type="text", text="New session handover ready")],
+        structured_content=payload,
     )
 
 

@@ -126,10 +126,16 @@ class TestUiBundle(unittest.TestCase):
             "selectCompactThreshold",
             "viewed_conversation_id",
             "lastObservedViewedCid",
+            "com.google.antigravity/message",
+            "app_build_session_handover",
+            "app_finalize_new_session_handover",
+            "handoverTargetCid",
         ):
             with self.subTest(hook=hook):
                 self.assertIn(hook, self.html)
 
+        self.assertNotIn('text:"/compact"', self.html)
+        self.assertNotIn("text: \"/compact\"", self.html)
         self.assertNotIn("window.confirm(", self.html)
 
         self.assertRegex(self.html, r"\.toast\s*\{[^}]*top:\s*48px")

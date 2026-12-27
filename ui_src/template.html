@@ -187,6 +187,17 @@
       text-overflow: ellipsis;
       white-space: nowrap;
     }
+    .handover-mini-badge {
+      flex-shrink: 0;
+      font-size: 10px;
+      font-weight: 600;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      color: var(--accent);
+      white-space: nowrap;
+    }
 
     .topbar-actions {
       display: inline-flex;
@@ -1713,7 +1724,7 @@
       </div>
     </footer>
 
-    <div id="compactGuardModal" class="compact-modal-backdrop" role="dialog" aria-modal="true" aria-label="Xác nhận thu gọn ngữ cảnh"></div>
+    <div id="compactGuardModal" class="compact-modal-backdrop" role="dialog" aria-modal="true" aria-label="Xác nhận chuyển sang phiên mới kế thừa ngữ cảnh"></div>
     <div id="settingsPopover" class="popover"></div>
     <div id="drawerBackdrop" class="drawer-backdrop"></div>
     <aside id="contextDrawer" class="drawer" aria-label="Context Inspector"></aside>

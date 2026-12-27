@@ -75,9 +75,10 @@ const state = {
   contextHealth: null,
   snoozedCheckpointCount: -1,
   compactModal: null,
-  compactPollTimer: null,
   pinnedConversationId: "",
   pinSource: "",
+  handoverFromCid: "",
+  handoverTargetCid: "",
   lastHostCid: "",
   lastObservedViewedCid: "",
   switchingConv: false,
@@ -811,6 +812,10 @@ async function selectTabConversation(cid, pinSource = "manual", silent = false) 
         }
         state.pinnedConversationId = payload.active_conversation.id;
         state.pinSource = pinSource;
+        if (pinSource !== "handover") {
+          state.handoverFromCid = "";
+          state.handoverTargetCid = "";
+        }
         state.activeConversation = payload.active_conversation;
         state.messages = Array.isArray(payload.chat_history) ? payload.chat_history : [];
         state.pendingAttachments = [];
@@ -904,6 +909,32 @@ async function syncHost() {
     state.hostMode = hm;
     state.lastMirrorKey = key;
 
+    if (state.pinSource === "handover" && state.handoverTargetCid) {
+      if (viewedCid === state.handoverTargetCid) {
+        state.pinSource = "host";
+        state.handoverFromCid = "";
+        state.handoverTargetCid = "";
+        await saveViewPin();
+        renderTopBar();
+      } else if (!viewedCid || viewedCid === state.handoverFromCid) {
+        if (
+          state.activeConversation?.id !== state.handoverTargetCid &&
+          !state.busyChat
+        ) {
+          state.switchingConv = true;
+          try {
+            await selectTabConversation(state.handoverTargetCid, "handover", true);
+          } finally {
+            state.switchingConv = false;
+          }
+        }
+        return;
+      } else {
+        state.handoverFromCid = "";
+        state.handoverTargetCid = "";
+      }
+    }
+
     if (
       state.syncTranscript &&
       viewedCid &&
@@ -956,6 +987,8 @@ async function followHostTracking() {
     state.lastHostCid ||
     "";
   state.pinSource = "";
+  state.handoverFromCid = "";
+  state.handoverTargetCid = "";
   if (hostCid) {
     state.pinnedConversationId = hostCid;
     state.pinSource = "host";
@@ -1270,23 +1303,16 @@ async function fetchFreshContextHealth() {
 }
 
 function openCompactConfirmation(actionSpec, health) {
-  stopCompactPolling();
   state.compactModal = {
     mode: "confirm",
     actionSpec: actionSpec || null,
     health: health || state.contextHealth,
-    baselineCheckpoints: Number(health?.checkpoint_count || 0),
-    baselineTokens: Number(health?.estimated_tokens || 0),
-    baselineStep: Number(health?.latest_step_index ?? -1),
-    startedAt: 0,
-    clipboardFallbackShown: false,
     statusText: "",
   };
   renderCompactModal();
 }
 
 function closeCompactModal() {
-  stopCompactPolling();
   state.compactModal = null;
   renderCompactModal();
 }
@@ -1329,81 +1355,196 @@ async function maybeGateWithCompact(actionSpec) {
   return true;
 }
 
-function scheduleCompactPoll() {
-  stopCompactPolling();
-  state.compactPollTimer = setTimeout(async () => {
-    const modal = state.compactModal;
-    if (!modal || modal.mode !== "waiting") return;
-    const fresh = await fetchFreshContextHealth();
-    if (!state.compactModal || state.compactModal.mode !== "waiting") return;
-    if (fresh) {
-      modal.health = fresh;
-      const compacted =
-        fresh.checkpoint_count > modal.baselineCheckpoints ||
-        (modal.baselineTokens > 40000 && fresh.estimated_tokens < modal.baselineTokens * 0.55);
-      if (compacted) {
-        const pendingAction = modal.actionSpec;
-        state.snoozedCheckpointCount = -1;
-        closeCompactModal();
-        renderHostModeBar();
-        showToast("Antigravity đã thu gọn ngữ cảnh (/compact) xong!");
-        if (pendingAction) {
-          await runQueuedCompactAction(pendingAction);
-        }
-        return;
-      }
-      if (
-        !modal.clipboardFallbackShown &&
-        fresh.slash_literal_step > modal.baselineStep &&
-        fresh.slash_literal_step >= 0
-      ) {
-        modal.clipboardFallbackShown = true;
-        await copyTextSafe("/compact", null, "Đã chép /compact vào Clipboard");
-        modal.statusText =
-          "Antigravity nhận /compact dạng tin nhắn thường — đã chép sẵn /compact vào Clipboard. Hãy nhấn Ctrl+V rồi Enter ở ô chat chính, bảng sẽ tự tiếp tục ngay khi nén xong.";
-      }
-    }
-    renderCompactModal();
-    renderHostModeBar();
-    scheduleCompactPoll();
-  }, 1500);
+function buildHandoverPromptMessage(handoverMd, shortId, actionSpec) {
+  const m = modelMeta(state.prefs.selected_model);
+  const e = effortMeta(state.prefs.thinking_level);
+  const base = String(handoverMd || "").trim();
+  if (actionSpec?.kind === "send_agent") {
+    return `${base}\n\n---\n\nDùng tool \`gemini_web_ask\` (server \`gemini-web\`, truyền \`model="panel"\` — ${m.name}, Thinking: ${e.label}) để thiết kế/giải quyết yêu cầu sau bằng quota Gemini Web trước, rồi áp dụng kết quả vào workspace:\n\n${actionSpec.text}`;
+  }
+  if (actionSpec?.kind === "forward_agent") {
+    return `${base}\n\n---\n\nDưới đây là kết quả/code do Google Gemini Web thiết kế sẵn. Hãy áp dụng trực tiếp vào workspace (kiểm tra file đích rồi ghi/chỉnh sửa):\n\n${actionSpec.replyText}`;
+  }
+  if (actionSpec?.kind === "direct_chat") {
+    const snippet = String(actionSpec.text || "").trim().slice(0, 140);
+    return `${base}\n\n---\n\nPhiên mới này kế thừa ngữ cảnh gọn từ phiên #${shortId}. Hãy xác nhận đã nắm bàn giao và sẵn sàng hỗ trợ (bên bảng Gemini Web đang xử lý yêu cầu: "${snippet}").`;
+  }
+  return `${base}\n\n---\n\nPhiên mới này kế thừa ngữ cảnh gọn từ phiên #${shortId}. Hãy xác nhận đã nắm bản bàn giao trên và sẵn sàng tiếp tục công việc.`;
 }
 
-async function executeConfirmedCompact() {
+async function executeConfirmedNewSessionHandover() {
   const modal = state.compactModal;
   if (!modal) return;
-  const ch = (await fetchFreshContextHealth()) || modal.health || state.contextHealth;
-  modal.mode = "waiting";
-  modal.health = ch;
-  modal.baselineCheckpoints = Number(ch?.checkpoint_count || 0);
-  modal.baselineTokens = Number(ch?.estimated_tokens || 0);
-  modal.baselineStep = Number(ch?.latest_step_index ?? -1);
-  modal.startedAt = Date.now();
-  modal.clipboardFallbackShown = false;
-  modal.statusText = "Đang gửi lệnh /compact và chờ Antigravity tạo checkpoint thu gọn ngữ cảnh...";
+  const oldCid = state.pinnedConversationId;
+  const actionSpec = modal.actionSpec || null;
+  if (!oldCid) {
+    closeCompactModal();
+    showToast("Chưa ghim phiên Antigravity để bàn giao", true);
+    return;
+  }
+
+  modal.mode = "working";
+  modal.statusText = "Đang đóng gói bản bàn giao ngữ cảnh gọn (đã ẩn secret)...";
   renderCompactModal();
 
-  let sentViaHost = false;
-  if (state.hostCaps?.message) {
-    try {
-      const res = await app.sendMessage({
-        role: "user",
-        content: [{ type: "text", text: "/compact" }],
-      });
-      if (!res?.isError) {
-        sentViaHost = true;
-      }
-    } catch {}
+  let handoverMd = "";
+  let shortId = state.activeConversation?.short_id || oldCid.slice(0, 8);
+  let wsRoots = Array.isArray(state.sessionContext?.workspace_roots)
+    ? [...state.sessionContext.workspace_roots]
+    : [];
+
+  try {
+    const buildRes = await callTool("app_build_session_handover", { conversation_id: oldCid }, 25000);
+    const buildPayload = parseStructured(buildRes);
+    if (!buildPayload?.ok || !buildPayload.handover_markdown) {
+      modal.mode = "fallback";
+      modal.statusText = buildPayload?.error || "Không thể đóng gói bản bàn giao từ phiên hiện tại.";
+      renderCompactModal();
+      return;
+    }
+    handoverMd = String(buildPayload.handover_markdown);
+    shortId = String(buildPayload.short_id || shortId);
+    if (Array.isArray(buildPayload.workspace_roots)) {
+      wsRoots = buildPayload.workspace_roots;
+    }
+  } catch (err) {
+    modal.mode = "fallback";
+    modal.statusText = "Lỗi tạo bản bàn giao: " + (err?.message || String(err));
+    renderCompactModal();
+    return;
   }
 
-  if (!sentViaHost) {
-    modal.clipboardFallbackShown = true;
-    await copyTextSafe("/compact", null, "Đã chép /compact vào Clipboard");
+  const newConvMessage = buildHandoverPromptMessage(handoverMd, shortId, actionSpec);
+
+  if (!state.hostCaps?.message) {
+    await copyTextSafe(newConvMessage, null, "Đã chép bản bàn giao vào Clipboard");
+    modal.mode = "fallback";
     modal.statusText =
-      "Không gửi tự động được lệnh /compact — đã chép sẵn /compact vào Clipboard. Hãy nhấn Ctrl+V + Enter ở ô chat Antigravity, bảng sẽ tự nhận biết khi nén xong và xử lý tiếp.";
+      "Host chưa cho phép tạo phiên mới tự động — đã chép sẵn bản bàn giao vào Clipboard. Hãy bấm + New Conversation ở thanh trái rồi nhấn Ctrl+V và Enter.";
     renderCompactModal();
+    return;
   }
-  scheduleCompactPoll();
+
+  modal.statusText = "Đang mở phiên Antigravity mới và gửi bản bàn giao...";
+  renderCompactModal();
+
+  let msgRes = null;
+  try {
+    msgRes = await app.sendMessage({
+      role: "user",
+      content: [{ type: "text", text: newConvMessage }],
+      _meta: { "com.google.antigravity/message": { target: "new" } },
+    });
+  } catch {
+    msgRes = { isError: true };
+  }
+
+  const newCid = String(
+    msgRes?._meta?.["com.google.antigravity/message"]?.conversationId ||
+      msgRes?.conversationId ||
+      ""
+  ).trim();
+
+  if (msgRes?.isError || !newCid) {
+    await copyTextSafe(newConvMessage, null, "Đã chép bản bàn giao vào Clipboard");
+    modal.mode = "fallback";
+    modal.statusText =
+      "Không tạo được phiên mới tự động (host không trả ID phiên mới) — đã chép sẵn bản bàn giao vào Clipboard. Hãy bấm + New Conversation ở thanh trái rồi nhấn Ctrl+V và Enter.";
+    renderCompactModal();
+    return;
+  }
+
+  if (actionSpec?.clearComposer) {
+    const input = el("promptInput");
+    if (input) {
+      input.value = "";
+      autoGrow(input);
+    }
+    state.pendingAttachments = [];
+  }
+
+  state.handoverFromCid = oldCid;
+  state.handoverTargetCid = newCid;
+  state.pinnedConversationId = newCid;
+  state.pinSource = "handover";
+  state.snoozedCheckpointCount = -1;
+  state.messages = [];
+  state.pendingAttachments = [];
+  state.editingMsgIdx = -1;
+  state.editingMsgText = "";
+  state.cachedFiles = [];
+  state.cachedFilesCid = "";
+  state.inspectorPreview = null;
+  state.dirPath = ".";
+  state.dirRoot = "";
+  state.dirEntries = [];
+  state.contextHealth = null;
+
+  modal.statusText = `Đã mở phiên mới #${newCid.slice(0, 8)} — đang đồng bộ workspace & khởi tạo...`;
+  renderCompactModal();
+
+  let finPayload = null;
+  try {
+    const finRes = await callTool(
+      "app_finalize_new_session_handover",
+      {
+        old_conversation_id: oldCid,
+        new_conversation_id: newCid,
+        wait_sec: 5.0,
+      },
+      15000
+    );
+    finPayload = parseStructured(finRes);
+  } catch {}
+
+  if (finPayload?.ready && finPayload.active_conversation?.id) {
+    state.hasTranscriptFeature = true;
+    state.recentConversations = finPayload.recent_conversations || state.recentConversations;
+    state.activeConversation = finPayload.active_conversation;
+    state.pinStatus = "pinned";
+    state.sessionContext = finPayload.session_context || state.sessionContext;
+    state.messages = Array.isArray(finPayload.chat_history) ? finPayload.chat_history : [];
+    state.activeThreadId = finPayload.active_thread_id || "";
+    state.isNewEmptyThread = Boolean(finPayload.is_new_empty ?? true);
+    state.chatThreads = Array.isArray(finPayload.chat_threads) ? finPayload.chat_threads : [];
+    if (Array.isArray(finPayload.degraded_models)) state.degradedModels = finPayload.degraded_models;
+    state.contextHealth = finPayload.context_health || null;
+  } else {
+    state.activeConversation = {
+      id: newCid,
+      short_id: newCid.slice(0, 8),
+      title: "Phiên mới kế thừa",
+      rel_path: `brain/${newCid.slice(0, 8)}…/transcript.jsonl`,
+    };
+    state.pinStatus = "pinned";
+    state.sessionContext = {
+      workspace_roots: Array.isArray(finPayload?.workspace_roots) ? finPayload.workspace_roots : wsRoots,
+      active_document: "",
+      cursor_line: null,
+      artifacts: [],
+      recent_steps: [],
+      tasks: [],
+    };
+    state.activeThreadId = "";
+    state.isNewEmptyThread = true;
+    state.chatThreads = [];
+  }
+
+  await saveViewPin();
+  closeCompactModal();
+  render();
+  scrollChatToBottom();
+  showToast(`Đã sang phiên mới #${newCid.slice(0, 8)} kèm bàn giao ngữ cảnh!`);
+
+  if (actionSpec?.kind === "direct_chat") {
+    const isReady = Boolean(finPayload?.ready && finPayload.active_conversation?.id);
+    await sendDirectChat({
+      text: isReady ? actionSpec.text : `${handoverMd}\n\n---\n\n${actionSpec.text}`,
+      attachments: actionSpec.attachments || [],
+      skipCompactGate: true,
+      forceStandaloneOnce: !isReady,
+    });
+  }
 }
 
 function renderCompactModal() {
@@ -1436,20 +1577,20 @@ function renderCompactModal() {
         </div>
         <p class="compact-modal-desc">
           Phiên hiện tại đã dùng khoảng <strong>~${escapeHtml(String(estK))}k / ${escapeHtml(String(ceilK))}k tokens</strong>
-          (${escapeHtml(String(ch.active_steps || 0))} bước kể từ lần nén trước), vượt ngưỡng nhắc <strong>${escapeHtml(String(ch.threshold_pct || state.prefs.compact_threshold_pct || 75))}%</strong>.
+          (${escapeHtml(String(ch.active_steps || 0))} bước kể từ lần nén trước), vượt ngưỡng cảnh báo <strong>${escapeHtml(String(ch.threshold_pct || state.prefs.compact_threshold_pct || 75))}%</strong>.
         </p>
         <p class="compact-modal-note">
-          Bạn có xác nhận để gửi lệnh <strong>/compact</strong> cho Antigravity thu gọn ngữ cảnh trước${hasAction ? " rồi <strong>tự động xử lý tiếp</strong> yêu cầu vừa nhập" : ""} không?
+          Tạo <strong>phiên Antigravity mới (0% bloat)</strong> cùng Project, tự động mang theo bản bàn giao gọn (đã ẩn secret) và workspace${hasAction ? " rồi <strong>chạy tiếp ngay</strong> yêu cầu vừa nhập" : ""}.
         </p>
         <div class="compact-modal-actions">
           <button type="button" id="btnCancelCompactModal" class="btn-compact-secondary">Hủy</button>
-          ${hasAction ? `<button type="button" id="btnSkipCompactOnce" class="btn-compact-secondary">Bỏ qua lần này</button>` : ""}
-          <button type="button" id="btnConfirmCompactRun" class="btn-compact-primary">${hasAction ? "Xác nhận /compact rồi gửi tiếp" : "Xác nhận gửi /compact"}</button>
+          ${hasAction ? `<button type="button" id="btnSkipCompactOnce" class="btn-compact-secondary">Bỏ qua, chạy ở phiên cũ</button>` : ""}
+          <button type="button" id="btnConfirmCompactRun" class="btn-compact-primary">${hasAction ? "Sang phiên mới & chạy tiếp" : "Tạo phiên mới kế thừa"}</button>
         </div>
       </div>
     `;
     el("btnCancelCompactModal").onclick = () => closeCompactModal();
-    el("btnConfirmCompactRun").onclick = () => executeConfirmedCompact();
+    el("btnConfirmCompactRun").onclick = () => executeConfirmedNewSessionHandover();
     const btnSkip = el("btnSkipCompactOnce");
     if (btnSkip) {
       btnSkip.onclick = async () => {
@@ -1459,21 +1600,34 @@ function renderCompactModal() {
         await runQueuedCompactAction(pendingAction);
       };
     }
-  } else {
-    const waitSec = modal.startedAt ? Math.max(0, Math.floor((Date.now() - modal.startedAt) / 1000)) : 0;
+  } else if (modal.mode === "working") {
     wrap.innerHTML = `
       <div class="compact-modal">
         <div class="compact-modal-head">
           <span class="spin-spark">${ICON_SPARK}</span>
-          <span>Đang chờ Antigravity /compact (${escapeHtml(String(waitSec))}s)</span>
+          <span>Đang chuyển sang phiên mới gọn...</span>
         </div>
         <div class="compact-meter-track">
           <div class="compact-meter-fill" style="width:${pct}%;background:${barColor}"></div>
         </div>
-        <p class="compact-modal-note">${escapeHtml(modal.statusText || "Đang chờ Antigravity thu gọn ngữ cảnh...")}</p>
+        <p class="compact-modal-note">${escapeHtml(modal.statusText || "Đang đóng gói ngữ cảnh & tạo phiên mới...")}</p>
         <div class="compact-modal-actions">
-          <button type="button" id="btnCancelCompactModal" class="btn-compact-secondary">Hủy chờ</button>
-          ${hasAction ? `<button type="button" id="btnRunNowWithoutWait" class="btn-compact-primary">Chạy yêu cầu ngay</button>` : ""}
+          <button type="button" id="btnCancelCompactModal" class="btn-compact-secondary">Đóng</button>
+        </div>
+      </div>
+    `;
+    el("btnCancelCompactModal").onclick = () => closeCompactModal();
+  } else {
+    wrap.innerHTML = `
+      <div class="compact-modal">
+        <div class="compact-modal-head">
+          ${ICON_ALERT}
+          <span>Cần dán bản bàn giao thủ công</span>
+        </div>
+        <p class="compact-modal-note">${escapeHtml(modal.statusText || "Đã chép sẵn bản bàn giao vào Clipboard. Hãy bấm + New Conversation rồi nhấn Ctrl+V và Enter.")}</p>
+        <div class="compact-modal-actions">
+          <button type="button" id="btnCancelCompactModal" class="btn-compact-secondary">Đóng</button>
+          ${hasAction ? `<button type="button" id="btnRunNowWithoutWait" class="btn-compact-primary">Chạy ở phiên hiện tại</button>` : ""}
         </div>
       </div>
     `;
@@ -1544,13 +1698,15 @@ async function sendDirectChat(overridePayload = null) {
   render();
   scrollChatToBottom();
 
+  const forceStandaloneOnce = Boolean(overridePayload?.forceStandaloneOnce);
+  const effectiveSync = forceStandaloneOnce ? false : Boolean(state.syncTranscript);
   const chatArgs = {
     message: text,
     model: state.prefs.selected_model,
     thinking_level: state.prefs.thinking_level,
-    sync_transcript: Boolean(state.syncTranscript),
-    conversation_id: state.syncTranscript ? state.pinnedConversationId || "" : "",
-    attachments: attachmentsPayload,
+    sync_transcript: effectiveSync,
+    conversation_id: effectiveSync ? state.pinnedConversationId || "" : "",
+    attachments: effectiveSync ? attachmentsPayload : [],
     request_id: requestId,
     client_ts: userTs,
   };
@@ -2202,7 +2358,9 @@ function renderTopBar() {
     pillCls += " pinned";
     pillIcon = ICON_LOCK;
     pillText = `#${ac.short_id} · ${ac.title}`;
-    if (wsRoots.length > 0) {
+    if (state.pinSource === "handover") {
+      wsBadgeHtml = `<span class="handover-mini-badge" title="Phiên mới kế thừa ngữ cảnh gọn từ phiên cũ">Phiên mới kế thừa</span>`;
+    } else if (wsRoots.length > 0) {
       wsBadgeHtml = `<span class="ws-mini-badge" title="${escapeHtml(wsRoots.join(", "))}">${escapeHtml(leafName(wsRoots[0]))}${wsRoots.length > 1 ? ` +${wsRoots.length - 1}` : ""}</span>`;
     }
   } else {
@@ -2917,11 +3075,11 @@ function renderSettingsPopover() {
       <span class="setting-state">${syncOn ? "BẬT" : "TẮT"}</span>
     </button>
     <button type="button" id="btnToggleCompactGuard" class="setting-row ${guardOn ? "on" : ""}">
-      <span>Tự nhắc /compact khi sắp đầy ngữ cảnh</span>
+      <span>Tự nhắc sang phiên mới khi sắp đầy ngữ cảnh</span>
       <span class="setting-state">${guardOn ? "BẬT" : "TẮT"}</span>
     </button>
     <div class="threshold-row">
-      <span>Ngưỡng nhắc /compact</span>
+      <span>Ngưỡng cảnh báo ngữ cảnh</span>
       <select id="selectCompactThreshold" class="toolbar-select">
         <option value="60" ${guardThr === 60 ? "selected" : ""}>60%</option>
         <option value="70" ${guardThr === 70 ? "selected" : ""}>70%</option>
@@ -2944,14 +3102,14 @@ function renderSettingsPopover() {
   el("btnToggleCompactGuard").onclick = async () => {
     const nextOn = state.prefs.auto_compact_guard === false;
     await savePrefs({ auto_compact_guard: nextOn }, false);
-    showToast(nextOn ? "Đã bật nhắc /compact trước khi đầy ngữ cảnh" : "Đã tắt nhắc /compact");
+    showToast(nextOn ? "Đã bật nhắc sang phiên mới khi sắp đầy ngữ cảnh" : "Đã tắt nhắc sang phiên mới");
   };
   el("selectCompactThreshold").onchange = async (ev) => {
     const val = Number(ev.target.value) || 75;
     await savePrefs({ compact_threshold_pct: val }, false);
     await fetchFreshContextHealth();
     renderHostModeBar();
-    showToast(`Đã đặt ngưỡng nhắc /compact: ${val}%`);
+    showToast(`Đã đặt ngưỡng cảnh báo ngữ cảnh: ${val}%`);
   };
   el("btnToggleSyncPref").onclick = async () => {
     state.syncTranscript = !state.syncTranscript;
@@ -3314,7 +3472,7 @@ function renderHostModeBar() {
         const estK = Math.round(Number(ch.estimated_tokens || 0) / 1000);
         const ceilK = Math.round(Number(ch.ceiling_tokens || 400000) / 1000);
         const compactBtn = ch.near_limit
-          ? `<button type="button" id="btnTriggerCompactBar" class="btn-compact-mini" title="Xác nhận gửi /compact để Antigravity thu gọn ngữ cảnh">Thu gọn /compact</button>`
+          ? `<button type="button" id="btnTriggerCompactBar" class="btn-compact-mini" title="Tạo phiên Antigravity mới kèm bản bàn giao ngữ cảnh gọn">Sang phiên mới gọn</button>`
           : "";
         return `<span class="ctx-health-group"><span class="ctx-health-pill ${lvl}" title="Ước lượng ngữ cảnh kể từ checkpoint gần nhất: ~${estK}k / ${ceilK}k tokens (${ch.active_steps} bước)">Ngữ cảnh AGY: ${pctRound}%</span>${compactBtn}</span>`;
       })()
