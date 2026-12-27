@@ -4,14 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gemini2anti"
-version = "1.0.0"
-description = "Cầu nối tích hợp model AI từ Google Gemini Web (gemini.google.com/app) vào Antigravity & agy CLI"
+version = "0.1.0"
+description = "gemini-web-mcp-bridge: Cầu nối MCP + Giao diện Panel bản địa kết nối Google Gemini Web với Antigravity & agy CLI (tương thích ngược McpGemini2Antigravity / gemini2anti)"
 readme = "README.md"
 requires-python = ">=3.11"
 authors = [
-    { name = "NDKBVH" }
+    { name = "Tuấn Anh Nguyễn Văn" }
 ]
 license = { text = "MIT" }
+keywords = ["mcp", "gemini-web", "antigravity", "model-context-protocol", "mcp-app", "python"]
 
 dependencies = [
     "gemini-webapi>=2.1.1",
@@ -23,6 +24,11 @@ dependencies = [
     "python-dotenv>=1.0.0",
     "httpx>=0.27.0"
 ]
+
+[project.urls]
+Homepage = "https://github.com/tanvse161507/gemini-web-mcp-bridge"
+Repository = "https://github.com/tanvse161507/gemini-web-mcp-bridge"
+Issues = "https://github.com/tanvse161507/gemini-web-mcp-bridge/issues"
 
 [project.scripts]
 gemini2anti = "gemini2anti.cli:main"

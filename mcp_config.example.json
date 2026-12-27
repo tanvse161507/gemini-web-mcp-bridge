@@ -1,0 +1,20 @@
+{
+  "_comments_vi": {
+    "huong_dan": "Sao chép khối 'gemini-web' vào mục 'mcpServers' trong cấu hình MCP của Antigravity (hoặc client hỗ trợ MCP stdio).",
+    "windows_command": "<PATH_TO_REPO>/.venv/Scripts/python.exe",
+    "macos_linux_command": "<PATH_TO_REPO>/.venv/bin/python",
+    "args_example": "<PATH_TO_REPO>/run_mcp.py",
+    "meo": "Chạy 'python scripts/doctor.py' để in sẵn đoạn JSON đã điền đúng đường dẫn máy của bạn."
+  },
+  "mcpServers": {
+    "gemini-web": {
+      "command": "<PATH_TO_REPO>/.venv/Scripts/python.exe",
+      "args": [
+        "<PATH_TO_REPO>/run_mcp.py"
+      ],
+      "env": {
+        "PYTHONIOENCODING": "utf-8"
+      }
+    }
+  }
+}

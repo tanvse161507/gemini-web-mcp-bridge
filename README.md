@@ -1,153 +1,191 @@
-# 🚀 McpGemini2Antigravity — Cầu Nối Google Gemini 4 (Argon) Với Antigravity
+# gemini-web-mcp-bridge
 
-[![GitHub License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-brightgreen.svg)](https://www.python.org/)
-[![Antigravity](https://img.shields.io/badge/Antigravity-IDE%20%7C%20App%20%7C%20CLI-purple.svg)](https://antigravity.google)
-[![Gemini](https://img.shields.io/badge/Gemini%20Web-Gemini%204%20Argon-orange.svg)](https://gemini.google.com/app)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Python 3.12](https://img.shields.io/badge/python-3.11%20%7C%203.12-brightgreen.svg)](https://www.python.org/)
+[![MCP App UI](https://img.shields.io/badge/MCP%20App-Offline%20UI%20Panel-purple.svg)](gemini2anti/ui_panel.html)
+[![Gemini Web](https://img.shields.io/badge/Gemini%20Web-Live%20Streaming-orange.svg)](https://gemini.google.com/app)
 
-Đưa sức mạnh mô hình **Google Gemini 4 (Gemini 4 Argon)** từ tài khoản [Google Gemini Web](https://gemini.google.com/app) vào trực tiếp hệ sinh thái **Google Antigravity** (bao gồm **Antigravity IDE**, **Antigravity Desktop App 2.0**, và **Antigravity CLI `agy`**).
+Cầu nối mã nguồn mở (**MCP Server + Giao diện Panel bản địa**) kết nối trực tiếp **Google Gemini Web** ([gemini.google.com/app](https://gemini.google.com/app)) với **Google Antigravity** (App, IDE, CLI `agy`) và mọi MCP Client tương thích.
 
-Chỉ với **1 cú click chuột**, hệ thống tự động nhận diện tài khoản, cấu hình MCP Server và kích hoạt lệnh slash command **`/kg4`** để bạn trò chuyện, lập trình và suy luận cùng Gemini 4 ở bất cứ đâu!
-
----
-
-## 🌟 Điểm Nổi Bật
-
-- ⚡ **1-Click Tự Động Kết Nối**: Bấm `ket_noi_gemini_antigravity.bat` (Windows) hoặc chạy `./ket_noi_gemini_antigravity.sh` (Linux/macOS) — Tự động cài đặt thư viện, quét cookie và đăng ký toàn diện.
-- 🧠 **Mô hình Gemini 4 High (Argon Extended Thinking)**: Luôn mặc định kích hoạt chế độ suy luận mở rộng (Extended Thinking / High Reasoning) đỉnh cao nhất từ Google Gemini Web, phân tích code và giải quyết bài toán phức tạp vượt trội.
-- 💬 **Lệnh Slash `/kg4`**: Trong bất kỳ khung chat nào của Antigravity, chỉ cần gõ `/kg4 <câu hỏi>` là Gemini 4 High lập tức phản hồi mà không cần thiết lập phức tạp.
-- 🍪 **Zero-Config Live Cookie**: Tự động đồng bộ cookie phiên làm việc từ trình duyệt **Microsoft Edge**, **Google Chrome**, **Mozilla Firefox**, **Brave**, **Opera** — Không lo hết hạn token.
-- 🌐 **Đa nền tảng, linh hoạt thư mục**: Chạy mượt mà trên Windows, macOS, Linux, đặt repo ở bất kỳ thư mục hay ổ đĩa nào đều tự động nhận diện đường dẫn động 100%.
-- 🔌 **Tích hợp kép**:
-  - **Native MCP Server**: Cung cấp các tools: `gemini_web_ask`, `gemini_web_chat`, `gemini_web_deep_research`, `gemini_web_account_info` (mặc định luôn chạy Gemini 4 High).
-  - **OpenAI-Compatible Proxy**: Hỗ trợ endpoint `/v1/chat/completions` (Streaming & Non-streaming) tại `http://127.0.0.1:8000/v1`.
-
+> **Tương thích ngược:** Repository giữ nguyên tên package Python `gemini2anti` và toàn bộ điểm khởi chạy cũ (`run_mcp.py`, `run_proxy.py`, `gemini2anti.py`, `install_gemini_antigravity.py`, `ket_noi_gemini_antigravity.bat/.sh`) từ **`McpGemini2Antigravity`** để các cấu hình hiện hữu không bị gãy.
 
 ---
 
-## 🚀 Hướng Dẫn Cài Đặt Nhanh (Dành Cho Mọi Người)
+## English Summary
 
-### Bước 1: Chuẩn bị trình duyệt
-Mở trình duyệt bất kỳ (**Microsoft Edge**, **Chrome** hoặc **Firefox**) và đảm bảo bạn đã đăng nhập vào tài khoản [https://gemini.google.com/app](https://gemini.google.com/app).
+**`gemini-web-mcp-bridge`** turns your authenticated [Google Gemini Web](https://gemini.google.com/app) session into a local **Model Context Protocol (MCP)** server with an offline, strict-CSP **MCP App UI Panel** (`gemini2anti/ui_panel.html`).
 
-### Bước 2: Tải repository về máy
-```bash
-git clone https://github.com/duykhanhbv-bit/McpGemini2Antigravity.git
-cd McpGemini2Antigravity
-```
-*(Hoặc tải file ZIP từ GitHub và giải nén vào bất kỳ thư mục nào trên máy tính).*
-
-### Bước 3: Chạy cài đặt 1-Click
-
-#### 🪟 Trên Windows:
-> **Click đúp (Double-click)** vào file:
-> ```cmd
-> ket_noi_gemini_antigravity.bat
-> ```
-
-#### 🍎 Trên macOS / 🐧 Linux:
-Mở Terminal tại thư mục dự án và chạy:
-```bash
-chmod +x ket_noi_gemini_antigravity.sh
-./ket_noi_gemini_antigravity.sh
-```
-
-#### 🐍 Hoặc chạy trực tiếp bằng Python (Mọi hệ điều hành):
-```bash
-python install_gemini_antigravity.py
-```
+- **Strict per-session isolation (read-only):** Reads only the pinned Antigravity conversation's `transcript.jsonl`, artifacts, step outputs, workspace files, and git status/diff — with secret redaction and sandbox protections.
+- **Unbounded live thinking & streaming:** Streams `Thinking Xs`, read-only tool badges, and Markdown prose in real time via async start/poll/cancel MCP jobs (`0.9s` polling, idempotency keys, circuit breaker fallback for stalled upstream models).
+- **Web-native chat controls:** Per-message **Undo (`↶`)**, **Inline Edit & Resend (`✎`)**, **Retry (`↻`)** with exact `ChatSession` checkpoint rollback, **`+ New`** thread archiving, and a **History Drawer** with local multi-thread + remote `gemini.google.com/app` read/delete sync.
+- **Zero-secret onboarding:** Run `python scripts/doctor.py` to check Python, dependencies, UI bundle CSP, and cookie readiness without printing any secret.
 
 ---
 
-## 🎯 Cách Sử Dụng Trong Antigravity
+## Kiến trúc hệ thống
 
-Sau khi chạy bộ cài xong, hãy mở **Antigravity IDE**, **Desktop App** hoặc **agy CLI**, tại khung chat bạn chỉ cần gõ:
-
+```mermaid
+flowchart LR
+    AG["Antigravity Host (IDE / App / CLI)"] <-->|"MCP stdio + MCP App ui://"| MCP["gemini2anti/mcp_server.py"]
+    UI["Panel UI (gemini2anti/ui_panel.html)\nCSP strict: connect-src 'none'"] <-->|"App-only tools (0 external requests)"| MCP
+    MCP --> CTX["session_context.py + transcript_reader.py\n(Chỉ-đọc, cách ly từng phiên, ẩn secret)"]
+    MCP --> SYNC["host_sync.py\n(Gợi ý model/sidebar 1 chiều)"]
+    MCP --> CL["gemini2anti/client.py\n(Circuit Breaker, Live Stream, Checkpoints, History)"]
+    CFG["gemini2anti/config.py\n(Tự nạp cookie Firefox / .env)"] --> CL
+    CL <-->|"HTTPS StreamGenerate / batchexecute"| GWEB["gemini.google.com/app"]
 ```
-/kg4 <nội dung câu hỏi hoặc yêu cầu cần thực hiện>
-```
 
-### Ví Dụ Thực Tế:
-- `/kg4 Xin chào, bạn là model nào và có thế mạnh gì?`
-- `/kg4 Viết cho tôi một module microservices bằng Python FastAPI kèm Dockerfile`
-- `/kg4 Tối ưu hóa thuật toán sau đây giúp tôi`
-- `/kg4 Phân tích cấu trúc thư mục của dự án này`
-
----
-
-## 🛠️ Các Lệnh Bổ Trợ Dòng Lệnh (CLI)
-
-Bộ công cụ `gemini2anti` cung cấp giao diện CLI quản trị mạnh mẽ:
-
-| Lệnh CLI | Mô tả |
+| Thành phần | Vai trò chính |
 | :--- | :--- |
-| `python gemini2anti.py check` | Kiểm tra trạng thái cookie, số credits còn lại và quota Gemini 4 |
-| `python gemini2anti.py export-env` | Tự động xuất cookie trình duyệt ra file cấu hình `.env` |
-| `python gemini2anti.py install-mcp` | Đăng ký lại MCP Server vào Antigravity |
-| `python gemini2anti.py chat` | Trò chuyện trực tiếp với Gemini 4 trên Terminal |
-| `python gemini2anti.py serve --port 8000` | Khởi chạy OpenAI-compatible API Proxy tại port 8000 |
+| `gemini2anti/mcp_server.py` | MCP Server stdio: cung cấp công cụ cho model (`gemini_web_ask`, `gemini_web_chat`, `gemini_web_deep_research`, `gemini_web_account_info`, `gemini_web_reset_session`) và các tool nội bộ cho Panel UI (`app_start_direct_chat`, `app_poll_direct_chat`, `app_cancel_direct_chat`, `app_revert_chat`, `app_new_chat_thread`, `app_select_chat_thread`, `app_delete_chat_thread`, `app_clear_chat_history`, `app_remote_history`, `app_copy_clipboard`, ...). |
+| `gemini2anti/client.py` | Quản lý `GeminiClient`, circuit breaker theo `(account_hash, model)`, streaming không cắt timeout suy nghĩ, cô lập metadata theo từng lần thử, checkpoint `[cid, rid, rcid]`, lưu lịch sử đa luồng (`panel_chats_history.json`) và đồng bộ xóa trên `gemini.google.com/app`. |
+| `gemini2anti/config.py` | Tự động trích xuất cookie trình duyệt qua `rookiepy` (ưu tiên Firefox trên Windows 10/11) hoặc biến môi trường `.env`. |
+| `gemini2anti/session_context.py` | Hộp cát chỉ-đọc (`SafeSessionReader`) cho artifact, step log, file workspace, tìm kiếm văn bản và `git status/diff`, tự chặn `.env`/key/symlink thoát workspace. |
+| `gemini2anti/transcript_reader.py` | Đọc `transcript.jsonl` theo đúng `conversation_id`, từ chối subagent và tự ẩn token nhạy cảm (`redact_secrets`). |
+| `gemini2anti/host_sync.py` | Đồng bộ 1 chiều chỉ-đọc model/effort đang dùng và cây sidebar Projects/Conversations từ Antigravity. |
+| `ui_src/` → `gemini2anti/ui_panel.html` | Giao diện MCP App đóng gói thành 1 file HTML duy nhất bằng `esbuild` (`connect-src 'none'`, 0 tải mạng ngoài, tự ăn theme sáng/tối của Antigravity). |
+| `scripts/doctor.py` | Kiểm tra nhanh Python, thư viện, bundle UI, cookie (chỉ báo `True/False`, không lộ bí mật) và in mẫu `mcpServers`. |
 
 ---
 
-## 📁 Cấu Trúc Thư Mục Repository
+## 1. Tải về
 
-```text
-gemini2anti/
-├── ket_noi_gemini_antigravity.bat   # Bộ chạy 1-Click tự động cho Windows
-├── ket_noi_gemini_antigravity.sh    # Bộ chạy 1-Click tự động cho Linux / macOS
-├── install_gemini_antigravity.py    # Engine cài đặt tự động đa nền tảng
-├── run_mcp.py                       # Điểm khởi chạy MCP Server cho Antigravity
-├── run_proxy.py                     # Điểm khởi chạy OpenAI Proxy Server
-├── gemini2anti.py                   # Trình điều khiển CLI quản trị
-├── requirements.txt                 # Danh sách thư viện phụ thuộc
-├── .env.example                     # Mẫu cấu hình môi trường tùy chọn
-├── .gitignore                       # Bảo mật tuyệt đối cookie/token người dùng
-├── workflows/                       # File định nghĩa Slash Command toàn cục
-│   └── kg4.md                       # Lệnh /kg4
-├── skills/                          # File kỹ năng Agent Antigravity
-│   └── kg4/SKILL.md
-└── gemini2anti/                     # Source code cốt lõi
-    ├── client.py                    # Cầu nối phân giải model Gemini 4 Argon
-    ├── config.py                    # Module quét cookie tự động từ trình duyệt
-    ├── mcp_server.py                # MCP Server (tương thích cả mcp 1.x & 2.x)
-    ├── proxy_server.py              # OpenAI API Proxy Server
-    └── cli.py                       # CLI Handler
+### Cách A — Clone bằng Git (khuyến nghị)
+```bash
+git clone https://github.com/tanvse161507/gemini-web-mcp-bridge.git
+cd gemini-web-mcp-bridge
 ```
 
----
+### Cách B — Tải file ZIP
+Nhấn **Code → Download ZIP** trên GitHub, giải nén vào thư mục bất kỳ (ví dụ `C:\Tools\gemini-web-mcp-bridge` trên Windows hoặc `~/tools/gemini-web-mcp-bridge` trên macOS/Linux).
 
-## 🔒 Bảo Mật & Quyền Riêng Tư (Security & Privacy)
-
-- 🛡️ **Không lưu trữ mật khẩu**: Ứng dụng chỉ đọc phiên cookie đã xác thực sẵn từ trình duyệt cục bộ của bạn.
-- 🚫 **Bảo vệ mã nguồn**: File cấu hình `.env` chứa token cá nhân được đưa vào `.gitignore`, tuyệt đối không bao giờ bị đẩy lên GitHub.
-- 🔐 **Giao tiếp an toàn**: Toàn bộ kết nối được mã hóa trực tiếp giữa máy tính của bạn và máy chủ Google Gemini Web qua giao thức HTTPS chính thống.
+> **Bắt đầu nhanh trong 5 phút:** Xem [docs/QUICKSTART.md](docs/QUICKSTART.md).
 
 ---
 
-## ⚠️ Khuyến Nghị Sử Dụng & Tuân Thủ Quy Chế Google (Disclaimer & Recommendations)
+## 2. Cài đặt từng bước (dành cho người mới)
 
-### 1. Về mặt Điều khoản Dịch vụ của Google (Google Terms of Service)
-Nếu xét theo nghĩa đen và chặt chẽ nhất của quy chế: Cách làm này nằm ở "vùng xám" (grey zone) và về mặt kỹ thuật không được Google cấp phép chính thức.
-- **Lý do:** Trong [Google Terms of Service](https://policies.google.com/terms) và [Google Generative AI Additional Terms of Service](https://policies.google.com/terms/generative-ai), Google có điều khoản cấm rõ: *"Không can thiệp, truy cập dịch vụ của chúng tôi bằng bất kỳ phương thức nào khác ngoài các giao diện được chúng tôi hỗ trợ công khai..."* (non-publicly supported interfaces / web automation / reverse engineering).
-- Giao diện web `gemini.google.com` được thiết kế cho con người tương tác qua trình duyệt. Khi chúng ta trích xuất session/cookie để biến thành MCP Server cho Antigravity/CLI gọi tự động, về bản chất kỹ thuật đây là hình thức **Reverse Engineering Unofficial API**.
-- Đối với nhu cầu lập trình/tự động hóa, Google yêu cầu nhà phát triển sử dụng kênh chính thống là **Google AI Studio** hoặc **Google Cloud Vertex AI** (dùng API Key chính thức).
+### Yêu cầu
+- **Python 3.12** (khuyến nghị; hỗ trợ `3.11+`, tránh `3.14+` vì một số wheel `rookiepy`/`curl_cffi` có thể chưa sẵn sàng).
+- **Mozilla Firefox** đã đăng nhập [https://gemini.google.com/app](https://gemini.google.com/app) *(trên Windows 10/11, Chrome/Edge v130+ bật App-Bound Encryption khóa đọc cookie tự động nên Firefox ổn định nhất)*.
+- *(Tùy chọn, chỉ khi tự sửa giao diện `ui_src/`)*: Node.js 18+.
 
-### 2. Về mặt thực tế sử dụng (Dự án sạch & mục đích cá nhân)
-Mặc dù về mặt kỹ thuật không thuộc kênh chính thống, nhưng bạn có thể an tâm ở các điểm sau:
-- **Không có rủi ro pháp lý:** Bạn dùng để phục vụ công việc cá nhân, hỗ trợ lập trình dự án sạch, không phá hoại hệ thống, không trục lợi bằng cách mở dịch vụ bán lại API lậu, và không cào dữ liệu huấn luyện mô hình cạnh tranh. Google không bao giờ đi kiện tụng người dùng cá nhân trong trường hợp này.
-- **Rủi ro duy nhất là ở cấp độ Tài khoản (Account Risk):**
-  - **Văng phiên / Hết hạn Cookie:** Cookie web của Google có thời hạn hoặc sẽ bị vô hiệu hóa khi có sự thay đổi về IP, bảo mật.
-  - **Cơ chế chống Bot tự động (Abuse Detection):** Nếu bạn gửi prompt quá dồn dập (ví dụ vòng lặp gọi hàng chục request/phút), hệ thống bảo mật của Google có thể nhận diện lưu lượng bất thường và tạm khóa/chặn tính năng Gemini của tài khoản đó, hoặc bắt giải CAPTCHA.
+### Windows (PowerShell)
+```powershell
+# 1. Tạo môi trường ảo Python 3.12 (dùng uv hoặc py -3.12)
+py -3.12 -m venv .venv
+# hoặc nếu dùng uv:
+# uv venv --python 3.12 .venv
 
-### 3. Khuyến nghị thực tế để an tâm sử dụng
-- **Sử dụng tài khoản Google phụ (Secondary Account):** Tuyệt đối không dùng tài khoản Google chính (chứa Gmail làm việc lâu năm, Google Drive quan trọng, tài khoản liên kết Google Pay/ngân hàng) để trích xuất cookie web. Hãy dùng một tài khoản Google riêng biệt để đăng nhập Gemini Web và lấy session cho Antigravity. Nếu tài khoản này có bị gắn cờ hạn chế thì công việc chính của bạn hoàn toàn không bị ảnh hưởng.
-- **Kiểm soát tần suất gọi:** Tránh các kịch bản loop tự động bắn request liên tục không có độ trễ nghỉ (delay).
+# 2. Cài đặt thư viện
+.\.venv\Scripts\python.exe -m pip install -U pip
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+# 3. Kiểm tra môi trường (không lộ cookie/token)
+.\.venv\Scripts\python.exe scripts\doctor.py
+```
+
+### macOS / Linux
+```bash
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -U pip
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python scripts/doctor.py
+```
+
+### (Tùy chọn) Bộ cài 1-Click kế thừa
+- **Windows:** chạy đúp `ket_noi_gemini_antigravity.bat`
+- **macOS / Linux:** `chmod +x ket_noi_gemini_antigravity.sh && ./ket_noi_gemini_antigravity.sh`
 
 ---
 
-## 🤝 Đóng Góp & Bản Quyền (License & Copyright)
+## 3. Kích hoạt, đồng bộ Cookie & kết nối Antigravity
 
-- **Tác quyền & Bản quyền**: Copyright (c) 2026 **NDKBVH**. All rights reserved.
-- **Giấy phép**: Dự án được phát hành theo giấy phép mã nguồn mở **[MIT License](LICENSE)**. Mọi đóng góp (Pull Request, Issue, Feature Request) đều được chào đón!
+### Bước 1: Đăng nhập Gemini Web
+Mở **Firefox**, đăng nhập [https://gemini.google.com/app](https://gemini.google.com/app) bằng **tài khoản Google phụ** (xem mục Khuyến nghị an toàn bên dưới) và gửi thử 1 tin nhắn để Google cấp đủ cookie `__Secure-1PSID` và `__Secure-1PSIDTS`.
 
+*(Tùy chọn)* Sao chép `.env.example` thành `.env` nếu bạn muốn tùy chỉnh trình duyệt ưu tiên, model mặc định hoặc proxy mạng. Tuyệt đối **không commit** file `.env`.
 
+### Bước 2: Chạy kiểm tra & lấy JSON cấu hình
+Chạy `scripts/doctor.py` — ở mục `[5]`, script sẽ in sẵn đoạn JSON `mcpServers` đã điền đúng đường dẫn máy bạn:
+```json
+{
+  "mcpServers": {
+    "gemini-web": {
+      "command": "<PATH_TO_REPO>/.venv/Scripts/python.exe",
+      "args": ["<PATH_TO_REPO>/run_mcp.py"],
+      "env": {
+        "PYTHONIOENCODING": "utf-8"
+      }
+    }
+  }
+}
+```
+*(Mẫu tham khảo đầy đủ có chú thích nằm trong [mcp_config.example.json](mcp_config.example.json)).*
+
+### Bước 3: Dán vào Antigravity & mở Panel
+1. Mở **Antigravity** → **`...` (Additional Options) → `MCP Servers` → `Manage MCP Servers`** → dán khối `"gemini-web"` ở trên rồi lưu.
+2. Bấm **Refresh / Restart `gemini-web`**.
+3. Mở bảng **Gemini Web** ở Side Pane (bấm dấu **`+`** → chọn **Gemini Web**) hoặc ở thanh Sidebar bên trái.
+4. *(Tùy chọn)* Trong khung chat Antigravity chính, dùng lệnh **`/kg4 <câu hỏi>`** để Agent gọi `gemini_web_ask` theo ngữ cảnh phiên hiện tại.
+
+---
+
+## 4. Hướng dẫn sử dụng Giao diện Gemini Web Panel
+
+- **Ghim phiên & cách ly dữ liệu:** Thanh `#short_id` trên cùng hiển thị đúng phiên Antigravity đang liên kết. Gemini Web chỉ đọc chỉ-đọc transcript, artifact và workspace của phiên đó. Bấm biểu tượng thư mục để mở **Context Inspector** hoặc gõ **`@`** trong ô nhập để đính kèm file/artifact/step.
+- **Suy luận trực tiếp giống Antigravity:** Khi gửi câu hỏi, panel hiển thị khối **`Thinking Xs`** (giữ nguyên trạng thái đóng/mở), chip các nguồn chỉ-đọc đã tra cứu và Markdown stream sống — **không cắt timeout 45s**. Có nút **Dừng** để ngắt ngay giữa chừng.
+- **Hoàn tác / Sửa / Thử lại từng tin nhắn:** Dưới mỗi tin nhắn bạn gửi có **`↶ Hoàn tác`** (cắt từ tin đó và đưa nguyên văn + `@` đính kèm về ô nhập) và **`✎ Sửa`** (chỉnh sửa trực tiếp tại chỗ rồi gửi lại); dưới mỗi phản hồi của Gemini có **`↻ Thử lại`**.
+- **`+ Mới` & `Lịch sử` (thay cho `/compact`):**
+  - Bấm **`+ Mới`** để lưu đoạn chat hiện tại vào Lịch sử và bắt đầu đoạn mới gọn nhẹ (vẫn giữ kết nối với phiên Antigravity).
+  - Bấm biểu tượng **Lịch sử** để mở 2 tab:
+    - **`Phiên hiện tại`:** tìm kiếm, mở lại đoạn chat cũ (khôi phục cả checkpoint `[cid, rid, rcid]`), xóa lẻ hoặc xóa toàn bộ (xác nhận **2 lần bấm** an toàn, tùy chọn xóa đồng bộ trên `gemini.google.com/app`).
+    - **`Trên Gemini Web`:** tải danh sách, xem trước (ẩn secret) và xóa lẻ/hàng loạt cuộc trò chuyện trực tiếp trên tài khoản Google Web.
+- **Sao chép & Chuyển Agent:** Nút **Copy** có fallback qua clipboard hệ điều hành (vượt chặn sandbox iframe), nút **Gửi Agent ghi file** đẩy thẳng kết quả về Agent chính để áp dụng vào dự án.
+
+---
+
+## 5. Kiểm thử & Khắc phục lỗi thường gặp (FAQ)
+
+### Chạy bộ kiểm thử tự động
+```powershell
+# Windows PowerShell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+
+# macOS / Linux
+.venv/bin/python -m unittest discover -s tests -v
+```
+
+### Rebuild giao diện `ui_panel.html` (chỉ khi sửa `ui_src/`)
+```bash
+cd ui_src
+npm install
+node build.mjs
+```
+
+### Câu hỏi & lỗi thường gặp
+| Vấn đề | Nguyên nhân & cách xử lý |
+| :--- | :--- |
+| **`Không tìm thấy Cookie đăng nhập Gemini`** | Trên Windows, Chrome/Edge v130+ khóa cookie bằng App-Bound Encryption. Hãy đăng nhập `gemini.google.com/app` trên **Firefox**, gửi thử 1 câu hỏi rồi chạy lại `doctor.py`. |
+| **`Request timed out` hoặc giao diện cũ** | Sau khi cập nhật code, vào **`...` → `MCP Servers` → Refresh `gemini-web`**, sau đó đóng/mở lại tab **Gemini Web** để nạp bundle `ui_panel.html` mới. |
+| **Model `Neon` phản hồi chậm / báo nghẽn upstream** | Khi Google Web tạm treo model `Neon`, circuit breaker sẽ tự chuyển sang **Tự động (`auto`)** + Extended Thinking để không kẹt phiên chat. |
+| **Gõ `python` trên Windows mở Microsoft Store** | Không dùng `python` trần — luôn gọi `.\.venv\Scripts\python.exe` hoặc `py -3.12`. |
+| **Đổi tên thư mục repo sau khi đã kết nối** | Cập nhật lại đường dẫn `command` và `args` trong cấu hình MCP của Antigravity (chạy lại `doctor.py` để lấy snippet mới). |
+
+### Các lệnh CLI bổ trợ (`gemini2anti.py`)
+| Lệnh | Mô tả |
+| :--- | :--- |
+| `python gemini2anti.py check` | Kiểm tra cookie, quota và kết nối thực tế tới Gemini Web |
+| `python gemini2anti.py export-env` | Xuất cookie trình duyệt ra file `.env` cục bộ |
+| `python gemini2anti.py install-mcp` | Đăng ký nhanh MCP Server vào Antigravity |
+| `python gemini2anti.py chat` | Chat trực tiếp với Gemini Web trên Terminal |
+| `python gemini2anti.py serve --port 8000` | Chạy OpenAI-compatible Proxy tại `http://127.0.0.1:8000/v1` |
+
+---
+
+## 6. Bảo mật, Lưu ý Điều khoản Google & Giấy phép
+
+- **Bảo mật dữ liệu:** Dự án không lưu mật khẩu Google. Các file nhạy cảm và dữ liệu phiên cục bộ (`.env`, `cookies*`, `*.har`, `panel_*.json`) đều được loại khỏi Git qua `.gitignore`.
+- **Lưu ý Điều khoản Dịch vụ (Disclaimer):** `gemini-web-mcp-bridge` là công cụ không chính thức dựa trên phiên đăng nhập web của người dùng. Với mục đích tự động hóa thương mại/sản xuất, hãy dùng API chính thức từ **Google AI Studio** hoặc **Vertex AI**. Khi dùng cá nhân, khuyến nghị **sử dụng tài khoản Google phụ** và tránh spam request dồn dập.
+- **Đóng góp:** Xem [CONTRIBUTING.md](CONTRIBUTING.md).
+- **Bản quyền & Giấy phép:** Copyright (c) 2026 **Tuấn Anh Nguyễn Văn** — phát hành theo giấy phép **[MIT License](LICENSE)**.

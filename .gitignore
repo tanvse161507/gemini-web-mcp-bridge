@@ -2,10 +2,14 @@
 # BẢO MẬT VÀ QUẢN LÝ TÀI NGUYÊN (GITIGNORE)
 # ==============================================================================
 
-# TUYỆT ĐỐI KHÔNG PUSH THÔNG TIN ĐĂNG NHẬP / COOKIES
+# TUYỆT ĐỐI KHÔNG PUSH THÔNG TIN ĐĂNG NHẬP / COOKIES / PHIÊN CÁ NHÂN
 .env
-.env.local
+.env.*
 *.env
+!.env.example
+cookies*.json
+cookies*.txt
+*.har
 
 # Python Cache & Bytecode
 __pycache__/
@@ -65,5 +69,12 @@ panel_chats.json
 panel_chats_history.json
 panel_workspaces.json
 panel_*.json
+
+# Test / Lint / Coverage caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
 
 
