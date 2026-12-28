@@ -699,7 +699,7 @@ def evaluate_routing_risk(
             high_thinking_risk_factors.append(
                 f"luồng Web {eff_turn_count} lượt" if not is_web_near_limit else f"ngữ cảnh Web {round(wch_usage_pct, 1):g}%"
             )
-        if has_client_conn_risk:
+        if cookie_rotation_risk or (norm_model == "gemini-neon" and has_client_conn_risk):
             high_thinking_risk_factors.append("kết nối cần recycle")
 
     heavy_reasoning_prompt = bool(

@@ -587,6 +587,67 @@ class TestStreamResilience(unittest.IsolatedAsyncioTestCase):
                 await b2.chat("quota q", session_id="s_q", model="auto")
         self.assertEqual(quota_calls["n"], 1)
 
+    async def test_bg_client_recycle_and_app_recycle_connection_guards(self) -> None:
+        from gemini2anti import mcp_server
+
+        prev_inflight = mcp_server._BG_RECYCLE_INFLIGHT
+        prev_last_ts = mcp_server._BG_RECYCLE_LAST_TS
+        mcp_server._BG_RECYCLE_INFLIGHT = False
+        mcp_server._BG_RECYCLE_LAST_TS = 0.0
+        calls: list[dict] = []
+        fake_health = {
+            "client_active": True,
+            "client_age_sec": 100.0,
+            "client_idle_sec": 350.0,
+            "turns_count": 1,
+            "cookie_age_sec": 100.0,
+            "inflight_turns": 1,
+            "needs_recycle": True,
+            "cookie_rotation_risk": False,
+            "degraded_models": [],
+            "circuit_breakers": {},
+        }
+
+        async def _fake_ensure(*, force_recycle: bool = False, probe_idle: bool = True):
+            calls.append({"force_recycle": force_recycle, "probe_idle": probe_idle})
+            fake_health["needs_recycle"] = False
+            fake_health["client_idle_sec"] = 0.0
+            return SimpleNamespace(_running=True)
+
+        try:
+            with (
+                patch.object(mcp_server.bridge, "ensure_healthy_client", side_effect=_fake_ensure),
+                patch.object(mcp_server.bridge, "get_client_health", side_effect=lambda: dict(fake_health)),
+            ):
+                # 1. Skips background recycle when inflight_turns > 0
+                self.assertFalse(mcp_server._maybe_schedule_bg_client_recycle(fake_health))
+                self.assertEqual(calls, [])
+
+                # 2. app_recycle_connection rejects when busy (inflight_turns > 0)
+                busy_res = await mcp_server.app_recycle_connection(force=True)
+                self.assertTrue(busy_res.is_error)
+                self.assertTrue(busy_res.structured_content["busy"])
+                self.assertEqual(calls, [])
+
+                # 3. Schedules once when idle, then cooldown blocks immediate duplicate
+                fake_health["inflight_turns"] = 0
+                self.assertTrue(mcp_server._maybe_schedule_bg_client_recycle(fake_health))
+                self.assertFalse(mcp_server._maybe_schedule_bg_client_recycle(fake_health))
+                await asyncio.sleep(0.05)
+                self.assertEqual(calls, [{"force_recycle": False, "probe_idle": True}])
+                self.assertFalse(fake_health["needs_recycle"])
+
+                # 4. Manual app_recycle_connection succeeds when idle and returns fresh client_health
+                fake_health["needs_recycle"] = True
+                ok_res = await mcp_server.app_recycle_connection(force=True)
+                self.assertFalse(ok_res.is_error)
+                self.assertTrue(ok_res.structured_content["ok"])
+                self.assertFalse(ok_res.structured_content["client_health"]["needs_recycle"])
+                self.assertEqual(calls[-1], {"force_recycle": True, "probe_idle": True})
+        finally:
+            mcp_server._BG_RECYCLE_INFLIGHT = prev_inflight
+            mcp_server._BG_RECYCLE_LAST_TS = prev_last_ts
+
 
 if __name__ == "__main__":
     unittest.main()

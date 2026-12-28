@@ -704,6 +704,38 @@ class TestQuotaOptimization(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(save_on.structured_content["prefs"]["warn_heavy_host_burn"])
         self.assertTrue(client.load_panel_prefs()["warn_heavy_host_burn"])
 
+    async def test_mirror_mode_persistence_and_helium_recycle_no_cascade(self) -> None:
+        self.assertTrue(client.load_panel_prefs()["mirror_mode"])
+        off_res = await mcp_server.app_save_prefs(mirror_mode=False)
+        self.assertFalse(off_res.structured_content["prefs"]["mirror_mode"])
+        self.assertFalse(client.load_panel_prefs()["mirror_mode"])
+        on_res = await mcp_server.app_save_prefs(mirror_mode=True)
+        self.assertTrue(on_res.structured_content["prefs"]["mirror_mode"])
+        self.assertTrue(client.load_panel_prefs()["mirror_mode"])
+
+        case = {
+            "action": "direct_chat",
+            "selected_model": "gemini-helium",
+            "thinking_level": "high",
+            "prompt_text": "Kiểm tra kết nối idle",
+            "client_health": {
+                "needs_recycle": True,
+                "cookie_rotation_risk": False,
+                "client_idle_sec": 340,
+            },
+            "sync_transcript": True,
+        }
+        py_res = routing_advisor.evaluate_routing_risk(**case)
+        js_res = _run_js_advisor(case)
+        self.assertEqual([r["code"] for r in py_res["risks"]], ["client_connection_risk"])
+        self.assertEqual(
+            [r["code"] for r in py_res["risks"]],
+            [r["code"] for r in js_res["risks"]],
+        )
+        self.assertEqual(py_res["pill_risk_summary"], js_res["pill_risk_summary"])
+        self.assertEqual(py_res["overall_level"], js_res["overall_level"])
+        self.assertEqual(py_res["snooze_key"], js_res["snooze_key"])
+
 
 if __name__ == "__main__":
     unittest.main()

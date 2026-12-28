@@ -202,6 +202,10 @@ class TestUiBundle(unittest.TestCase):
             "btnTogglePatchFirstPref",
             "warn_heavy_host_burn",
             "btnToggleHeavyHostWarn",
+            "app_recycle_connection",
+            "btnRecycleConn",
+            "mirror_mode",
+            "pendingHostSync",
             # P0-P3 Neon stream checkpoint/resume hooks
             "data-resume-cp",
             "resume_checkpoint_id",

@@ -225,6 +225,7 @@ const state = {
     compact_threshold_pct: 75,
     patch_first_mode: false,
     warn_heavy_host_burn: true,
+    mirror_mode: true,
   },
   delegationMatrix: null,
   lastPillSignature: "",
@@ -335,6 +336,8 @@ const state = {
   mirrorMode: true,
   lastMirrorKey: "",
   syncingHost: false,
+  pendingHostSync: false,
+  busyRecycle: false,
   bridgeVersion: "",
   initPollTimer: null,
   initRetryCount: 0,
@@ -625,6 +628,9 @@ function applyPayload(payload, { fromPinnedFetch = false, accountOnly = false } 
     };
     if (typeof payload.prefs.sync_transcript === "boolean" && !state.pinnedConversationId) {
       state.syncTranscript = payload.prefs.sync_transcript;
+    }
+    if (typeof payload.prefs.mirror_mode === "boolean") {
+      state.mirrorMode = payload.prefs.mirror_mode;
     }
   }
   if (payload.delegation_matrix && typeof payload.delegation_matrix === "object") {
@@ -1689,7 +1695,9 @@ function evaluateRoutingRiskLocal({
         isWebNearLimit ? `ngữ cảnh Web ${Math.round(wchUsagePct * 10) / 10}%` : `luồng Web ${effTurnCount} lượt`
       );
     }
-    if (hasClientConnRisk) highThinkingRiskFactors.push("kết nối cần recycle");
+    if (cookieRotationRisk || (normModel === "gemini-neon" && hasClientConnRisk)) {
+      highThinkingRiskFactors.push("kết nối cần recycle");
+    }
   }
   const heavyReasoningPrompt = Boolean(
     isHeavyPayload ||
@@ -2181,6 +2189,7 @@ async function savePrefs(partial, updatePillIfActive = true) {
         compact_threshold_pct: Number(next.compact_threshold_pct || 75),
         patch_first_mode: Boolean(next.patch_first_mode),
         warn_heavy_host_burn: next.warn_heavy_host_burn !== false,
+        mirror_mode: next.mirror_mode !== false,
       },
       20000
     );
@@ -2200,6 +2209,9 @@ async function savePrefs(partial, updatePillIfActive = true) {
           payload.prefs.command_overrides ?? state.prefs.command_overrides
         ),
       };
+      if (typeof state.prefs.mirror_mode === "boolean") {
+        state.mirrorMode = state.prefs.mirror_mode;
+      }
     }
     if (payload?.delegation_matrix && typeof payload.delegation_matrix === "object") {
       state.delegationMatrix = payload.delegation_matrix;
@@ -2329,8 +2341,11 @@ async function selectTabConversation(cid, pinSource = "manual", silent = false) 
   }
 }
 
-async function syncHost() {
-  if (state.syncingHost || state.switchingConv) return;
+async function syncHost({ force = false } = {}) {
+  if (state.syncingHost || state.switchingConv) {
+    if (force) state.pendingHostSync = true;
+    return;
+  }
   if (typeof document !== "undefined" && document.hidden) return;
   state.syncingHost = true;
   try {
@@ -2506,6 +2521,49 @@ async function syncHost() {
   } catch {
   } finally {
     state.syncingHost = false;
+    if (state.pendingHostSync) {
+      state.pendingHostSync = false;
+      setTimeout(() => syncHost({ force: false }), 0);
+    }
+  }
+}
+
+async function recycleConnectionNow() {
+  if (state.busyRecycle) return;
+  state.busyRecycle = true;
+  renderHostModeBar();
+  try {
+    const res = await callTool(
+      "app_recycle_connection",
+      {
+        conversation_id: state.pinnedConversationId || "",
+        force: true,
+      },
+      25000
+    );
+    const payload = parseStructured(res);
+    if (res?.isError || payload?.ok === false) {
+      throw new Error(payload?.error || "Không thể làm mới kết nối Gemini Web");
+    }
+    if (payload?.client_health && typeof payload.client_health === "object") {
+      state.clientHealth = payload.client_health;
+    }
+    if (Array.isArray(payload?.degraded_models)) {
+      state.degradedModels = payload.degraded_models;
+    }
+    if (payload?.routing_advisory && typeof payload.routing_advisory === "object") {
+      state.routingAdvisory = payload.routing_advisory;
+    }
+    renderHostModeBar();
+    if (state.prefs.attach_pill && state.hostCaps?.updateModelContext) {
+      syncComposerPill(true);
+    }
+    showToast("Đã làm mới kết nối Gemini Web");
+  } catch (err) {
+    showToast("Lỗi làm mới kết nối: " + (err?.message || err), true);
+  } finally {
+    state.busyRecycle = false;
+    renderHostModeBar();
   }
 }
 
@@ -3220,9 +3278,10 @@ async function executeAdvisorOption(optionId) {
   if (optionId === "switch_model_and_run") {
     const targetModel = opt.target_model || "auto";
     const targetThinking = opt.target_thinking || "";
-    const prefUpdates = { selected_model: targetModel };
+    const prefUpdates = { selected_model: targetModel, mirror_mode: false };
     if (targetThinking) prefUpdates.thinking_level = targetThinking;
     state.mirrorMode = false;
+    state.prefs.mirror_mode = false;
     await savePrefs(prefUpdates, true);
     await runDirectAction();
     return;
@@ -6476,7 +6535,7 @@ function renderHostModeBar() {
   }
   if (needsRecycle) {
     riskBadges.push(
-      `<span class="risk-pill warn" title="Kết nối HTTP/2 chạy lâu/idle quá ngưỡng — sẽ tự làm mới sạch">Kết nối cũ</span>`
+      `<button type="button" id="btnRecycleConn" class="risk-pill warn clickable" ${state.busyRecycle ? "disabled" : ""} title="Kết nối HTTP/2 chạy lâu/idle — bấm để làm mới ngay">${state.busyRecycle ? "Đang làm mới..." : "Kết nối cũ"}</button>`
     );
   }
   if (cookieRisk) {
@@ -6574,15 +6633,46 @@ function renderHostModeBar() {
       ${isPinned && hm ? `<button type="button" id="btnMirrorToggle" class="top-btn ${on ? "active" : ""}" title="Tự động đổi model/thinking của Gemini Web theo Antigravity">${on ? "Đồng bộ: BẬT" : "Đồng bộ: TẮT"}</button>` : ""}
     </div>
   `;
+  const btnRecycle = el("btnRecycleConn");
+  if (btnRecycle) {
+    btnRecycle.onclick = () => recycleConnectionNow();
+  }
   const btnMirror = el("btnMirrorToggle");
   if (btnMirror) {
     btnMirror.onclick = async () => {
-      state.mirrorMode = !state.mirrorMode;
-      if (state.mirrorMode) {
-        state.lastMirrorKey = "";
-        await syncHost();
-      }
+      const nextOn = !state.mirrorMode;
+      state.mirrorMode = nextOn;
+      state.prefs.mirror_mode = nextOn;
       renderHostModeBar();
+      showToast(
+        nextOn
+          ? "Đã bật Đồng bộ model theo Antigravity"
+          : "Đã tắt Đồng bộ — giữ model chọn thủ công"
+      );
+      if (nextOn && state.hostMode) {
+        const hmCur = state.hostMode;
+        const isDeg =
+          Boolean(hmCur.upstream_degraded) ||
+          state.degradedModels.includes(hmCur.panel_model);
+        const wantModel = isDeg ? "auto" : hmCur.panel_model;
+        const wantThinking = hmCur.panel_thinking;
+        state.lastMirrorKey = "";
+        await savePrefs(
+          {
+            mirror_mode: true,
+            selected_model: wantModel,
+            thinking_level: wantThinking,
+          },
+          true
+        );
+        syncHost({ force: true });
+      } else {
+        await savePrefs({ mirror_mode: nextOn }, false);
+        if (nextOn) {
+          state.lastMirrorKey = "";
+          syncHost({ force: true });
+        }
+      }
     };
   }
   const btnCompact = el("btnTriggerCompactBar");
@@ -6871,14 +6961,34 @@ function bindEvents() {
   el("btnSendAgent").onclick = () => sendTaskToAgent();
 
   el("composerModelSelect").onchange = (ev) => {
-    state.mirrorMode = false;
-    renderHostModeBar();
-    savePrefs({ selected_model: ev.target.value });
+    const val = ev.target.value;
+    const hm = state.hostMode;
+    const isDeg = hm
+      ? Boolean(hm.upstream_degraded) || state.degradedModels.includes(hm.panel_model)
+      : false;
+    const hostModel = hm ? (isDeg ? "auto" : hm.panel_model) : "";
+    if (state.mirrorMode && hm && val !== hostModel) {
+      state.mirrorMode = false;
+      state.prefs.mirror_mode = false;
+      renderHostModeBar();
+      savePrefs({ selected_model: val, mirror_mode: false });
+      showToast("Đã tắt Đồng bộ — đang chọn model thủ công");
+    } else {
+      savePrefs({ selected_model: val });
+    }
   };
   el("composerEffortSelect").onchange = (ev) => {
-    state.mirrorMode = false;
-    renderHostModeBar();
-    savePrefs({ thinking_level: ev.target.value });
+    const val = ev.target.value;
+    const hm = state.hostMode;
+    if (state.mirrorMode && hm && val !== hm.panel_thinking) {
+      state.mirrorMode = false;
+      state.prefs.mirror_mode = false;
+      renderHostModeBar();
+      savePrefs({ thinking_level: val, mirror_mode: false });
+      showToast("Đã tắt Đồng bộ — đang chọn Thinking thủ công");
+    } else {
+      savePrefs({ thinking_level: val });
+    }
   };
 
   el("btnAttachContext").onclick = () => {

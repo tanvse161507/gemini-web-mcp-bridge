@@ -354,6 +354,36 @@ class TestRoutingAdvisor(unittest.TestCase):
         self.assertIn("client_connection_risk", {r["code"] for r in res_conn["risks"]})
         self.assertIn("Kết nối", res_conn["pill_risk_summary"])
 
+        # Non-Neon + high thinking + needs_recycle alone (no cookie_rotation_risk)
+        # keeps client_connection_risk WITHOUT cascading into long_running_stream_risk
+        res_helium_idle = evaluate_routing_risk(
+            action="direct_chat",
+            selected_model="gemini-helium",
+            thinking_level="high",
+            client_health={"needs_recycle": True, "cookie_rotation_risk": False, "client_idle_sec": 320},
+        )
+        idle_codes = {r["code"] for r in res_helium_idle["risks"]}
+        self.assertIn("client_connection_risk", idle_codes)
+        self.assertNotIn("long_running_stream_risk", idle_codes)
+
+        # Cookie rotation risk on Helium + high thinking STILL escalates to long_running_stream_risk
+        res_helium_cookie = evaluate_routing_risk(
+            action="direct_chat",
+            selected_model="gemini-helium",
+            thinking_level="high",
+            client_health={"needs_recycle": False, "cookie_rotation_risk": True, "cookie_age_sec": 950},
+        )
+        self.assertIn("long_running_stream_risk", {r["code"] for r in res_helium_cookie["risks"]})
+
+        # Neon + high thinking + needs_recycle STILL escalates to long_running_stream_risk
+        res_neon_idle = evaluate_routing_risk(
+            action="direct_chat",
+            selected_model="gemini-neon",
+            thinking_level="high",
+            client_health={"needs_recycle": True, "cookie_rotation_risk": False, "client_idle_sec": 320},
+        )
+        self.assertIn("long_running_stream_risk", {r["code"] for r in res_neon_idle["risks"]})
+
     def test_long_running_stream_risk_branches(self) -> None:
         # High thinking + Neon on a clean session (no pressure) MUST NOT false-positive
         res_neon_clean = evaluate_routing_risk(

@@ -1790,6 +1790,8 @@
       display: none;
       align-items: center;
       justify-content: space-between;
+      flex-wrap: wrap;
+      row-gap: 4px;
       gap: 8px;
       margin: 6px 10px 0;
       padding: 5px 8px;
@@ -1802,6 +1804,7 @@
       display: inline-flex;
       align-items: center;
       gap: 6px;
+      flex: 1 1 220px;
       min-width: 0;
       overflow: hidden;
       text-overflow: ellipsis;
@@ -1811,6 +1814,7 @@
     .host-mode-actions {
       display: inline-flex;
       align-items: center;
+      flex-wrap: wrap;
       gap: 5px;
       flex-shrink: 0;
     }
@@ -2122,6 +2126,18 @@
       background: var(--bg-surface);
       color: var(--fg-muted);
       white-space: nowrap;
+    }
+    button.risk-pill.clickable {
+      cursor: pointer;
+      font-family: inherit;
+      transition: filter 0.15s ease, transform 0.1s ease;
+    }
+    button.risk-pill.clickable:hover:not(:disabled) {
+      filter: brightness(1.12);
+    }
+    button.risk-pill.clickable:disabled {
+      opacity: 0.65;
+      cursor: wait;
     }
     .risk-pill.warn {
       border-color: rgba(245, 158, 11, 0.5);

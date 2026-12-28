@@ -234,6 +234,47 @@ def _get_bridge_client_health_safe() -> Dict[str, Any]:
     }
 
 
+_BG_RECYCLE_INFLIGHT: bool = False
+_BG_RECYCLE_LAST_TS: float = 0.0
+_BG_RECYCLE_COOLDOWN_SEC: float = 60.0
+
+
+def _maybe_schedule_bg_client_recycle(client_health: Dict[str, Any]) -> bool:
+    """Tự kích hoạt 1 tác vụ nền ping/recycle kết nối cũ khi rảnh (inflight_turns == 0), có single-flight + cooldown."""
+    global _BG_RECYCLE_INFLIGHT, _BG_RECYCLE_LAST_TS
+    if not isinstance(client_health, dict):
+        return False
+    if not client_health.get("client_active") or not client_health.get("needs_recycle"):
+        return False
+    if int(client_health.get("inflight_turns") or 0) > 0:
+        return False
+    ensure_fn = getattr(bridge, "ensure_healthy_client", None)
+    if not callable(ensure_fn):
+        return False
+    now = time.monotonic()
+    if _BG_RECYCLE_INFLIGHT or (now - _BG_RECYCLE_LAST_TS) < _BG_RECYCLE_COOLDOWN_SEC:
+        return False
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    _BG_RECYCLE_INFLIGHT = True
+    _BG_RECYCLE_LAST_TS = now
+
+    async def _runner() -> None:
+        global _BG_RECYCLE_INFLIGHT
+        try:
+            await ensure_fn(force_recycle=False, probe_idle=True)
+        except Exception as exc:
+            logger.debug(f"Background client keepalive/recycle skipped: {exc}")
+        finally:
+            _BG_RECYCLE_INFLIGHT = False
+
+    task = loop.create_task(_runner())
+    task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+    return True
+
+
 def _evaluate_baseline_advisory(
     prefs: Dict[str, Any],
     *,
@@ -1033,6 +1074,7 @@ async def app_sync_host(conversation_id: str = "") -> mcp_types.CallToolResult:
                 host_sync.read_session_telemetry, pinned_id, panel_hist
             )
     ch = _get_bridge_client_health_safe()
+    _maybe_schedule_bg_client_recycle(ch)
     degraded = bridge.list_degraded_models()
     web_context_health = _get_panel_web_health(pinned_id or "standalone")
     if isinstance(host_mode, dict):
@@ -1940,6 +1982,73 @@ async def app_inspect_session_context(
     )
 
 
+@mcp.tool(name="app_recycle_connection", meta=APP_ONLY_META)
+async def app_recycle_connection(
+    conversation_id: str = "",
+    force: bool = True,
+) -> mcp_types.CallToolResult:
+    """App-only: chủ động làm mới/ping kết nối HTTP/2 Gemini Web khi rảnh (không cắt lượt đang chạy)."""
+    ch_before = _get_bridge_client_health_safe()
+    if int(ch_before.get("inflight_turns") or 0) > 0:
+        err_payload = {
+            "ok": False,
+            "busy": True,
+            "error": "Đang có lượt chat chạy — đợi hoàn tất rồi làm mới kết nối.",
+            "client_health": ch_before,
+        }
+        return mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text=err_payload["error"])],
+            structured_content=err_payload,
+            is_error=True,
+        )
+    ensure_fn = getattr(bridge, "ensure_healthy_client", None)
+    if not callable(ensure_fn):
+        err_payload = {
+            "ok": False,
+            "error": "Bridge không hỗ trợ ensure_healthy_client.",
+            "client_health": ch_before,
+        }
+        return mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text=err_payload["error"])],
+            structured_content=err_payload,
+            is_error=True,
+        )
+    try:
+        await ensure_fn(force_recycle=bool(force), probe_idle=True)
+    except Exception as exc:
+        err_txt = _format_exc(exc, phase="làm mới kết nối Gemini Web")
+        err_payload = {
+            "ok": False,
+            "error": err_txt,
+            "client_health": _get_bridge_client_health_safe(),
+        }
+        return mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text=err_txt)],
+            structured_content=err_payload,
+            is_error=True,
+        )
+    prefs = load_panel_prefs()
+    ch_after = _get_bridge_client_health_safe()
+    degraded = bridge.list_degraded_models()
+    routing_advisory = _evaluate_baseline_advisory(
+        prefs,
+        action="direct_chat",
+        client_health=ch_after,
+        degraded_models=degraded,
+        sync_transcript=bool(prefs.get("sync_transcript", True)),
+    )
+    res_payload = {
+        "ok": True,
+        "client_health": ch_after,
+        "degraded_models": degraded,
+        "routing_advisory": routing_advisory,
+    }
+    return mcp_types.CallToolResult(
+        content=[mcp_types.TextContent(type="text", text="Đã làm mới kết nối Gemini Web")],
+        structured_content=res_payload,
+    )
+
+
 @mcp.tool(name="app_save_prefs", meta=APP_ONLY_META)
 async def app_save_prefs(
     selected_model: Optional[str] = None,
@@ -1952,6 +2061,7 @@ async def app_save_prefs(
     compact_threshold_pct: Optional[int] = None,
     patch_first_mode: Optional[bool] = None,
     warn_heavy_host_burn: Optional[bool] = None,
+    mirror_mode: Optional[bool] = None,
 ) -> mcp_types.CallToolResult:
     """App-only: lưu từng phần tùy chọn model, thinking effort, pill/phân quyền slash, patch-first và auto-compact guard (không ghi đè field bỏ trống)."""
     updates: Dict[str, Any] = {}
@@ -1997,6 +2107,8 @@ async def app_save_prefs(
         updates["patch_first_mode"] = bool(patch_first_mode)
     if warn_heavy_host_burn is not None:
         updates["warn_heavy_host_burn"] = bool(warn_heavy_host_burn)
+    if mirror_mode is not None:
+        updates["mirror_mode"] = bool(mirror_mode)
     if compact_threshold_pct is not None:
         updates["compact_threshold_pct"] = int(compact_threshold_pct)
     prefs = save_panel_prefs(updates)
