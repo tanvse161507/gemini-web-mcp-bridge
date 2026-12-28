@@ -64,6 +64,7 @@ from gemini2anti.transcript_reader import (
     _iter_tail_transcript_objects,
 )
 from gemini2anti import host_sync
+from gemini2anti import context_providers
 from gemini2anti.session_context import (
     SafeSessionReader,
     discover_session_workspaces,
@@ -1536,14 +1537,52 @@ async def app_bind_workspace(
     conversation_id: str,
     workspace_dir: str = "",
 ) -> mcp_types.CallToolResult:
-    """App-only: gắn hoặc xóa thư mục workspace riêng cho `conversation_id` (lưu trong panel_workspaces.json)."""
+    """App-only: gắn hoặc xóa thư mục workspace riêng cho `conversation_id` hoặc `'standalone'` (lưu trong panel_workspaces.json)."""
     cid_arg = (conversation_id or "").strip()
-    if not cid_arg or cid_arg.lower() in ("auto", "unpinned", "none", "off"):
+    is_standalone = cid_arg.lower() == "standalone"
+    if not cid_arg or (not is_standalone and cid_arg.lower() in ("auto", "unpinned", "none", "off")):
         err = "Cần cung cấp conversation_id hợp lệ để gắn workspace."
         return mcp_types.CallToolResult(
             content=[mcp_types.TextContent(type="text", text=err)],
             structured_content={"ok": False, "error": err},
             is_error=True,
+        )
+
+    ws_raw = (workspace_dir or "").strip()
+    if is_standalone:
+        if not ws_raw:
+            await async_save_session_workspaces("standalone", [])
+            empty_ctx = dict(_EMPTY_SESSION_CONTEXT)
+            return mcp_types.CallToolResult(
+                content=[mcp_types.TextContent(type="text", text="Đã xóa workspace riêng của chế độ độc lập.")],
+                structured_content={
+                    "ok": True,
+                    "conversation_id": "standalone",
+                    "cleared": True,
+                    "workspace_roots": [],
+                    "session_context": empty_ctx,
+                },
+            )
+        valid_dir = _canonical_valid_workspace_dir(ws_raw)
+        if valid_dir is None:
+            err = f"Đường dẫn workspace không hợp lệ hoặc bị từ chối bởi hộp cát bảo mật: '{ws_raw}'"
+            return mcp_types.CallToolResult(
+                content=[mcp_types.TextContent(type="text", text=err)],
+                structured_content={"ok": False, "error": err},
+                is_error=True,
+            )
+        saved = await async_save_session_workspaces("standalone", [str(valid_dir)])
+        std_ctx = dict(_EMPTY_SESSION_CONTEXT)
+        std_ctx["workspace_roots"] = list(saved)
+        return mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text=f"Đã gắn workspace độc lập: {valid_dir}")],
+            structured_content={
+                "ok": True,
+                "conversation_id": "standalone",
+                "cleared": False,
+                "workspace_roots": saved,
+                "session_context": std_ctx,
+            },
         )
 
     res_conv = await asyncio.to_thread(resolve_conversation_id_strict, cid_arg)
@@ -1556,7 +1595,6 @@ async def app_bind_workspace(
         )
 
     conv_id = res_conv["conversation_id"]
-    ws_raw = (workspace_dir or "").strip()
     if not ws_raw:
         await async_save_session_workspaces(conv_id, [])
         ws_roots = discover_session_workspaces(conv_id)
@@ -1593,6 +1631,97 @@ async def app_bind_workspace(
             "workspace_roots": session_context["workspace_roots"],
             "session_context": session_context,
         },
+    )
+
+
+@mcp.tool(name="app_context_catalog", meta=APP_ONLY_META)
+async def app_context_catalog(
+    category: str = "summary",
+    conversation_id: str = "",
+    sync_transcript: bool = True,
+    query: str = "",
+    path: str = ".",
+    root: str = "",
+    refresh_drive: bool = False,
+) -> mcp_types.CallToolResult:
+    """App-only: trả danh mục Add Context hợp nhất 6 chức năng (Files, Folder, Mentions, Actions, Browser, Drive)."""
+    prefs = load_panel_prefs()
+    cid_arg = (conversation_id or "").strip()
+    want_shared = bool(sync_transcript) and bool(cid_arg) and cid_arg.lower() not in (
+        "auto",
+        "unpinned",
+        "none",
+        "off",
+        "standalone",
+    )
+
+    conv_id = ""
+    scope_key = "standalone"
+    reader: Any = None
+    if want_shared:
+        res_conv = await asyncio.to_thread(resolve_conversation_id_strict, cid_arg)
+        if res_conv["status"] == "pinned" and res_conv["conversation_id"]:
+            conv_id = res_conv["conversation_id"]
+            scope_key = conv_id
+            saved_ws = await async_load_session_workspaces(conv_id)
+            ws_roots = await asyncio.to_thread(
+                discover_session_workspaces, conv_id, saved_ws or None
+            )
+            reader = SafeSessionReader(conv_id, workspace_roots=ws_roots)
+        else:
+            want_shared = False
+
+    if not want_shared:
+        std_ws = await async_load_session_workspaces("standalone")
+        reader = context_providers.StandaloneWorkspaceReader(workspace_roots=std_ws)
+
+    payload = await asyncio.to_thread(
+        context_providers.build_context_catalog,
+        category,
+        reader,
+        shared_mode=want_shared,
+        conversation_id=conv_id,
+        scope_key=scope_key,
+        prefs=prefs,
+        query=query,
+        path=path,
+        root=root,
+        refresh_drive=refresh_drive,
+    )
+    return mcp_types.CallToolResult(
+        content=[mcp_types.TextContent(type="text", text=f"Context catalog ({category})")],
+        structured_content=payload,
+    )
+
+
+@mcp.tool(name="app_stage_context_upload", meta=APP_ONLY_META)
+async def app_stage_context_upload(
+    filename: str,
+    content_base64: str,
+    mime_type: str = "",
+    conversation_id: str = "",
+    sync_transcript: bool = True,
+) -> mcp_types.CallToolResult:
+    """App-only: lưu tạm file người dùng chọn từ máy để đính kèm vào lượt gửi kế tiếp."""
+    cid_arg = (conversation_id or "").strip()
+    scope_key = (
+        cid_arg
+        if (sync_transcript and cid_arg and cid_arg.lower() not in ("auto", "unpinned", "none", "off", "standalone"))
+        else "standalone"
+    )
+    res = await asyncio.to_thread(
+        context_providers.stage_local_upload,
+        filename=filename,
+        content_base64=content_base64,
+        mime_type=mime_type,
+        scope_key=scope_key,
+    )
+    ok = bool(res.get("ok"))
+    txt = f"Đã tải lên {res.get('label', filename)}" if ok else str(res.get("error") or "Upload lỗi")
+    return mcp_types.CallToolResult(
+        content=[mcp_types.TextContent(type="text", text=txt)],
+        structured_content=res,
+        is_error=not ok,
     )
 
 
@@ -1745,54 +1874,21 @@ async def app_save_prefs(
 
 
 def _read_user_attachments(
-    reader: SafeSessionReader,
-    attachments: Optional[List[Dict[str, str]]],
+    reader: Any,
+    attachments: Optional[List[Dict[str, Any]]],
+    *,
+    shared_mode: bool = True,
+    scope_key: str = "standalone",
+    prefs: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, List[Dict[str, Any]]]:
-    if not attachments or not isinstance(attachments, list):
-        return "", []
-    blocks: List[str] = []
-    meta_list: List[Dict[str, Any]] = []
-    for item in attachments[:5]:
-        if not isinstance(item, dict):
-            continue
-        k = str(item.get("kind") or "").strip().lower()
-        target = str(item.get("target") or "").strip()
-        root = str(item.get("root") or "").strip()
-        if not target:
-            continue
-        if k == "artifact":
-            res = reader.read_artifact(target)
-        elif k == "file":
-            res = reader.read_file(target, root=root)
-        elif k == "step":
-            try:
-                res = reader.read_step(int(target))
-            except (TypeError, ValueError):
-                res = {"ok": False, "error": f"Invalid step index: {target}"}
-        else:
-            res = {"ok": False, "error": f"Unsupported attachment kind: {k}"}
-
-        ok = bool(res.get("ok"))
-        content = redact_secrets(str(res.get("content") or ""))
-        if len(content) > 6000:
-            content = content[:6000] + "\n...[đã rút gọn]"
-        summary = f"Attached {k}: {target}" if ok else f"Attach {k} {target} failed: {res.get('error')}"
-        meta_list.append(
-            {
-                "kind": k,
-                "target": target,
-                "root": root,
-                "ok": ok,
-                "summary": redact_secrets(summary),
-            }
-        )
-        if ok and content:
-            blocks.append(f"### Đính kèm ({k}: {target})\n{content}")
-        elif not ok:
-            blocks.append(f"### Đính kèm ({k}: {target})\n[Lỗi đọc: {res.get('error')}]")
-    if not blocks:
-        return "", meta_list
-    return "[TÀI LIỆU NGƯỜI DÙNG ĐÍNH KÈM (@)]\n" + "\n\n".join(blocks), meta_list
+    txt, _bins, meta_list = context_providers.resolve_attachments_bundle(
+        reader,
+        attachments,
+        shared_mode=shared_mode,
+        scope_key=scope_key,
+        prefs=prefs,
+    )
+    return txt, meta_list
 
 
 def _accepts_kwarg(fn: Any, kw: str) -> bool:
@@ -1859,6 +1955,7 @@ async def _call_bridge_chat_once(
     stream_progress_cb: Optional[Callable[[int, bool], None]] = None,
     stream_chunk_cb: Optional[Callable[[str, Optional[str]], None]] = None,
     fallback_message: Optional[str] = None,
+    files: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     if bridge.get_session_generation(session_id) != expected_generation:
         return {
@@ -1886,6 +1983,8 @@ async def _call_bridge_chat_once(
         kwargs["stream_chunk_cb"] = stream_chunk_cb
     if fallback_message is not None and _accepts_kwarg(bridge.chat, "fallback_message"):
         kwargs["fallback_message"] = fallback_message
+    if files and _accepts_kwarg(bridge.chat, "files"):
+        kwargs["files"] = files
     return await bridge.chat(**kwargs)
 
 
@@ -2075,7 +2174,7 @@ async def _execute_direct_chat_core(
     thinking_level: str = "",
     sync_transcript: bool = True,
     conversation_id: str = "",
-    attachments: Optional[List[Dict[str, str]]] = None,
+    attachments: Optional[List[Dict[str, Any]]] = None,
     client_ts: int = 0,
     progress_cb: Optional[Callable[[str], None]] = None,
     live_state_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
@@ -2156,6 +2255,7 @@ async def _execute_direct_chat_core(
     prompt_to_send = message
     reader: Optional[SafeSessionReader] = None
     attached_items: List[Dict[str, Any]] = []
+    binary_files: List[str] = []
 
     completed_thoughts: List[str] = []
     live_box: Dict[str, Any] = {
@@ -2212,10 +2312,16 @@ async def _execute_direct_chat_core(
         is_initial = False if use_compact_rollover_delta else (will_reset_remote or (prev_step is None))
         shared_digest_txt = await asyncio.to_thread(format_shared_digest_block, conv_key)
 
-        def _prep_session_context() -> Tuple[SafeSessionReader, str, List[Dict[str, Any]], Dict[str, Any]]:
+        def _prep_session_context() -> Tuple[SafeSessionReader, str, List[str], List[Dict[str, Any]], Dict[str, Any]]:
             ws_roots = discover_session_workspaces(conv_key, explicit_dirs=saved_ws or None)
             r = SafeSessionReader(conv_key, workspace_roots=ws_roots)
-            att_txt, att_items = _read_user_attachments(r, attachments)
+            att_txt, att_bins, att_items = context_providers.resolve_attachments_bundle(
+                r,
+                attachments,
+                shared_mode=True,
+                scope_key=conv_key,
+                prefs=prefs,
+            )
             sn = build_session_snapshot(
                 conv_key,
                 workspace_roots=ws_roots,
@@ -2225,9 +2331,9 @@ async def _execute_direct_chat_core(
                 shared_digest_block=shared_digest_txt if (is_initial or use_compact_rollover_delta) else "",
                 include_readonly_appendix=use_compact_rollover_delta,
             )
-            return r, att_txt, att_items, sn
+            return r, att_txt, att_bins, att_items, sn
 
-        reader, attach_text, attached_items, snap = await asyncio.to_thread(_prep_session_context)
+        reader, attach_text, binary_files, attached_items, snap = await asyncio.to_thread(_prep_session_context)
         snap_meta = snap.get("meta") or {}
         latest_step = snap_meta.get("latest_step_index")
         synced_turns = int(snap_meta.get("synced_turns") or 0)
@@ -2241,10 +2347,32 @@ async def _execute_direct_chat_core(
             parts.append(attach_text)
         parts.append(f"Câu hỏi / yêu cầu hiện tại của người dùng:\n{message}")
         prompt_to_send = "\n\n".join(parts)
-    elif rehydrated_panel_block:
-        prompt_to_send = (
-            f"{rehydrated_panel_block}\n\nCâu hỏi / yêu cầu hiện tại của người dùng:\n{message}"
-        )
+    else:
+        attach_text = ""
+        if attachments:
+            std_ws = await async_load_session_workspaces("standalone")
+
+            def _prep_standalone_attachments() -> Tuple[str, List[str], List[Dict[str, Any]]]:
+                std_reader = context_providers.StandaloneWorkspaceReader(workspace_roots=std_ws)
+                return context_providers.resolve_attachments_bundle(
+                    std_reader,
+                    attachments,
+                    shared_mode=False,
+                    scope_key="standalone",
+                    prefs=prefs,
+                )
+
+            attach_text, binary_files, attached_items = await asyncio.to_thread(
+                _prep_standalone_attachments
+            )
+        std_parts: List[str] = []
+        if rehydrated_panel_block:
+            std_parts.append(rehydrated_panel_block)
+        if attach_text:
+            std_parts.append(attach_text)
+        if std_parts:
+            std_parts.append(f"Câu hỏi / yêu cầu hiện tại của người dùng:\n{message}")
+            prompt_to_send = "\n\n".join(std_parts)
 
     if cancel_event is not None and cancel_event.is_set():
         return _cancelled_result()
@@ -2328,6 +2456,7 @@ async def _execute_direct_chat_core(
             async def _send_panel(p: str) -> Dict[str, Any]:
                 _begin_round()
                 use_fallback = fallback_final_prompt if round_counter["n"] == 1 else None
+                round_files = binary_files if (round_counter["n"] == 1 and binary_files) else None
                 try:
                     round_res = await _call_bridge_chat(
                         message=p,
@@ -2340,6 +2469,7 @@ async def _execute_direct_chat_core(
                         stream_chunk_cb=_on_stream_chunk,
                         fallback_message=use_fallback,
                         on_retry=_on_net_retry,
+                        files=round_files,
                     )
                 finally:
                     _finish_round_state()
@@ -2366,6 +2496,7 @@ async def _execute_direct_chat_core(
                     stream_chunk_cb=_on_stream_chunk,
                     fallback_message=fallback_final_prompt,
                     on_retry=_on_net_retry,
+                    files=binary_files if binary_files else None,
                 )
             finally:
                 _finish_round_state()
@@ -2489,7 +2620,7 @@ async def app_direct_chat(
     thinking_level: str = "",
     sync_transcript: bool = True,
     conversation_id: str = "",
-    attachments: Optional[List[Dict[str, str]]] = None,
+    attachments: Optional[List[Dict[str, Any]]] = None,
     client_ts: int = 0,
 ) -> mcp_types.CallToolResult:
     """App-only: gửi tin nhắn trực tiếp từ Panel tới Gemini Web, chỉ đọc đúng ngữ cảnh của `conversation_id` được ghim."""

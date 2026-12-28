@@ -1368,6 +1368,7 @@ class EphemeralChatHandle:
         cancel_event: Optional[asyncio.Event] = None,
         stream_progress_cb: Optional[Callable[[int, bool], None]] = None,
         stream_chunk_cb: Optional[Callable[[str, Optional[str]], None]] = None,
+        files: Optional[List[Any]] = None,
     ) -> Dict[str, Any]:
         if extended_thinking is None:
             extended_thinking = get_default_extended_thinking()
@@ -1375,10 +1376,13 @@ class EphemeralChatHandle:
         fallback_from: Optional[str] = None
         async with self.lock:
             if self._bridge is None:
-                response = await self.chat_session.send_message(
-                    prompt=prompt,
-                    extended_thinking=extended_thinking,
-                )
+                direct_kwargs: Dict[str, Any] = {
+                    "prompt": prompt,
+                    "extended_thinking": extended_thinking,
+                }
+                if files:
+                    direct_kwargs["files"] = files
+                response = await self.chat_session.send_message(**direct_kwargs)
             else:
                 req_model = self._requested_model
                 is_specific = _is_specific_model(req_model)
@@ -1391,15 +1395,19 @@ class EphemeralChatHandle:
                     allowed = True
 
                 def _make_factories(sess_obj: Any):
+                    call_kwargs: Dict[str, Any] = {
+                        "prompt": prompt,
+                        "extended_thinking": extended_thinking,
+                    }
+                    if files:
+                        call_kwargs["files"] = files
                     stream_fn = getattr(sess_obj, "send_message_stream", None)
                     s_factory = (
-                        (lambda: stream_fn(prompt=prompt, extended_thinking=extended_thinking))
+                        (lambda: stream_fn(**call_kwargs))
                         if callable(stream_fn)
                         else None
                     )
-                    c_factory = lambda: sess_obj.send_message(
-                        prompt=prompt, extended_thinking=extended_thinking
-                    )
+                    c_factory = lambda: sess_obj.send_message(**call_kwargs)
                     return s_factory, c_factory
 
                 if is_specific and not allowed:
@@ -2949,6 +2957,7 @@ class GeminiWebBridge:
         stream_progress_cb: Optional[Callable[[int, bool], None]] = None,
         stream_chunk_cb: Optional[Callable[[str, Optional[str]], None]] = None,
         fallback_message: Optional[str] = None,
+        files: Optional[List[Any]] = None,
     ) -> Dict[str, Any]:
         """
         Gửi tin nhắn trong phiên hội thoại nhiều lượt với Circuit Breaker, TTFT streaming timeout
@@ -2970,15 +2979,19 @@ class GeminiWebBridge:
 
         def _make_session_factories(sess_obj: Any, msg_text: Optional[str] = None):
             use_text = message if msg_text is None else msg_text
+            call_kwargs: Dict[str, Any] = {
+                "prompt": use_text,
+                "extended_thinking": extended_thinking,
+            }
+            if files:
+                call_kwargs["files"] = files
             s_fn = getattr(sess_obj, "send_message_stream", None)
             sf = (
-                (lambda: s_fn(prompt=use_text, extended_thinking=extended_thinking))
+                (lambda: s_fn(**call_kwargs))
                 if callable(s_fn)
                 else None
             )
-            cf = lambda: sess_obj.send_message(
-                prompt=use_text, extended_thinking=extended_thinking
-            )
+            cf = lambda: sess_obj.send_message(**call_kwargs)
             return sf, cf
 
         session_lock = self.get_session_lock(session_id)

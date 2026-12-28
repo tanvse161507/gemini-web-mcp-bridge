@@ -177,6 +177,19 @@ class TestUiBundle(unittest.TestCase):
             "lastPillRiskKey",
             "Preflight:",
             "recovering",
+            # Unified 6-item Add Context hooks
+            "app_context_catalog",
+            "app_stage_context_upload",
+            "ctxLocalFileInput",
+            "Add Context",
+            "Files",
+            "Folder",
+            "Mentions",
+            "Actions",
+            "Browser",
+            "Drive",
+            "Log in",
+            "btnToggleCtxMode",
         ):
             with self.subTest(hook=hook):
                 self.assertIn(hook, self.html)

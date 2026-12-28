@@ -1083,15 +1083,15 @@
       position: absolute;
       bottom: calc(100% + 6px);
       left: 10px;
-      right: 10px;
-      max-height: 230px;
+      width: min(330px, calc(100% - 20px));
+      max-height: 360px;
       overflow-y: auto;
       background: var(--bg-float);
       border: 1px solid var(--border-strong);
       border-radius: var(--radius-md);
-      box-shadow: 0 8px 26px rgba(0, 0, 0, 0.32);
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.42);
       padding: 6px;
-      z-index: 55;
+      z-index: 65;
       display: none;
       flex-direction: column;
       gap: 3px;
@@ -1101,10 +1101,174 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 3px 6px;
+      gap: 6px;
+      padding: 4px 6px 5px;
+      font-size: 11.5px;
+      font-weight: 650;
+      color: var(--fg-muted);
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 2px;
+    }
+    .ctx-mode-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 1px 7px;
+      border-radius: 999px;
+      border: 1px solid var(--accent-border);
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-size: 10px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .ctx-mode-pill.isolated {
+      border-color: rgba(245, 158, 11, 0.45);
+      background: var(--warn-soft);
+      color: var(--warn);
+    }
+    .ctx-menu-list {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .ctx-menu-row {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      width: 100%;
+      padding: 7px 9px;
+      border-radius: var(--radius-sm);
+      border: none;
+      background: transparent;
+      color: var(--fg);
+      font-size: 12.5px;
+      font-weight: 500;
+      text-align: left;
+      cursor: pointer;
+      transition: background 0.12s ease;
+    }
+    .ctx-menu-row:hover { background: var(--bg-hover); }
+    .ctx-menu-icon {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 18px;
+      height: 18px;
+      color: var(--fg-muted);
+      flex-shrink: 0;
+    }
+    .ctx-menu-label {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .ctx-menu-meta {
+      font-size: 10.5px;
+      color: var(--fg-dim);
+      flex-shrink: 0;
+    }
+    .ctx-drive-badge {
       font-size: 11px;
       font-weight: 600;
+      color: #f59e0b;
+      flex-shrink: 0;
+    }
+    .ctx-drive-badge.connected {
+      color: var(--ok);
+    }
+    .ctx-sub-head {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 4px 5px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 3px;
+    }
+    .ctx-back-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      padding: 2px 6px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--bg-surface);
       color: var(--fg-muted);
+      font-size: 11px;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .ctx-back-btn:hover { color: var(--fg); background: var(--bg-hover); }
+    .ctx-sub-title {
+      flex: 1;
+      font-size: 12px;
+      font-weight: 650;
+      color: var(--fg);
+    }
+    .ctx-search-input {
+      width: 100%;
+      height: 28px;
+      padding: 0 8px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--bg);
+      font-size: 11.5px;
+      outline: none;
+    }
+    .ctx-search-input:focus { border-color: var(--accent-border); }
+    .ctx-inline-bar {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 2px;
+      flex-wrap: wrap;
+    }
+    .ctx-action-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 26px;
+      padding: 0 8px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background: var(--bg-elevated);
+      color: var(--fg);
+      font-size: 11px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .ctx-action-btn:hover { border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent); }
+    .ctx-action-btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .ctx-action-btn.warn {
+      background: var(--warn-soft);
+      border-color: rgba(245, 158, 11, 0.5);
+      color: var(--warn);
+    }
+    .ctx-form-box {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      padding: 4px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+    }
+    .ctx-transport-badge {
+      font-size: 9.5px;
+      font-weight: 700;
+      padding: 1px 4px;
+      border-radius: 3px;
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      color: var(--accent);
+      flex-shrink: 0;
     }
     .at-item {
       display: flex;
@@ -1132,9 +1296,18 @@
     }
     .at-item-label {
       flex: 1;
+      min-width: 0;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
+    }
+    .at-item-desc {
+      font-size: 10.5px;
+      color: var(--fg-dim);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 100%;
     }
 
     /* Quota inside Popover */
@@ -2122,14 +2295,15 @@
     <main id="chatList" class="chat-scroll"></main>
 
     <footer class="composer-dock">
-      <div id="atPickerPopover" class="at-picker"></div>
+      <div id="atPickerPopover" class="at-picker" aria-label="Add Context"></div>
+      <input type="file" id="ctxLocalFileInput" multiple style="display:none" />
       <div class="composer-box">
         <div id="composerAttachments" class="composer-attachments"></div>
-        <textarea id="promptInput" rows="2" placeholder="Hỏi Gemini Web về phiên hiện tại (@ để đính kèm file/artifact/step, Enter gửi)..."></textarea>
+        <textarea id="promptInput" rows="2" placeholder="Hỏi Gemini Web (@ Mentions, / Actions, Enter gửi)..."></textarea>
         <div class="composer-toolbar">
           <select id="composerModelSelect" class="toolbar-select" title="Chọn Model Gemini Web"></select>
           <select id="composerEffortSelect" class="toolbar-select" title="Cấp độ tư duy"></select>
-          <button type="button" id="btnAttachContext" class="toolbar-icon-btn" title="Đính kèm ngữ cảnh (@)">@ Ngữ cảnh</button>
+          <button type="button" id="btnAttachContext" class="toolbar-icon-btn" title="Add Context (Files, Folder, Mentions, Actions, Browser, Drive)">+ Ngữ cảnh</button>
           <button type="button" id="btnResetChat" class="toolbar-icon-btn" title="Xóa đoạn chat đang mở khỏi lịch sử"></button>
           <span class="toolbar-spacer"></span>
           <button type="button" id="btnSendAgent" class="toolbar-icon-btn" title="Giao cho Agent Antigravity thực hiện"></button>

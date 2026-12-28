@@ -32,6 +32,12 @@ const ICON_UNDO = `<svg width="11.5" height="11.5" viewBox="0 0 24 24" fill="non
 const ICON_EDIT = `<svg width="11.5" height="11.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>`;
 const ICON_PLUS = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>`;
 const ICON_HISTORY = `<svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v5h5"/><path d="M3.05 13A9 9 0 1 0 6 5.3L3 8"/><path d="M12 7v5l4 2"/></svg>`;
+const ICON_CLIP = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>`;
+const ICON_AT = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-3.92 7.94"/></svg>`;
+const ICON_SLASH_BOX = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><line x1="8" y1="16" x2="16" y2="8"/></svg>`;
+const ICON_BROWSER = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.5"/><line x1="12" y1="8.5" x2="20.5" y2="8.5"/><line x1="9" y1="13.8" x2="4.8" y2="6.6"/><line x1="15" y1="13.8" x2="10.8" y2="20.9"/></svg>`;
+const ICON_DRIVE = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="9 3 15 3 22 15 16 15"/><polygon points="2 15 9 3 12 8.2 5 20.2"/><polygon points="5 20.2 8.5 14.2 22 14.2 18.5 20.2"/></svg>`;
+const ICON_BACK = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>`;
 
 const MODELS = [
   { id: "auto", name: "Tự động", short: "Tự động", locked: false },
@@ -309,6 +315,14 @@ const state = {
   atPickerOpen: false,
   atFilter: "",
   atReplaceStart: -1,
+  ctxView: "menu",
+  ctxLoading: false,
+  ctxError: "",
+  ctxItems: [],
+  ctxCounts: {},
+  ctxWorkspaceRoots: [],
+  ctxDriveStatus: { installed: true, connected: false, auth_required: true, badge: "Log in", status: "unknown", message: "" },
+  ctxUploadAcceptMode: "file",
   cachedFiles: [],
   cachedFilesCid: "",
   restoredRefreshCid: "",
@@ -3592,6 +3606,12 @@ async function sendDirectChat(overridePayload = null) {
     kind: a.kind,
     target: a.target,
     root: a.root || "",
+    label: a.label || a.target,
+    subkind: a.subkind || "",
+    title: a.title || "",
+    excerpt: a.excerpt || "",
+    mime_type: a.mime_type || "",
+    transport: a.transport || "text",
   }));
 
   const userTs = Date.now();
@@ -3631,7 +3651,7 @@ async function sendDirectChat(overridePayload = null) {
     thinking_level: state.prefs.thinking_level,
     sync_transcript: effectiveSync,
     conversation_id: effectiveSync ? state.pinnedConversationId || "" : "",
-    attachments: effectiveSync ? attachmentsPayload : [],
+    attachments: attachmentsPayload,
     request_id: requestId,
     client_ts: userTs,
   };
@@ -4198,6 +4218,106 @@ async function ensureAtPickerFiles() {
   } catch {}
 }
 
+async function loadContextCatalog(category = "summary", { query = "", refreshDrive = false } = {}) {
+  const cat = String(category || "summary").toLowerCase();
+  state.ctxLoading = true;
+  state.ctxError = "";
+  if (state.atPickerOpen) renderAtPicker();
+  try {
+    const res = await callTool(
+      "app_context_catalog",
+      {
+        category: cat,
+        conversation_id: state.syncTranscript ? state.pinnedConversationId || "" : "",
+        sync_transcript: Boolean(state.syncTranscript),
+        query: String(query || ""),
+        path: ".",
+        root: "",
+        refresh_drive: Boolean(refreshDrive),
+      },
+      25000
+    );
+    const payload = parseStructured(res);
+    if (!payload?.ok) {
+      state.ctxError = payload?.error || "Không thể nạp danh mục ngữ cảnh";
+      return payload;
+    }
+    if (payload.drive_status && typeof payload.drive_status === "object") {
+      state.ctxDriveStatus = payload.drive_status;
+    }
+    if (Array.isArray(payload.workspace_roots)) {
+      state.ctxWorkspaceRoots = payload.workspace_roots;
+    }
+    if (payload.counts && typeof payload.counts === "object") {
+      state.ctxCounts = payload.counts;
+    }
+    if (cat !== "summary") {
+      state.ctxItems = Array.isArray(payload.items) ? payload.items : [];
+      if (payload.drive_error) state.ctxError = String(payload.drive_error);
+      if (cat === "files") {
+        state.cachedFiles = state.ctxItems.filter((it) => it.kind === "file");
+        state.cachedFilesCid = state.syncTranscript ? state.pinnedConversationId || "" : "standalone";
+      }
+    }
+    return payload;
+  } catch (err) {
+    state.ctxError = err?.message || String(err);
+    return null;
+  } finally {
+    state.ctxLoading = false;
+    if (state.atPickerOpen) renderAtPicker();
+  }
+}
+
+async function handleLocalContextFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  for (const file of files) {
+    if (file.size > 12 * 1024 * 1024) {
+      showToast(`File ${file.name} vượt quá 12 MB`, true);
+      continue;
+    }
+    try {
+      const b64 = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ""));
+        reader.onerror = () => reject(reader.error || new Error("Không đọc được file"));
+        reader.readAsDataURL(file);
+      });
+      const res = await callTool(
+        "app_stage_context_upload",
+        {
+          filename: file.name,
+          content_base64: b64,
+          mime_type: file.type || "",
+          conversation_id: state.syncTranscript ? state.pinnedConversationId || "" : "",
+          sync_transcript: Boolean(state.syncTranscript),
+        },
+        45000
+      );
+      const payload = parseStructured(res);
+      if (!payload?.ok || !payload.upload_id) {
+        showToast(payload?.error || `Tải lên ${file.name} thất bại`, true);
+        continue;
+      }
+      addPendingAttachment({
+        kind: "local_upload",
+        target: payload.upload_id,
+        root: "",
+        label: payload.label || file.name,
+        mime_type: payload.mime_type || file.type || "",
+        transport: payload.transport || (payload.binary ? "files" : "text"),
+        size: payload.size_bytes || file.size,
+      });
+      showToast(`Đã đính kèm ${payload.label || file.name}`);
+    } catch (err) {
+      showToast(`Lỗi tải file: ${err?.message || err}`, true);
+    }
+  }
+  state.atPickerOpen = false;
+  renderAtPicker();
+}
+
 function addPendingAttachment(item) {
   if (!item || !item.kind || !item.target) return;
   const exists = state.pendingAttachments.some(
@@ -4207,8 +4327,8 @@ function addPendingAttachment(item) {
     showToast("Tài liệu này đã được đính kèm");
     return;
   }
-  if (state.pendingAttachments.length >= 5) {
-    showToast("Tối đa 5 mục đính kèm mỗi lượt", true);
+  if (state.pendingAttachments.length >= 8) {
+    showToast("Tối đa 8 mục đính kèm mỗi lượt", true);
     return;
   }
   state.pendingAttachments.push({
@@ -4216,6 +4336,12 @@ function addPendingAttachment(item) {
     target: item.target,
     root: item.root || "",
     label: item.label || item.target,
+    subkind: item.subkind || "",
+    title: item.title || "",
+    excerpt: item.excerpt || "",
+    mime_type: item.mime_type || "",
+    transport: item.transport || (item.binary ? "files" : "text"),
+    size: Number(item.size || 0) || undefined,
   });
   renderComposerAttachments();
 }
@@ -4851,6 +4977,16 @@ function renderChatList() {
   }
 }
 
+function attachmentIcon(kind) {
+  if (kind === "folder") return ICON_FOLDER;
+  if (kind === "action") return ICON_SLASH_BOX;
+  if (kind === "browser") return ICON_BROWSER;
+  if (kind === "drive") return ICON_DRIVE;
+  if (kind === "mcp" || kind === "conversation") return ICON_AT;
+  if (kind === "step" || kind === "task") return ICON_TERMINAL;
+  return ICON_FILE;
+}
+
 function renderComposerAttachments() {
   const row = el("composerAttachments");
   if (!row) return;
@@ -4864,8 +5000,9 @@ function renderComposerAttachments() {
     .map(
       (a, idx) => `
       <span class="attach-chip" title="${escapeHtml(a.target)}">
-        ${ICON_FILE}
-        <span>@${escapeHtml(a.kind)}:${escapeHtml(a.label || a.target)}</span>
+        ${attachmentIcon(a.kind)}
+        <span>${escapeHtml(a.kind)}:${escapeHtml(a.label || a.target)}</span>
+        ${a.transport === "files" ? `<span class="ctx-transport-badge">FILE</span>` : ""}
         <button type="button" class="attach-chip-remove" data-rm-attach="${idx}" title="Gỡ">${ICON_CLOSE}</button>
       </span>
     `
@@ -4914,96 +5051,423 @@ function renderComposerToolbar() {
 
   const btnAt = el("btnAttachContext");
   if (btnAt) {
-    btnAt.disabled = !state.syncTranscript || !state.pinnedConversationId;
+    btnAt.disabled = false;
+    btnAt.innerHTML = `${ICON_PLUS}<span>Ngữ cảnh</span>`;
   }
+}
+
+async function toggleContextSharedMode(reloadCat = "summary") {
+  state.syncTranscript = !state.syncTranscript;
+  await saveViewPin();
+  await savePrefs({ sync_transcript: state.syncTranscript }, false);
+  await selectTabConversation(
+    state.syncTranscript ? state.pinnedConversationId || "" : "",
+    state.pinSource || "manual",
+    true
+  );
+  showToast(
+    state.syncTranscript
+      ? "Đã bật dùng chung ngữ cảnh Antigravity"
+      : "Đã chuyển sang chế độ Tách riêng (Độc lập)"
+  );
+  state.ctxCounts = {};
+  state.ctxItems = [];
+  await loadContextCatalog(reloadCat);
+}
+
+function closeContextPicker() {
+  state.atPickerOpen = false;
+  state.atFilter = "";
+  state.atReplaceStart = -1;
+  state.ctxView = "menu";
+  renderAtPicker();
+}
+
+function _applyPickedReplaceIfNeeded() {
+  if (state.atReplaceStart >= 0) {
+    const input = el("promptInput");
+    if (input) {
+      const val = input.value;
+      const end = input.selectionStart ?? val.length;
+      input.value = val.slice(0, state.atReplaceStart) + val.slice(end);
+      autoGrow(input);
+    }
+  }
+  closeContextPicker();
 }
 
 function renderAtPicker() {
   const pop = el("atPickerPopover");
   if (!pop) return;
-  if (!state.atPickerOpen || !state.syncTranscript || !state.pinnedConversationId) {
+  if (!state.atPickerOpen) {
     pop.className = "at-picker";
     pop.innerHTML = "";
     return;
   }
 
-  const items = [];
-  for (const a of state.sessionContext?.artifacts || []) {
-    items.push({ kind: "artifact", target: a.name, root: "", label: a.name });
-  }
-  for (const f of state.cachedFiles || []) {
-    const label =
-      (state.sessionContext?.workspace_roots?.length || 0) > 1
-        ? `${f.root}/${f.rel_path}`
-        : f.rel_path;
-    items.push({ kind: "file", target: f.rel_path, root: f.root || "", label });
-  }
-  for (const s of (state.sessionContext?.recent_steps || []).slice().reverse()) {
-    const tools = (s.tool_names || []).slice(0, 2).join(", ");
-    items.push({
-      kind: "step",
-      target: String(s.step_index),
-      root: "",
-      label: `Step #${s.step_index}${tools ? ` (${tools})` : ""}`,
-    });
-  }
-
-  const q = state.atFilter.trim().toLowerCase();
-  const filtered = q
-    ? items.filter(
-        (it) =>
-          it.label.toLowerCase().includes(q) ||
-          it.kind.toLowerCase().includes(q)
-      )
-    : items;
+  const shared = Boolean(state.syncTranscript && state.pinnedConversationId);
+  const modePillHtml = `<button type="button" id="btnToggleCtxMode" class="ctx-mode-pill ${shared ? "" : "isolated"}" title="Chuyển giữa dùng chung dữ liệu Antigravity và tách riêng độc lập">${shared ? "Dùng chung AGY" : "Tách riêng"}</button>`;
+  const driveSt = state.ctxDriveStatus || {};
+  const driveConnected = Boolean(driveSt.connected);
+  const driveBadgeHtml = `<span class="ctx-drive-badge ${driveConnected ? "connected" : ""}">${escapeHtml(driveConnected ? "Connected" : "Log in")}</span>`;
 
   pop.className = "at-picker open";
-  pop.innerHTML = `
-    <div class="at-picker-head">
-      <span>Đính kèm ngữ cảnh phiên ${q ? `(lọc: "${escapeHtml(q)}")` : ""}</span>
-      <button type="button" id="btnCloseAtPicker" class="attach-chip-remove">${ICON_CLOSE}</button>
-    </div>
-    ${
-      filtered.length
-        ? filtered
-            .slice(0, 20)
-            .map(
-              (it, idx) => `
+
+  if (!state.ctxView || state.ctxView === "menu") {
+    const c = state.ctxCounts || {};
+    pop.innerHTML = `
+      <div class="at-picker-head">
+        <span>Add Context</span>
+        <span style="display:inline-flex;align-items:center;gap:5px">
+          ${modePillHtml}
+          <button type="button" id="btnCloseAtPicker" class="attach-chip-remove" title="Đóng">${ICON_CLOSE}</button>
+        </span>
+      </div>
+      <div class="ctx-menu-list">
+        <button type="button" class="ctx-menu-row" data-ctx-open="files">
+          <span class="ctx-menu-icon">${ICON_CLIP}</span>
+          <span class="ctx-menu-label">Files</span>
+          ${typeof c.files === "number" ? `<span class="ctx-menu-meta">${c.files}</span>` : ""}
+        </button>
+        <button type="button" class="ctx-menu-row" data-ctx-open="folder">
+          <span class="ctx-menu-icon">${ICON_FOLDER}</span>
+          <span class="ctx-menu-label">Folder</span>
+          ${typeof c.folder === "number" ? `<span class="ctx-menu-meta">${c.folder}</span>` : ""}
+        </button>
+        <button type="button" class="ctx-menu-row" data-ctx-open="mentions">
+          <span class="ctx-menu-icon">${ICON_AT}</span>
+          <span class="ctx-menu-label">Mentions</span>
+          ${typeof c.mentions === "number" ? `<span class="ctx-menu-meta">${c.mentions}</span>` : ""}
+        </button>
+        <button type="button" class="ctx-menu-row" data-ctx-open="actions">
+          <span class="ctx-menu-icon">${ICON_SLASH_BOX}</span>
+          <span class="ctx-menu-label">Actions</span>
+          ${typeof c.actions === "number" ? `<span class="ctx-menu-meta">${c.actions}</span>` : ""}
+        </button>
+        <button type="button" class="ctx-menu-row" data-ctx-open="browser">
+          <span class="ctx-menu-icon">${ICON_BROWSER}</span>
+          <span class="ctx-menu-label">Browser</span>
+          ${typeof c.browser === "number" && c.browser > 0 ? `<span class="ctx-menu-meta">${c.browser}</span>` : ""}
+        </button>
+        <button type="button" class="ctx-menu-row" data-ctx-open="drive">
+          <span class="ctx-menu-icon">${ICON_DRIVE}</span>
+          <span class="ctx-menu-label">Drive</span>
+          ${driveBadgeHtml}
+        </button>
+      </div>
+    `;
+    const btnClose = el("btnCloseAtPicker");
+    if (btnClose) btnClose.onclick = () => closeContextPicker();
+    const btnMode = el("btnToggleCtxMode");
+    if (btnMode) {
+      btnMode.onclick = () => toggleContextSharedMode("summary");
+    }
+    pop.querySelectorAll("[data-ctx-open]").forEach((btn) => {
+      btn.onclick = () => {
+        const cat = btn.dataset.ctxOpen;
+        state.ctxView = cat;
+        state.atFilter = "";
+        state.ctxItems = [];
+        state.ctxError = "";
+        renderAtPicker();
+        loadContextCatalog(cat);
+      };
+    });
+    return;
+  }
+
+  const view = state.ctxView;
+  const viewTitles = {
+    files: "Files",
+    folder: "Folder",
+    mentions: "Mentions (@)",
+    actions: "Actions (/)",
+    browser: "Browser",
+    drive: "Google Drive",
+  };
+  const q = state.atFilter.trim().toLowerCase();
+  const baseItems = Array.isArray(state.ctxItems) ? state.ctxItems : [];
+  const filtered = q
+    ? baseItems.filter((it) =>
+        `${it.kind || ""} ${it.label || ""} ${it.target || ""} ${it.description || ""}`
+          .toLowerCase()
+          .includes(q)
+      )
+    : baseItems;
+
+  let extraTopHtml = "";
+  if (view === "files") {
+    extraTopHtml = `
+      <div class="ctx-inline-bar">
+        <button type="button" id="btnCtxPickLocalFile" class="ctx-action-btn primary">${ICON_PLUS}<span>Chọn file từ máy</span></button>
+        <input type="text" id="ctxFilterInput" class="ctx-search-input" style="flex:1" placeholder="Lọc file..." value="${escapeHtml(state.atFilter)}" />
+      </div>
+    `;
+  } else if (view === "folder") {
+    extraTopHtml = `
+      <div class="ctx-form-box">
+        <div class="ctx-inline-bar" style="padding:0">
+          <input type="text" id="ctxFolderPathInput" class="ctx-search-input" style="flex:1" placeholder="Gắn thư mục (vd D:\\MyProject)..." />
+          <button type="button" id="btnCtxBindFolder" class="ctx-action-btn primary">Gắn</button>
+        </div>
+        <input type="text" id="ctxFilterInput" class="ctx-search-input" placeholder="Lọc thư mục đang gắn..." value="${escapeHtml(state.atFilter)}" />
+      </div>
+    `;
+  } else if (view === "mentions" || view === "actions") {
+    extraTopHtml = `<input type="text" id="ctxFilterInput" class="ctx-search-input" placeholder="${view === "actions" ? "Lọc slash / skill / workflow..." : "Lọc @artifact, @file, @step, @mcp..."}" value="${escapeHtml(state.atFilter)}" />`;
+  } else if (view === "browser") {
+    extraTopHtml = `
+      <div class="ctx-form-box">
+        <input type="text" id="ctxBrowserUrlInput" class="ctx-search-input" placeholder="https://example.com/..." />
+        <input type="text" id="ctxBrowserTitleInput" class="ctx-search-input" placeholder="Tiêu đề / ghi chú ngắn (tùy chọn)" />
+        <div class="ctx-inline-bar" style="padding:0">
+          <button type="button" id="btnCtxAddBrowserUrl" class="ctx-action-btn primary">Đính kèm URL</button>
+          <button type="button" id="btnCtxPickBrowserImg" class="ctx-action-btn">Chọn ảnh</button>
+          ${state.hostCaps?.message ? `<button type="button" id="btnCtxAskBrowserAgent" class="ctx-action-btn">Nhờ AGY /browser</button>` : ""}
+        </div>
+      </div>
+    `;
+  } else if (view === "drive") {
+    if (!driveConnected) {
+      extraTopHtml = `
+        <div class="ctx-form-box">
+          <div class="ambiguity-desc" style="margin:0">${escapeHtml(driveSt.message || "Google Drive chưa đăng nhập trong Antigravity. Mở Plugins Manager → Google Drive → Sign in để dùng chung.")}</div>
+          <div class="ctx-inline-bar" style="padding:0">
+            <button type="button" id="btnCtxRefreshDrive" class="ctx-action-btn warn">${ICON_REFRESH}<span>Kiểm tra lại</span></button>
+            ${state.hostCaps?.message ? `<button type="button" id="btnCtxOpenDriveLogin" class="ctx-action-btn">Mở đăng nhập ở chat chính</button>` : ""}
+          </div>
+          <div class="ctx-inline-bar" style="padding:0">
+            <input type="text" id="ctxDriveLinkInput" class="ctx-search-input" style="flex:1" placeholder="Hoặc dán link Google Drive..." />
+            <button type="button" id="btnCtxAddDriveLink" class="ctx-action-btn">Đính kèm</button>
+          </div>
+        </div>
+      `;
+    } else {
+      extraTopHtml = `
+        <div class="ctx-inline-bar">
+          <input type="text" id="ctxFilterInput" class="ctx-search-input" style="flex:1" placeholder="Tìm file trên Google Drive..." value="${escapeHtml(state.atFilter)}" />
+          <button type="button" id="btnCtxSearchDrive" class="ctx-action-btn primary">Tìm</button>
+          <button type="button" id="btnCtxRefreshDrive" class="ctx-action-btn" title="Làm mới">${ICON_REFRESH}</button>
+        </div>
+      `;
+    }
+  }
+
+  const listHtml = state.ctxLoading
+    ? `<div class="ambiguity-desc" style="padding:8px">Đang tải danh sách...</div>`
+    : filtered.length
+      ? filtered
+          .slice(0, 35)
+          .map(
+            (it, idx) => `
           <button type="button" class="at-item" data-at-idx="${idx}">
-            <span class="at-item-kind">${escapeHtml(it.kind)}</span>
-            <span class="at-item-label">${escapeHtml(it.label)}</span>
+            <span class="at-item-kind">${escapeHtml(it.subkind || it.kind)}</span>
+            <span style="flex:1;min-width:0;display:flex;flex-direction:column">
+              <span class="at-item-label">${escapeHtml(it.label || it.target)}</span>
+              ${it.description ? `<span class="at-item-desc">${escapeHtml(it.description)}</span>` : ""}
+            </span>
+            ${it.transport === "files" ? `<span class="ctx-transport-badge">FILE</span>` : ""}
+            ${it.mode_label ? `<span class="ctx-menu-meta">${escapeHtml(it.mode_label)}</span>` : ""}
           </button>
         `
-            )
-            .join("")
-        : `<div class="ambiguity-desc" style="padding:6px">Không có mục khớp. Mở Context Inspector để duyệt sâu hơn.</div>`
-    }
+          )
+          .join("")
+      : view === "drive" && !driveConnected
+        ? ""
+        : `<div class="ambiguity-desc" style="padding:6px">Không có mục phù hợp${shared ? "" : " ở chế độ Tách riêng"}.</div>`;
+
+  pop.innerHTML = `
+    <div class="ctx-sub-head">
+      <button type="button" id="btnCtxBackMenu" class="ctx-back-btn">${ICON_BACK}<span>Menu</span></button>
+      <span class="ctx-sub-title">${escapeHtml(viewTitles[view] || view)}</span>
+      ${modePillHtml}
+      <button type="button" id="btnCloseAtPicker" class="attach-chip-remove" title="Đóng">${ICON_CLOSE}</button>
+    </div>
+    ${extraTopHtml}
+    ${state.ctxError ? `<div class="ambiguity-desc" style="color:var(--err);padding:2px 4px">${escapeHtml(state.ctxError)}</div>` : ""}
+    <div class="ctx-menu-list">${listHtml}</div>
   `;
 
-  el("btnCloseAtPicker").onclick = () => {
-    state.atPickerOpen = false;
+  el("btnCloseAtPicker").onclick = () => closeContextPicker();
+  el("btnCtxBackMenu").onclick = () => {
+    state.ctxView = "menu";
     state.atFilter = "";
+    state.ctxError = "";
     renderAtPicker();
   };
+  const btnMode = el("btnToggleCtxMode");
+  if (btnMode) {
+    btnMode.onclick = () => toggleContextSharedMode(view);
+  }
+  const fInput = el("ctxFilterInput");
+  if (fInput) {
+    fInput.oninput = () => {
+      state.atFilter = fInput.value;
+      const pos = fInput.selectionStart;
+      renderAtPicker();
+      const ref = el("ctxFilterInput");
+      if (ref) {
+        ref.focus();
+        try { ref.setSelectionRange(pos, pos); } catch {}
+      }
+    };
+    if (view === "drive") {
+      fInput.onkeydown = (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          loadContextCatalog("drive", { query: fInput.value.trim() });
+        }
+      };
+    }
+  }
+  const btnPickFile = el("btnCtxPickLocalFile");
+  if (btnPickFile) {
+    btnPickFile.onclick = () => {
+      const fi = el("ctxLocalFileInput");
+      if (fi) {
+        fi.value = "";
+        fi.accept = "";
+        fi.click();
+      }
+    };
+  }
+  const btnPickImg = el("btnCtxPickBrowserImg");
+  if (btnPickImg) {
+    btnPickImg.onclick = () => {
+      const fi = el("ctxLocalFileInput");
+      if (fi) {
+        fi.value = "";
+        fi.accept = "image/*";
+        fi.click();
+      }
+    };
+  }
+  const btnBindFolder = el("btnCtxBindFolder");
+  if (btnBindFolder) {
+    btnBindFolder.onclick = async () => {
+      const dirVal = (el("ctxFolderPathInput")?.value || "").trim();
+      if (!dirVal) return;
+      const targetCid = shared ? state.pinnedConversationId : "standalone";
+      try {
+        const res = await callTool("app_bind_workspace", { conversation_id: targetCid, workspace_dir: dirVal }, 20000);
+        const payload = parseStructured(res);
+        if (payload?.ok) {
+          showToast("Đã gắn thư mục workspace");
+          loadContextCatalog("folder");
+        } else {
+          state.ctxError = payload?.error || "Không thể gắn thư mục";
+          renderAtPicker();
+        }
+      } catch (err) {
+        state.ctxError = err?.message || String(err);
+        renderAtPicker();
+      }
+    };
+  }
+  const btnAddUrl = el("btnCtxAddBrowserUrl");
+  if (btnAddUrl) {
+    btnAddUrl.onclick = () => {
+      const urlVal = (el("ctxBrowserUrlInput")?.value || "").trim();
+      const titleVal = (el("ctxBrowserTitleInput")?.value || "").trim();
+      if (!/^https?:\/\/\S+/i.test(urlVal)) {
+        state.ctxError = "Vui lòng nhập URL hợp lệ bắt đầu bằng http:// hoặc https://";
+        renderAtPicker();
+        return;
+      }
+      addPendingAttachment({
+        kind: "browser",
+        target: urlVal,
+        label: titleVal || urlVal.replace(/^https?:\/\//i, "").slice(0, 42),
+        title: titleVal,
+        transport: "text",
+      });
+      closeContextPicker();
+    };
+  }
+  const btnAskBrowser = el("btnCtxAskBrowserAgent");
+  if (btnAskBrowser) {
+    btnAskBrowser.onclick = async () => {
+      const urlVal = (el("ctxBrowserUrlInput")?.value || "").trim();
+      const msg = urlVal
+        ? `Hãy dùng /browser mở ${urlVal} và tóm tắt/chụp màn hình kết quả.`
+        : "Hãy dùng /browser kiểm tra trang web hiện tại và chụp màn hình kết quả.";
+      try {
+        await app.sendMessage({ role: "user", content: [{ type: "text", text: msg }] });
+        showToast("Đã nhờ Agent mở /browser");
+        closeContextPicker();
+      } catch (err) {
+        showToast("Lỗi gửi Agent: " + (err?.message || err), true);
+      }
+    };
+  }
+  const btnRefreshDrive = el("btnCtxRefreshDrive");
+  if (btnRefreshDrive) {
+    btnRefreshDrive.onclick = () => loadContextCatalog("drive", { refreshDrive: true });
+  }
+  const btnSearchDrive = el("btnCtxSearchDrive");
+  if (btnSearchDrive) {
+    btnSearchDrive.onclick = () => {
+      const qv = (el("ctxFilterInput")?.value || "").trim();
+      loadContextCatalog("drive", { query: qv });
+    };
+  }
+  const btnOpenDriveLogin = el("btnCtxOpenDriveLogin");
+  if (btnOpenDriveLogin) {
+    btnOpenDriveLogin.onclick = async () => {
+      try {
+        await app.sendMessage({
+          role: "user",
+          content: [{ type: "text", text: "Kiểm tra đăng nhập plugin Google Drive (gdrive) để dùng chung cho Antigravity và Gemini Web." }],
+        });
+        showToast("Đã gửi yêu cầu mở thẻ đăng nhập Drive ở chat chính");
+        closeContextPicker();
+      } catch (err) {
+        showToast("Lỗi gửi Agent: " + (err?.message || err), true);
+      }
+    };
+  }
+  const btnAddDriveLink = el("btnCtxAddDriveLink");
+  if (btnAddDriveLink) {
+    btnAddDriveLink.onclick = () => {
+      const lnk = (el("ctxDriveLinkInput")?.value || "").trim();
+      if (!/^https?:\/\/\S+/i.test(lnk)) {
+        state.ctxError = "Vui lòng dán liên kết Google Drive hợp lệ (https://...).";
+        renderAtPicker();
+        return;
+      }
+      addPendingAttachment({
+        kind: "drive",
+        target: lnk,
+        label: "Drive Link",
+        transport: "text",
+      });
+      closeContextPicker();
+    };
+  }
 
-  const shown = filtered.slice(0, 20);
+  const shown = filtered.slice(0, 35);
   pop.querySelectorAll("[data-at-idx]").forEach((btn) => {
     btn.onclick = () => {
       const picked = shown[Number(btn.dataset.atIdx)];
-      if (picked) addPendingAttachment(picked);
-      if (state.atReplaceStart >= 0) {
+      if (!picked) return;
+      if (picked.kind === "action" && picked.subkind === "slash") {
         const input = el("promptInput");
         if (input) {
-          const val = input.value;
-          const end = input.selectionStart ?? val.length;
-          input.value = val.slice(0, state.atReplaceStart) + val.slice(end);
+          if (state.atReplaceStart >= 0) {
+            const val = input.value;
+            const end = input.selectionStart ?? val.length;
+            input.value = val.slice(0, state.atReplaceStart) + picked.target + " " + val.slice(end);
+          } else if (!input.value.trim().startsWith(picked.target)) {
+            input.value = picked.target + " " + input.value;
+          }
           autoGrow(input);
+          input.focus();
         }
+        closeContextPicker();
+        return;
       }
-      state.atPickerOpen = false;
-      state.atFilter = "";
-      state.atReplaceStart = -1;
-      renderAtPicker();
+      addPendingAttachment(picked);
+      _applyPickedReplaceIfNeeded();
     };
   });
 }
@@ -5985,9 +6449,17 @@ function bindEvents() {
     state.atPickerOpen = !state.atPickerOpen;
     state.atFilter = "";
     state.atReplaceStart = -1;
-    if (state.atPickerOpen) ensureAtPickerFiles();
+    state.ctxView = "menu";
+    if (state.atPickerOpen) loadContextCatalog("summary");
     renderAtPicker();
   };
+
+  const localFi = el("ctxLocalFileInput");
+  if (localFi) {
+    localFi.onchange = (ev) => {
+      handleLocalContextFiles(ev.target.files);
+    };
+  }
 
   el("drawerBackdrop").onclick = () => {
     state.drawerOpen = false;
@@ -6012,28 +6484,33 @@ function bindEvents() {
     autoGrow(input);
     const pos = input.selectionStart ?? input.value.length;
     const before = input.value.slice(0, pos);
-    const m = before.match(/(?:^|\s)@([^\s@]*)$/);
-    if (m && state.syncTranscript && state.pinnedConversationId) {
+    const mAt = before.match(/(?:^|\s)@([^\s@]*)$/);
+    const mSlash = before.match(/(?:^|\s)\/([^\s/]*)$/);
+    if (mAt) {
+      const needLoad = !state.atPickerOpen || state.ctxView !== "mentions";
       state.atPickerOpen = true;
-      state.atFilter = m[1] || "";
-      state.atReplaceStart = before.length - m[1].length - 1;
-      ensureAtPickerFiles();
+      state.ctxView = "mentions";
+      state.atFilter = mAt[1] || "";
+      state.atReplaceStart = before.length - mAt[1].length - 1;
+      if (needLoad) loadContextCatalog("mentions");
+      renderAtPicker();
+    } else if (mSlash) {
+      const needLoad = !state.atPickerOpen || state.ctxView !== "actions";
+      state.atPickerOpen = true;
+      state.ctxView = "actions";
+      state.atFilter = mSlash[1] || "";
+      state.atReplaceStart = before.length - mSlash[1].length - 1;
+      if (needLoad) loadContextCatalog("actions");
       renderAtPicker();
     } else if (state.atPickerOpen && state.atReplaceStart >= 0) {
-      state.atPickerOpen = false;
-      state.atFilter = "";
-      state.atReplaceStart = -1;
-      renderAtPicker();
+      closeContextPicker();
     }
   });
 
   input.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && state.atPickerOpen) {
       e.preventDefault();
-      state.atPickerOpen = false;
-      state.atFilter = "";
-      state.atReplaceStart = -1;
-      renderAtPicker();
+      closeContextPicker();
       return;
     }
     if (e.key === "Enter" && !e.shiftKey) {
