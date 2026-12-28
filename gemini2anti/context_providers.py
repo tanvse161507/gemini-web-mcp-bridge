@@ -39,6 +39,7 @@ from gemini2anti.session_context import (
     _is_denylisted,
     _is_denylisted_name,
     _is_gemini_config_path,
+    _match_workspace_root,
     _validate_raw_path,
 )
 
@@ -293,17 +294,7 @@ class StandaloneWorkspaceReader:
         return [r.name for r in self.workspace_roots]
 
     def _find_root_by_name(self, root_name: str) -> Tuple[Optional[Path], Optional[str]]:
-        if not root_name:
-            return None, None
-        exact = [r for r in self.workspace_roots if r.name == root_name]
-        if len(exact) == 1:
-            return exact[0], None
-        ci = [r for r in self.workspace_roots if r.name.lower() == root_name.lower()]
-        if len(ci) == 1:
-            return ci[0], None
-        if len(ci) > 1:
-            return None, f"Ambiguous root name '{root_name}': {[r.name for r in ci]}"
-        return None, f"Workspace root '{root_name}' not found. Available: {self._root_names()}"
+        return _match_workspace_root(self.workspace_roots, root_name)
 
     def _resolve_in_root(self, base_root: Path, raw_path: str) -> Tuple[Optional[Path], Optional[str]]:
         err = _validate_raw_path(raw_path)

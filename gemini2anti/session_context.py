@@ -68,6 +68,7 @@ Bạn có quyền **CHỈ-ĐỌC** đối với thư mục phiên Antigravity đ
 [[SESSION_TOOL: {"op": "read_task", "name": "task-1.log"}]]
 [[SESSION_TOOL: {"op": "git_status", "root": ""}]]
 [[SESSION_TOOL: {"op": "git_diff", "path": "", "root": ""}]]
+- Tham số "root" để trống "" khi chỉ có 1 workspace (hoặc dùng tên ngắn của root); chỉ gọi `git_status`/`git_diff` khi workspace được gắn nhãn `(git)`.
 - Tuyệt đối KHÔNG tự nhận đã sửa/ghi file; mọi thao tác chỉnh sửa workspace do Antigravity Agent thực hiện."""
 
 
@@ -394,6 +395,47 @@ def discover_session_workspaces(
     return result_roots
 
 
+def _match_workspace_root(
+    workspace_roots: List[Path],
+    root_name: str,
+) -> Tuple[Optional[Path], Optional[str]]:
+    raw = (root_name or "").strip()
+    if not raw:
+        return None, None
+    exact = [r for r in workspace_roots if r.name == raw]
+    if len(exact) == 1:
+        return exact[0], None
+    ci = [r for r in workspace_roots if r.name.lower() == raw.lower()]
+    if len(ci) == 1:
+        return ci[0], None
+    if len(ci) > 1:
+        return None, f"Ambiguous root name '{raw}': {[r.name for r in ci]}"
+
+    # Step B: match exact bound full path (or file:// URI, forward/backslash, optional trailing slash)
+    decoded = _decode_file_uri(raw) or raw
+    cleaned = re.sub(r"[\\/]+$", "", decoded)
+    if not cleaned or re.match(r"^[A-Za-z]:$", cleaned):
+        cleaned = decoded
+    if _validate_raw_path(cleaned) is None:
+        norm_cand = cleaned.replace("\\", "/")
+        if os.name == "nt":
+            norm_cand_cmp = norm_cand.lower()
+            str_hits = [r for r in workspace_roots if r.as_posix().rstrip("/").lower() == norm_cand_cmp]
+        else:
+            str_hits = [r for r in workspace_roots if r.as_posix().rstrip("/") == norm_cand]
+        if len(str_hits) == 1:
+            return str_hits[0], None
+        try:
+            resolved_cand = Path(cleaned).resolve(strict=True)
+            res_hits = [r for r in workspace_roots if resolved_cand == r]
+            if len(res_hits) == 1:
+                return res_hits[0], None
+        except OSError:
+            pass
+
+    return None, f"Workspace root '{raw}' not found. Available: {[r.name for r in workspace_roots]}"
+
+
 class SafeSessionReader:
     """
     Trình đọc chỉ-đọc trong hộp cát cho một phiên Antigravity duy nhất (`conversation_id`).
@@ -446,17 +488,7 @@ class SafeSessionReader:
         return [r.name for r in self.workspace_roots]
 
     def _find_root_by_name(self, root_name: str) -> Tuple[Optional[Path], Optional[str]]:
-        if not root_name:
-            return None, None
-        exact = [r for r in self.workspace_roots if r.name == root_name]
-        if len(exact) == 1:
-            return exact[0], None
-        ci = [r for r in self.workspace_roots if r.name.lower() == root_name.lower()]
-        if len(ci) == 1:
-            return ci[0], None
-        if len(ci) > 1:
-            return None, f"Ambiguous root name '{root_name}': {[r.name for r in ci]}"
-        return None, f"Workspace root '{root_name}' not found. Available: {self._root_names()}"
+        return _match_workspace_root(self.workspace_roots, root_name)
 
     def _split_root_prefix(self, raw_path: str, root: str) -> Tuple[str, str]:
         if root or not raw_path or len(self.workspace_roots) <= 1:
@@ -1453,8 +1485,17 @@ def build_session_snapshot(
     digest_clean = (shared_digest_block or "").strip()
     sections: List[str] = []
 
+    def _fmt_ws_roots() -> str:
+        if not reader.workspace_roots:
+            return "(chưa gắn workspace)"
+        parts: List[str] = []
+        for r in reader.workspace_roots:
+            git_tag = "git" if reader._is_valid_git_root(r) else "no-git"
+            parts.append(f"{r.name} ({r}, {git_tag})")
+        return ", ".join(parts)
+
     if is_initial:
-        ws_str = ", ".join(meta["workspace_roots"]) if meta["workspace_roots"] else "(chưa gắn workspace)"
+        ws_str = _fmt_ws_roots()
         doc_str = meta["active_document"] or "(không có)"
         if meta["cursor_line"] is not None and meta["active_document"]:
             doc_str += f" (line {meta['cursor_line']})"
@@ -1499,7 +1540,7 @@ def build_session_snapshot(
     else:
         header_lines = [f"[CẬP NHẬT MỚI TỪ PHIÊN #{meta['short_id']} — \"{meta['title']}\"]"]
         if include_readonly_appendix:
-            ws_str = ", ".join(meta["workspace_roots"]) if meta["workspace_roots"] else "(chưa gắn workspace)"
+            ws_str = _fmt_ws_roots()
             header_lines.append(f"- Workspace roots: {ws_str}")
         if meta["active_document"]:
             cur = f" (line {meta['cursor_line']})" if meta["cursor_line"] is not None else ""

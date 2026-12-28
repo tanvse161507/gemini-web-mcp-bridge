@@ -604,6 +604,63 @@ class TestSessionContext(unittest.TestCase):
                     )
                     self.assertEqual(blocked_reader.workspace_roots, [])
 
+    def test_root_matches_bound_full_path_and_snapshot_shows_git_tags(self) -> None:
+        self._create_user_session(self.cid_a)
+        ws_git = self.root_tmp / "ws_git_full"
+        ws_nogit = self.root_tmp / "ws_nogit_full"
+        outside = self.root_tmp / "outside_root"
+        for d in (ws_git, ws_nogit, outside):
+            d.mkdir(parents=True, exist_ok=True)
+        (ws_git / ".git").mkdir(exist_ok=True)
+        (ws_git / "app.py").write_text("print('git ok')\n", encoding="utf-8")
+        (ws_nogit / "data.json").write_text('{"ok": true}\n', encoding="utf-8")
+        (outside / "secret.txt").write_text("NO\n", encoding="utf-8")
+
+        reader = session_context.SafeSessionReader(
+            self.cid_a, workspace_roots=[str(ws_git), str(ws_nogit)]
+        )
+
+        # Full path, POSIX path, trailing slash, and file:// URI all resolve to the bound root
+        for root_arg in (str(ws_git), ws_git.as_posix(), str(ws_git) + os.sep, ws_git.as_uri()):
+            with self.subTest(root_arg=root_arg):
+                r_file = reader.read_file("app.py", root=root_arg)
+                self.assertTrue(r_file["ok"], r_file)
+                self.assertEqual(r_file["root"], ws_git.name)
+                r_dir = reader.list_dir(".", root=root_arg)
+                self.assertTrue(r_dir["ok"], r_dir)
+                r_srch = reader.search_text("git ok", root=root_arg)
+                self.assertTrue(r_srch["ok"], r_srch)
+                self.assertEqual(r_srch["count"], 1)
+
+        if shutil.which("git"):
+            subprocess.run(["git", "-C", str(ws_git), "init"], check=True, capture_output=True)
+            gs = reader.git_status(root=str(ws_git))
+            self.assertTrue(gs["ok"], gs)
+
+        # Unbound full path and traversal in root MUST remain rejected
+        for bad_root in (str(outside), str(ws_git) + "/../outside_root"):
+            with self.subTest(bad_root=bad_root):
+                self.assertFalse(reader.read_file("secret.txt", root=bad_root)["ok"])
+                self.assertFalse(reader.list_dir(".", root=bad_root)["ok"])
+
+        # Snapshot labels roots with short name + (path, git|no-git) while keeping meta plain strings
+        snap = session_context.build_session_snapshot(
+            self.cid_a, workspace_roots=[str(ws_git), str(ws_nogit)], is_initial=True
+        )
+        self.assertEqual(snap["meta"]["workspace_roots"], [str(ws_git), str(ws_nogit)])
+        self.assertIn(f"{ws_git.name} ({ws_git}, git)", snap["context_text"])
+        self.assertIn(f"{ws_nogit.name} ({ws_nogit}, no-git)", snap["context_text"])
+        self.assertIn("(git)", session_context.READONLY_TOOL_PROMPT_APPENDIX)
+
+        snap_delta_app = session_context.build_session_snapshot(
+            self.cid_a,
+            workspace_roots=[str(ws_git), str(ws_nogit)],
+            is_initial=False,
+            include_readonly_appendix=True,
+        )
+        self.assertIn(f"{ws_git.name} ({ws_git}, git)", snap_delta_app["context_text"])
+        self.assertIn(f"{ws_nogit.name} ({ws_nogit}, no-git)", snap_delta_app["context_text"])
+
 
 if __name__ == "__main__":
     unittest.main()
