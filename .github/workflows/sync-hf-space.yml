@@ -1,11 +1,8 @@
 name: Sync Hugging Face Space
 
+# Manual dispatch only while GitHub Actions billing is locked.
+# Sync locally via: .\.venv\Scripts\python.exe scripts\sync_hf_space.py
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'hf_space/**'
-      - '.github/workflows/sync-hf-space.yml'
   workflow_dispatch:
 
 permissions:
