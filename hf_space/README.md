@@ -7,6 +7,13 @@ sdk: static
 pinned: true
 license: mit
 short_description: MCP Server, Offline UI & 0-Token Gemini Web Bridge
+tags:
+  - mcp
+  - mcp-server
+  - gemini
+  - antigravity
+  - ai-agent
+  - openai-compatible
 ---
 
 # gemini-web-mcp-bridge (`v0.5.1`)
