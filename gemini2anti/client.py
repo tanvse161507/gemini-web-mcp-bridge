@@ -34,6 +34,12 @@ from gemini2anti.config import (
     get_default_extended_thinking,
     get_proxy,
 )
+from gemini2anti.delegation_policy import (
+    DEFAULT_PILL_PERMISSION,
+    VALID_PILL_PERMISSIONS,
+    normalize_pill_permission,
+    sanitize_command_overrides,
+)
 
 _PANEL_STATE_FILE = Path(__file__).resolve().parent.parent / "panel_state.json"
 _PANEL_CHATS_FILE = Path(__file__).resolve().parent.parent / "panel_chats.json"
@@ -164,6 +170,8 @@ DEFAULT_PANEL_PREFS: Dict[str, Any] = {
     "selected_model": "auto",
     "thinking_level": "high",
     "attach_pill": False,
+    "pill_permission": DEFAULT_PILL_PERMISSION,
+    "command_overrides": {},
     "sync_transcript": True,
     "auto_compact_guard": True,
     "compact_threshold_pct": 75,
@@ -211,7 +219,7 @@ def _read_json_dict(path: Path) -> Dict[str, Any]:
 
 def load_panel_prefs() -> Dict[str, Any]:
     """Đọc tùy chọn model/thinking/pill/transcript toàn cục đã lưu (bỏ qua target_conversation cũ)."""
-    prefs = dict(DEFAULT_PANEL_PREFS)
+    prefs = copy.deepcopy(DEFAULT_PANEL_PREFS)
     data = _read_json_dict(_PANEL_STATE_FILE)
     if data:
         if data.get("selected_model") in VALID_MODELS:
@@ -220,6 +228,11 @@ def load_panel_prefs() -> Dict[str, Any]:
             prefs["thinking_level"] = data["thinking_level"]
         if isinstance(data.get("attach_pill"), bool):
             prefs["attach_pill"] = data["attach_pill"]
+        raw_perm = data.get("pill_permission")
+        if isinstance(raw_perm, str) and raw_perm.strip().lower() in VALID_PILL_PERMISSIONS:
+            prefs["pill_permission"] = normalize_pill_permission(raw_perm)
+        if isinstance(data.get("command_overrides"), dict):
+            prefs["command_overrides"] = sanitize_command_overrides(data.get("command_overrides"))
         if isinstance(data.get("sync_transcript"), bool):
             prefs["sync_transcript"] = data["sync_transcript"]
         if isinstance(data.get("auto_compact_guard"), bool):
@@ -240,6 +253,11 @@ def save_panel_prefs(updates: Dict[str, Any]) -> Dict[str, Any]:
             prefs["thinking_level"] = updates["thinking_level"]
         if isinstance(updates.get("attach_pill"), bool):
             prefs["attach_pill"] = updates["attach_pill"]
+        raw_perm = updates.get("pill_permission")
+        if isinstance(raw_perm, str) and raw_perm.strip().lower() in VALID_PILL_PERMISSIONS:
+            prefs["pill_permission"] = normalize_pill_permission(raw_perm)
+        if "command_overrides" in updates and isinstance(updates["command_overrides"], dict):
+            prefs["command_overrides"] = sanitize_command_overrides(updates["command_overrides"])
         if isinstance(updates.get("sync_transcript"), bool):
             prefs["sync_transcript"] = updates["sync_transcript"]
         if isinstance(updates.get("auto_compact_guard"), bool):

@@ -132,13 +132,51 @@ class TestUiBundle(unittest.TestCase):
             "app_build_session_handover",
             "app_finalize_new_session_handover",
             "handoverTargetCid",
+            # M3 Pill Permission Tiers & Slash-Command Allocation UI hooks
+            "pillPermissionGroup",
+            "slashAllocSection",
+            "btnToggleSlashMatrix",
+            "btnResetCmdOverrides",
+            "pill-tier-badge",
+            "data-pill-perm",
+            "data-cmd-override",
+            "pill-perm-panel",
+            "pill-perm-group",
+            "pill-perm-btn",
+            "slash-select",
+            "slash-lock-badge",
+            "pill_permission",
+            "command_overrides",
+            "delegation_matrix",
+            # All 10 canonical slash commands
+            "/kg4",
+            "/plan",
+            "/grill-me",
+            "/boost",
+            "/teamwork",
+            "/goal",
+            "/learn",
+            "/browser",
+            "/schedule",
+            "/compact",
         ):
             with self.subTest(hook=hook):
                 self.assertIn(hook, self.html)
 
+        # Tier controls for all 3 permission tiers rendered from VALID_PILL_PERMISSIONS / TIER_META_LOCAL
+        for tier_id in ("low", "medium", "high"):
+            with self.subTest(tier_id=tier_id):
+                self.assertRegex(self.html, rf'\b{tier_id}\b')
+        dot = r"(?:·|\\xB7|\\u00[bB]7)"
+        self.assertRegex(self.html, rf'Th(?:ấ|\\u1EA5)p\s*{dot}\s*T(?:ư|\\u01B0)\s*v(?:ấ|\\u1EA5)n')
+        self.assertRegex(self.html, rf'Trung\s*b(?:ì|\\xEC|\\u00[eE]C)nh\s*{dot}\s*(?:Đ|\\u0110)(?:ồ|\\u1ED3)ng\s*d(?:ẫ|\\u1EAB)n')
+        self.assertRegex(self.html, rf'Cao\s*{dot}\s*Web\s*ch(?:ủ|\\u1EE7)\s*tr(?:ì|\\xEC|\\u00[eE]C)')
+
         self.assertNotIn('text:"/compact"', self.html)
         self.assertNotIn("text: \"/compact\"", self.html)
         self.assertNotIn("window.confirm(", self.html)
+        self.assertEqual(re.findall(r"\bfetch\s*\(", self.html), [])
+        self.assertEqual(re.findall(r"\bXMLHttpRequest\b", self.html), [])
 
         self.assertRegex(self.html, r"\.toast\s*\{[^}]*top:\s*48px")
         self.assertNotIn("Trình duyệt chặn clipboard", self.html)

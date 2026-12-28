@@ -43,6 +43,11 @@ from gemini2anti.client import (
     async_load_session_workspaces,
     async_save_session_workspaces,
 )
+from gemini2anti.delegation_policy import (
+    VALID_PILL_PERMISSIONS,
+    get_delegation_matrix_payload,
+    sanitize_command_overrides,
+)
 from gemini2anti.transcript_reader import (
     list_recent_conversations,
     resolve_conversation_id_strict,
@@ -132,7 +137,16 @@ async def _mcp_lifespan(_server: Any):
 
 mcp = FastMCP(
     name="gemini-web",
-    instructions="Cầu nối tích hợp trực tiếp các model AI từ Google Gemini Web (gemini.google.com/app) vào Antigravity / agy",
+    instructions=(
+        "Cầu nối tích hợp Google Gemini Web (gemini.google.com/app) vào Antigravity / agy. "
+        "Quyền Pill Gemini Web gồm 3 cấp: `low` (AGY chủ trì, Web tư vấn khi được gọi), "
+        "`medium` (đồng dẫn: Web xử lý kiến trúc/kế hoạch/gỡ lỗi khó với `model=\"panel\"`, AGY gom ngữ cảnh, sửa file & kiểm chứng), "
+        "`high` (Web chủ trì toàn bộ suy luận như Brain; AGY chỉ gom dữ liệu thô, thực thi patch và chạy build/test kiểm chứng). "
+        "Ưu tiên lệnh: `/kg4` (`/g4`, `kg4:`, `g4:`) luôn dùng `model=\"gemini-4\", extended_thinking=True`; "
+        "các tác vụ Pill thông thường dùng `model=\"panel\"` kèm `conversation_id` và `workspace_dir`. "
+        "Ranh giới phân bổ slash: Gemini Web chỉ suy luận/nghiên cứu và đọc chỉ-đọc ngữ cảnh phiên; "
+        "Antigravity độc quyền ghi file workspace, chạy shell/test, `/browser`, `/schedule`, `/compact` và điều phối subagent `/teamwork`."
+    ),
     lifespan=_mcp_lifespan,
 )
 
@@ -401,6 +415,7 @@ def _safe_status_payload_from_ctx_state(
         "default_model": status.get("default_model", "gemini-4"),
         "usage_summary": usage_summary,
         "prefs": prefs,
+        "delegation_matrix": get_delegation_matrix_payload(prefs),
         "recent_conversations": ctx_state["recent_conversations"],
         "active_conversation": ac,
         "pin_status": ctx_state["pin_status"],
@@ -500,6 +515,7 @@ async def _build_panel_payload(
             "available_models": [],
             "default_model": "gemini-4",
             "prefs": prefs,
+            "delegation_matrix": get_delegation_matrix_payload(prefs),
             "recent_conversations": ctx_state["recent_conversations"],
             "active_conversation": ctx_state["active_conversation"],
             "pin_status": ctx_state["pin_status"],
@@ -1184,19 +1200,51 @@ async def app_inspect_session_context(
 
 @mcp.tool(name="app_save_prefs", meta=APP_ONLY_META)
 async def app_save_prefs(
-    selected_model: str = "auto",
-    thinking_level: str = "high",
-    attach_pill: bool = False,
+    selected_model: Optional[str] = None,
+    thinking_level: Optional[str] = None,
+    attach_pill: Optional[bool] = None,
+    pill_permission: Optional[str] = None,
+    command_overrides: Optional[Dict[str, str]] = None,
     sync_transcript: Optional[bool] = None,
     auto_compact_guard: Optional[bool] = None,
     compact_threshold_pct: Optional[int] = None,
 ) -> mcp_types.CallToolResult:
-    """App-only: lưu tùy chọn model, thinking effort, trạng thái pill và auto-compact guard (KHÔNG ghi đè conversation_id của các tab khác)."""
-    updates: Dict[str, Any] = {
-        "selected_model": selected_model,
-        "thinking_level": thinking_level,
-        "attach_pill": bool(attach_pill),
-    }
+    """App-only: lưu từng phần tùy chọn model, thinking effort, pill/phân quyền slash và auto-compact guard (không ghi đè field bỏ trống)."""
+    updates: Dict[str, Any] = {}
+    if selected_model is not None:
+        updates["selected_model"] = selected_model
+    if thinking_level is not None:
+        updates["thinking_level"] = thinking_level
+    if attach_pill is not None:
+        updates["attach_pill"] = bool(attach_pill)
+    if pill_permission is not None:
+        norm_perm = str(pill_permission).strip().lower()
+        if norm_perm not in VALID_PILL_PERMISSIONS:
+            err_payload = {
+                "ok": False,
+                "error": (
+                    f"pill_permission không hợp lệ: '{pill_permission}'. "
+                    f"Giá trị hợp lệ: {', '.join(VALID_PILL_PERMISSIONS)}."
+                ),
+            }
+            return mcp_types.CallToolResult(
+                content=[mcp_types.TextContent(type="text", text=json.dumps(err_payload, ensure_ascii=False))],
+                structured_content=err_payload,
+                is_error=True,
+            )
+        updates["pill_permission"] = norm_perm
+    if command_overrides is not None:
+        if not isinstance(command_overrides, dict):
+            err_payload = {
+                "ok": False,
+                "error": "command_overrides phải là dict ánh xạ lệnh slash sang chế độ phân bổ.",
+            }
+            return mcp_types.CallToolResult(
+                content=[mcp_types.TextContent(type="text", text=json.dumps(err_payload, ensure_ascii=False))],
+                structured_content=err_payload,
+                is_error=True,
+            )
+        updates["command_overrides"] = sanitize_command_overrides(command_overrides)
     if sync_transcript is not None:
         updates["sync_transcript"] = bool(sync_transcript)
     if auto_compact_guard is not None:
@@ -1204,9 +1252,14 @@ async def app_save_prefs(
     if compact_threshold_pct is not None:
         updates["compact_threshold_pct"] = int(compact_threshold_pct)
     prefs = save_panel_prefs(updates)
+    res_payload = {
+        "ok": True,
+        "prefs": prefs,
+        "delegation_matrix": get_delegation_matrix_payload(prefs),
+    }
     return mcp_types.CallToolResult(
-        content=[mcp_types.TextContent(type="text", text="Saved preferences")],
-        structured_content={"ok": True, "prefs": prefs},
+        content=[mcp_types.TextContent(type="text", text=json.dumps(res_payload, ensure_ascii=False))],
+        structured_content=res_payload,
     )
 
 
@@ -2449,9 +2502,9 @@ async def gemini_web_ask(
 ) -> str:
     """
     Gửi câu hỏi hoặc yêu cầu trực tiếp đến Google Gemini Web (gemini.google.com/app).
-    Mặc định sử dụng model Gemini 4 High (Gemini 4 Argon kèm Extended Thinking suy luận sâu cao nhất).
-    Truyền `conversation_id` (và `workspace_dir` nếu có) để Gemini Web đọc hiểu đúng ngữ cảnh phiên Antigravity hiện tại (chỉ-đọc, cách ly tuyệt đối).
-    Truyền model='panel' để dùng đúng model và mức thinking đang chọn trong bảng Gemini Web Panel.
+    Mặc định sử dụng model Gemini 4 High (Gemini 4 Argon kèm Extended Thinking suy luận sâu cao nhất, giữ nguyên cho `/kg4`).
+    Khi tuân thủ Pill Gemini Web ở cấp quyền (`low` / `medium` / `high`), hãy truyền `model='panel'`
+    cùng `conversation_id` và `workspace_dir` để dùng đúng model/thinking của Panel và đọc hiểu chỉ-đọc đúng phiên.
 
     Args:
         prompt: Nội dung câu hỏi, prompt hoặc tài liệu cần phân tích.
@@ -2533,9 +2586,10 @@ async def gemini_web_chat(
 ) -> str:
     """
     Trò chuyện nhiều lượt liên tục (Multi-turn Conversation) với Gemini Web.
-    Mặc định sử dụng model Gemini 4 High (Gemini 4 Argon kèm Extended Thinking).
-    Khi truyền `conversation_id`, phiên chat được cô lập theo `mcp_<conversation_id>:<session_id>`
-    và được đồng bộ delta ngữ cảnh chỉ-đọc của đúng phiên Antigravity đó.
+    Mặc định sử dụng model Gemini 4 High (Gemini 4 Argon kèm Extended Thinking, giữ nguyên cho `/kg4`).
+    Khi tuân thủ Pill Gemini Web ở cấp quyền (`low` / `medium` / `high`), truyền `model='panel'` kèm `conversation_id`
+    (và `workspace_dir` nếu có) để dùng cấu hình Panel, cô lập theo `mcp_<conversation_id>:<session_id>`
+    và đồng bộ delta ngữ cảnh chỉ-đọc của đúng phiên Antigravity đó.
 
     Args:
         message: Tin nhắn mới gửi cho Gemini Web.

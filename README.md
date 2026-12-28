@@ -21,6 +21,7 @@ Cầu nối mã nguồn mở (**MCP Server + Giao diện Panel bản địa**) k
 - **Zero-secret onboarding:** Run `python scripts/doctor.py` to check Python, dependencies, UI bundle CSP, and cookie readiness without printing any secret.
 - **Built-in OpenAI-Compatible 0-Token Bridge (`v0.2.0+`):** Automatically serves `http://127.0.0.1:8781/v1` (`/health`, `/v1/models`, `/v1/chat/completions` with streaming thinking deltas & tool calls) alongside the MCP server — or standalone via `python -m gemini2anti.openai_server` — so [`antigravity-add-model`](https://github.com/tanvse161507/antigravity-add-model) (`v2.3.0+`) can pick Gemini Web models directly inside Antigravity's native model picker with zero API fees! (Set `GEMINI_WEB_OPENAI_BRIDGE=0` to disable auto-start, or `GEMINI_WEB_OPENAI_TOKEN` to require bearer auth.)
 - **Confirm-First New-Session Handover Context Guard (`v0.3.2+`):** Tracks active context usage since the last `SYSTEM:CHECKPOINT`, displays a live `Ngữ cảnh AGY: XX%` pill in the panel, and — because Antigravity treats plain-text `"/compact"` sent over MCP IPC as literal chat text rather than the native slash-command chip — offers a confirm-first **1-click handover to a fresh 0%-bloat conversation** via `_meta: {"com.google.antigravity/message": {"target": "new"}}`, carrying a redacted summary + workspace roots, preventing snap-back to the old tab, and automatically resuming your queued request (with graceful OS clipboard fallback if the host blocks automatic creation).
+- **Gemini Web Pill Permission Tiers & Slash-Command Allocation (`v0.3.3+`):** Controls how reasoning ("Brain") and execution ("Hands") are split when the Gemini Web Pill is attached to the Antigravity composer (`low` / Advisory, `medium` / Balanced Co-Reasoning, `high` / Web-Leads-Reasoning), with a per-command **Slash-Command Allocation Matrix** across all 10 commands (`/kg4`, `/plan`, `/grill-me`, `/boost`, `/teamwork`, `/goal`, `/learn`, `/browser`, `/schedule`, `/compact`), hard capability locks, and per-command overrides in `#settingsPopover`.
 
 ---
 
@@ -40,7 +41,8 @@ flowchart LR
 | Thành phần | Vai trò chính |
 | :--- | :--- |
 | `gemini2anti/mcp_server.py` | MCP Server stdio: cung cấp công cụ cho model (`gemini_web_ask`, `gemini_web_chat`, `gemini_web_deep_research`, `gemini_web_account_info`, `gemini_web_reset_session`) và các tool nội bộ cho Panel UI (`app_start_direct_chat`, `app_poll_direct_chat`, `app_cancel_direct_chat`, `app_revert_chat`, `app_new_chat_thread`, `app_select_chat_thread`, `app_delete_chat_thread`, `app_clear_chat_history`, `app_remote_history`, `app_copy_clipboard`, ...). |
-| `gemini2anti/client.py` | Quản lý `GeminiClient`, circuit breaker theo `(account_hash, model)`, streaming không cắt timeout suy nghĩ, cô lập metadata theo từng lần thử, checkpoint `[cid, rid, rcid]`, lưu lịch sử đa luồng (`panel_chats_history.json`) và đồng bộ xóa trên `gemini.google.com/app`. |
+| `gemini2anti/client.py` | Quản lý `GeminiClient`, circuit breaker theo `(account_hash, model)`, streaming không cắt timeout suy nghĩ, cô lập metadata theo từng lần thử, checkpoint `[cid, rid, rcid]`, lưu tùy chọn phân quyền Pill (`pill_permission`, `command_overrides`), lịch sử đa luồng (`panel_chats_history.json`) và đồng bộ xóa trên `gemini.google.com/app`. |
+| `gemini2anti/delegation_policy.py` | Chính sách phân quyền Pill 3 cấp (`low`/`medium`/`high`), ma trận phân bổ 10 lệnh slash, khóa năng lực thực tế và sinh directive gắn Pill (`<= 1200` ký tự). |
 | `gemini2anti/config.py` | Tự động trích xuất cookie trình duyệt qua `rookiepy` (ưu tiên Firefox trên Windows 10/11) hoặc biến môi trường `.env`. |
 | `gemini2anti/session_context.py` | Hộp cát chỉ-đọc (`SafeSessionReader`) cho artifact, step log, file workspace, tìm kiếm văn bản và `git status/diff`, tự chặn `.env`/key/symlink thoát workspace. |
 | `gemini2anti/transcript_reader.py` | Đọc `transcript.jsonl` theo đúng `conversation_id`, từ chối subagent và tự ẩn token nhạy cảm (`redact_secrets`). |
@@ -144,6 +146,31 @@ Chạy `scripts/doctor.py` — ở mục `[5]`, script sẽ in sẵn đoạn JSO
     - **`Phiên hiện tại`:** tìm kiếm, mở lại đoạn chat cũ (khôi phục cả checkpoint `[cid, rid, rcid]`), xóa lẻ hoặc xóa toàn bộ (xác nhận **2 lần bấm** an toàn, tùy chọn xóa đồng bộ trên `gemini.google.com/app`).
     - **`Trên Gemini Web`:** tải danh sách, xem trước (ẩn secret) và xóa lẻ/hàng loạt cuộc trò chuyện trực tiếp trên tài khoản Google Web.
 - **Sao chép & Chuyển Agent:** Nút **Copy** có fallback qua clipboard hệ điều hành (vượt chặn sandbox iframe), nút **Gửi Agent ghi file** đẩy thẳng kết quả về Agent chính để áp dụng vào dự án.
+- **Gắn Pill vào ô chat & Phân quyền Brain / Hands (`#settingsPopover`):**
+  - Mở **Cài đặt** (biểu tượng thanh trượt trên thanh trên cùng) → bật **Gắn pill Gemini Web vào ô chat** để đồng bộ chỉ thị vào khung chat chính của Antigravity (thanh trên cùng sẽ hiện huy hiệu **`Pill: Thấp` / `Pill: Trung` / `Pill: Cao`**).
+  - **3 cấp quyền Pill (`pill_permission`):**
+    1. **`low` (`Thấp · Tư vấn`):** Antigravity chủ trì đọc repo, lập kế hoạch, sửa file, gỡ lỗi và chạy test; chỉ gọi `gemini_web_ask(..., model="panel")` hoặc `gemini_web_deep_research` khi người dùng yêu cầu, cần nghiên cứu ngoài hoặc lấy ý kiến thứ 2 (riêng `/kg4` luôn chạy trên Web).
+    2. **`medium` (`Trung bình · Đồng dẫn`, mặc định):** Phối hợp theo thế mạnh — Gemini Web xử lý kiến trúc, kế hoạch, code dài và gỡ lỗi khó qua `model="panel"`; Antigravity gom ngữ cảnh, sửa file, chạy shell/test và kiểm chứng. Sửa nhỏ 1 dòng làm trực tiếp trên Antigravity.
+    3. **`high` (`Cao · Web chủ trì`):** Gemini Web là **Brain** (chủ trì toàn bộ suy luận, thiết kế, chẩn đoán không tầm thường); Antigravity là **Hands** (chỉ đọc dữ liệu thô còn thiếu để cung cấp sự thật nền, áp dụng đúng patch/bước Web trả về, bắt buộc chạy build/test kiểm chứng và gửi lại lỗi thô cho Web nếu thất bại).
+  - **Ranh giới năng lực thực tế (Brain vs Hands):** Gemini Web chỉ có năng lực suy luận, nghiên cứu và đọc **chỉ-đọc** ngữ cảnh phiên (`SafeSessionReader`); Gemini Web **không** thể ghi/sửa/xóa file, chạy lệnh terminal/build/test, điều khiển trình duyệt/DevTools, sinh subagent, đặt cron/timer hay lưu rule/memory của host — mọi quyền thực thi đó thuộc về Antigravity.
+  - **Ma trận phân bổ lệnh Slash (`#slashAllocSection` trong `#settingsPopover`):**
+    - Mặc định thu gọn dưới tiêu đề **Phân bổ lệnh Slash (10 lệnh)**; bấm để mở rộng xem vai trò từng lệnh theo 5 chế độ: `web_only` (**Web trực tiếp**), `web_lead` (**Web chủ trì**), `hybrid` (**Song song**), `antigravity_lead` (**AGY chủ trì**), `antigravity_only` (**AGY độc quyền**).
+    - **Ưu tiên model:** Pill thông thường gọi `gemini_web_ask` / `gemini_web_chat` với `model="panel"`; riêng `/kg4` (`/g4`, `kg4:`, `g4:`) luôn giữ `model="gemini-4", extended_thinking=True`.
+    - **Tùy chỉnh từng lệnh & Đặt lại:** Các lệnh linh hoạt có `<select>` chọn chế độ hợp lệ hoặc **Mặc định (theo cấp quyền)** (lưu vào `command_overrides` trong `panel_state.json`, giữ nguyên khi đổi cấp quyền cho tới khi chọn lại mặc định hoặc bấm **Đặt lại mặc định**).
+    - **Khóa theo năng lực (Capability Locks):** `/browser`, `/schedule`, `/compact` luôn khóa ở `antigravity_only` (không thể ghi đè sang Web); `/teamwork` và `/goal` không thể chuyển sang `web_only`/`web_lead` vì Antigravity cần giữ runtime điều phối subagent và vòng lặp kiểm chứng.
+
+| Lệnh Slash | Chế độ `low` | Chế độ `medium` (Mặc định) | Chế độ `high` | Quyền ghi đè hợp lệ (`allowed_modes`) |
+| :--- | :--- | :--- | :--- | :--- |
+| `/kg4` (`/g4`, `kg4:`, `g4:`) | `web_only` | `web_only` | `web_only` | `web_only`, `web_lead` *(luôn `model="gemini-4"`)* |
+| `/plan` | `antigravity_lead` | `hybrid` | `web_lead` | `web_lead`, `hybrid`, `antigravity_lead` |
+| `/grill-me` | `antigravity_lead` | `hybrid` | `web_lead` | `web_lead`, `hybrid`, `antigravity_lead` |
+| `/boost` | `antigravity_lead` | `hybrid` | `web_lead` | `web_lead`, `hybrid`, `antigravity_lead` |
+| `/teamwork` | `antigravity_only` | `hybrid` | `hybrid` | `hybrid`, `antigravity_lead`, `antigravity_only` |
+| `/goal` | `antigravity_only` | `hybrid` | `hybrid` | `hybrid`, `antigravity_lead`, `antigravity_only` |
+| `/learn` | `antigravity_only` | `antigravity_lead` | `hybrid` | `hybrid`, `antigravity_lead`, `antigravity_only` |
+| `/browser` | `antigravity_only` | `antigravity_only` | `antigravity_only` | `antigravity_only` *(Khóa theo năng lực)* |
+| `/schedule` | `antigravity_only` | `antigravity_only` | `antigravity_only` | `antigravity_only` *(Khóa theo năng lực)* |
+| `/compact` | `antigravity_only` | `antigravity_only` | `antigravity_only` | `antigravity_only` *(Khóa theo năng lực)* |
 
 ---
 

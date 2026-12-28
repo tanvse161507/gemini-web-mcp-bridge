@@ -45,6 +45,145 @@ const EFFORTS = [
   { id: "high", label: "Cao", desc: "Kỹ lưỡng" },
 ];
 
+const VALID_PILL_PERMISSIONS = ["low", "medium", "high"];
+const DEFAULT_PILL_PERMISSION = "medium";
+const VALID_ALLOCATION_MODES = [
+  "web_only",
+  "web_lead",
+  "hybrid",
+  "antigravity_lead",
+  "antigravity_only",
+];
+const MAX_PILL_DIRECTIVE_CHARS = 1200;
+
+const ALLOCATION_MODE_META_LOCAL = {
+  web_only: { id: "web_only", label: "Web trực tiếp", badge_label: "Web trực tiếp", group: "web" },
+  web_lead: { id: "web_lead", label: "Web chủ trì", badge_label: "Web chủ trì", group: "web" },
+  hybrid: { id: "hybrid", label: "Song song (Web + AGY)", badge_label: "Song song", group: "hybrid" },
+  antigravity_lead: { id: "antigravity_lead", label: "AGY chủ trì", badge_label: "AGY chủ trì", group: "antigravity" },
+  antigravity_only: { id: "antigravity_only", label: "AGY độc quyền", badge_label: "AGY độc quyền", group: "antigravity" },
+};
+
+const TIER_META_LOCAL = {
+  low: {
+    id: "low",
+    label: "Thấp · Tư vấn",
+    short_label: "Thấp",
+    topbar_badge: "Thấp",
+    badge: "Tư vấn",
+    brain_owner: "Antigravity chủ trì (Web tư vấn phụ)",
+    hands_owner: "Antigravity",
+    description: "AGY tự suy luận và thực thi; chỉ gọi Gemini Web khi cần ý kiến thứ 2, nghiên cứu ngoài hoặc /kg4.",
+  },
+  medium: {
+    id: "medium",
+    label: "Trung bình · Đồng dẫn",
+    short_label: "Trung bình",
+    topbar_badge: "Trung",
+    badge: "Đồng dẫn",
+    brain_owner: "Web dẫn suy luận nặng + AGY đồng tinh chỉnh",
+    hands_owner: "Antigravity",
+    description: "Web xử lý kiến trúc, kế hoạch, code dài và gỡ lỗi khó; AGY gom ngữ cảnh, sửa file và chạy test.",
+  },
+  high: {
+    id: "high",
+    label: "Cao · Web chủ trì",
+    short_label: "Cao",
+    topbar_badge: "Cao",
+    badge: "Web chủ trì",
+    brain_owner: "Gemini Web (Brain)",
+    hands_owner: "Antigravity (Hands)",
+    description: "Gemini Web chủ trì toàn bộ suy luận; AGY chỉ gom dữ liệu thô, thực thi patch và chạy kiểm chứng.",
+  },
+};
+
+const SLASH_COMMAND_SPECS_LOCAL = [
+  {
+    command: "/kg4",
+    aliases: ["/g4", "kg4:", "g4:"],
+    label: "Suy luận Gemini 4 Argon",
+    allowed_modes: ["web_only", "web_lead"],
+    default_by_tier: { low: "web_only", medium: "web_only", high: "web_only" },
+    locked_reason: "",
+  },
+  {
+    command: "/plan",
+    aliases: [],
+    label: "Lập kế hoạch kiến trúc",
+    allowed_modes: ["web_lead", "hybrid", "antigravity_lead"],
+    default_by_tier: { low: "antigravity_lead", medium: "hybrid", high: "web_lead" },
+    locked_reason: "",
+  },
+  {
+    command: "/grill-me",
+    aliases: [],
+    label: "Phỏng vấn phản biện",
+    allowed_modes: ["web_lead", "hybrid", "antigravity_lead"],
+    default_by_tier: { low: "antigravity_lead", medium: "hybrid", high: "web_lead" },
+    locked_reason: "",
+  },
+  {
+    command: "/boost",
+    aliases: [],
+    label: "Suy luận tăng cường",
+    allowed_modes: ["web_lead", "hybrid", "antigravity_lead"],
+    default_by_tier: { low: "antigravity_lead", medium: "hybrid", high: "web_lead" },
+    locked_reason: "",
+  },
+  {
+    command: "/teamwork",
+    aliases: [],
+    label: "Điều phối đa tác nhân",
+    allowed_modes: ["hybrid", "antigravity_lead", "antigravity_only"],
+    default_by_tier: { low: "antigravity_only", medium: "hybrid", high: "hybrid" },
+    locked_reason: "",
+  },
+  {
+    command: "/goal",
+    aliases: [],
+    label: "Vòng lặp mục tiêu tự kiểm",
+    allowed_modes: ["hybrid", "antigravity_lead", "antigravity_only"],
+    default_by_tier: { low: "antigravity_only", medium: "hybrid", high: "hybrid" },
+    locked_reason: "",
+  },
+  {
+    command: "/learn",
+    aliases: [],
+    label: "Đúc kết quy tắc & kỹ năng",
+    allowed_modes: ["hybrid", "antigravity_lead", "antigravity_only"],
+    default_by_tier: { low: "antigravity_only", medium: "antigravity_lead", high: "hybrid" },
+    locked_reason: "",
+  },
+  {
+    command: "/browser",
+    aliases: [],
+    label: "Tương tác trình duyệt trực tiếp",
+    allowed_modes: ["antigravity_only"],
+    default_by_tier: { low: "antigravity_only", medium: "antigravity_only", high: "antigravity_only" },
+    locked_reason: "Gemini Web không có quyền điều khiển trình duyệt/DevTools trực tiếp; chỉ AGY thực thi.",
+  },
+  {
+    command: "/schedule",
+    aliases: [],
+    label: "Lập lịch & hẹn giờ nền",
+    allowed_modes: ["antigravity_only"],
+    default_by_tier: { low: "antigravity_only", medium: "antigravity_only", high: "antigravity_only" },
+    locked_reason: "Gemini Web không có cron/timer runtime; chỉ AGY tạo và quản lý lịch nền.",
+  },
+  {
+    command: "/compact",
+    aliases: [],
+    label: "Nén & bàn giao phiên mới",
+    allowed_modes: ["antigravity_only"],
+    default_by_tier: { low: "antigravity_only", medium: "antigravity_only", high: "antigravity_only" },
+    locked_reason: "Chỉ AGY/Host nén ngữ cảnh phiên hoặc điều phối bàn giao 1-click.",
+  },
+];
+
+const _SLASH_SPEC_BY_CMD = Object.fromEntries(
+  SLASH_COMMAND_SPECS_LOCAL.map((s) => [s.command, s])
+);
+
 const CALLOUT_META = {
   NOTE: { cls: "callout-note", label: "Note", icon: ICON_INFO },
   TIP: { cls: "callout-tip", label: "Tip", icon: ICON_TIP },
@@ -68,10 +207,16 @@ const state = {
     selected_model: "auto",
     thinking_level: "high",
     attach_pill: false,
+    pill_permission: DEFAULT_PILL_PERMISSION,
+    command_overrides: {},
     sync_transcript: true,
     auto_compact_guard: true,
     compact_threshold_pct: 75,
   },
+  delegationMatrix: null,
+  lastPillSignature: "",
+  slashMatrixExpanded: false,
+  savePrefsSeq: 0,
   contextHealth: null,
   snoozedCheckpointCount: -1,
   compactModal: null,
@@ -403,11 +548,24 @@ function applyPayload(payload, { fromPinnedFetch = false, accountOnly = false } 
   if (payload.quotas && typeof payload.quotas === "object") {
     state.quotas = payload.quotas;
   }
+  const hadPill = Boolean(state.lastPillSignature) || Boolean(state.prefs.attach_pill);
   if (payload.prefs && typeof payload.prefs === "object") {
-    state.prefs = { ...state.prefs, ...payload.prefs };
+    state.prefs = {
+      ...state.prefs,
+      ...payload.prefs,
+      pill_permission: normalizePillPermission(
+        payload.prefs.pill_permission ?? state.prefs.pill_permission
+      ),
+      command_overrides: sanitizeCommandOverrides(
+        payload.prefs.command_overrides ?? state.prefs.command_overrides
+      ),
+    };
     if (typeof payload.prefs.sync_transcript === "boolean" && !state.pinnedConversationId) {
       state.syncTranscript = payload.prefs.sync_transcript;
     }
+  }
+  if (payload.delegation_matrix && typeof payload.delegation_matrix === "object") {
+    state.delegationMatrix = payload.delegation_matrix;
   }
   if (Array.isArray(payload.degraded_models)) {
     state.degradedModels = payload.degraded_models;
@@ -422,6 +580,14 @@ function applyPayload(payload, { fromPinnedFetch = false, accountOnly = false } 
 
   if (accountOnly) {
     render();
+    if (!state.prefs.attach_pill) {
+      state.lastPillSignature = "";
+      if (hadPill && state.hostCaps?.updateModelContext) {
+        syncComposerPill(false);
+      }
+    } else if (state.hostCaps?.updateModelContext) {
+      syncComposerPill(true);
+    }
     return;
   }
 
@@ -559,25 +725,199 @@ function applyPayload(payload, { fromPinnedFetch = false, accountOnly = false } 
   }
   render();
 
+  if (!state.prefs.attach_pill) {
+    state.lastPillSignature = "";
+    if (hadPill && state.hostCaps?.updateModelContext) {
+      syncComposerPill(false);
+    }
+  } else if (state.hostCaps?.updateModelContext) {
+    syncComposerPill(true);
+  }
+
   if (payload.active_job?.job_id && payload.active_job.status === "running" && !state.busyChat) {
     attachToRunningJob(payload.active_job.job_id, payload.active_job.stage, payload.active_job);
   }
 }
 
-function buildPillText() {
-  const m = modelMeta(state.prefs.selected_model);
-  const e = effortMeta(state.prefs.thinking_level);
+function normalizePillPermission(value, fallback = DEFAULT_PILL_PERMISSION) {
+  if (typeof value === "string") {
+    const cand = value.trim().toLowerCase();
+    if (VALID_PILL_PERMISSIONS.includes(cand)) return cand;
+  }
+  if (typeof fallback === "string") {
+    const fb = fallback.trim().toLowerCase();
+    if (VALID_PILL_PERMISSIONS.includes(fb)) return fb;
+  }
+  return DEFAULT_PILL_PERMISSION;
+}
+
+function sanitizeCommandOverrides(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const rawNorm = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof k !== "string" || typeof v !== "string") continue;
+    let cmd = k.trim().toLowerCase();
+    if (!cmd) continue;
+    if (!cmd.startsWith("/")) cmd = "/" + cmd;
+    const spec = _SLASH_SPEC_BY_CMD[cmd];
+    if (!spec) continue;
+    const mode = v.trim().toLowerCase();
+    if (!VALID_ALLOCATION_MODES.includes(mode)) continue;
+    if (spec.allowed_modes.includes(mode)) {
+      rawNorm[cmd] = mode;
+    }
+  }
+  const cleaned = {};
+  for (const spec of SLASH_COMMAND_SPECS_LOCAL) {
+    if (Object.prototype.hasOwnProperty.call(rawNorm, spec.command)) {
+      cleaned[spec.command] = rawNorm[spec.command];
+    }
+  }
+  return cleaned;
+}
+
+function resolveCommandAllocationLocal(pillPermission, commandOverrides) {
+  const normPerm = normalizePillPermission(pillPermission);
+  const cleanOverrides = sanitizeCommandOverrides(commandOverrides);
+  return SLASH_COMMAND_SPECS_LOCAL.map((spec) => {
+    const defaultMode = spec.default_by_tier[normPerm];
+    const explicitOverride = Object.prototype.hasOwnProperty.call(cleanOverrides, spec.command);
+    const mode = explicitOverride ? cleanOverrides[spec.command] : defaultMode;
+    const modeMeta = ALLOCATION_MODE_META_LOCAL[mode] || ALLOCATION_MODE_META_LOCAL.hybrid;
+    return {
+      command: spec.command,
+      aliases: [...spec.aliases],
+      label: spec.label,
+      mode,
+      mode_label: modeMeta.label,
+      default_mode: defaultMode,
+      is_overridden: Boolean(explicitOverride && mode !== defaultMode),
+      explicit_override: explicitOverride,
+      allowed_modes: [...spec.allowed_modes],
+      locked: spec.allowed_modes.length <= 1,
+      locked_reason: spec.locked_reason || "",
+    };
+  });
+}
+
+function pySortJsonStringify(obj) {
+  const keys = Object.keys(obj).sort();
+  if (!keys.length) return "{}";
+  return "{" + keys.map((k) => `${JSON.stringify(k)}: ${JSON.stringify(obj[k])}`).join(", ") + "}";
+}
+
+function computePillSignatureLocal(prefs = state.prefs) {
+  const src = prefs && typeof prefs === "object" ? prefs : {};
+  const selModel = String(src.selected_model || "auto").trim() || "auto";
+  const thinkRaw = String(src.thinking_level || "high").trim().toLowerCase();
+  const thinking = EFFORTS.some((e) => e.id === thinkRaw) ? thinkRaw : "high";
+  const normPerm = normalizePillPermission(src.pill_permission);
+  const cleanOverrides = sanitizeCommandOverrides(src.command_overrides);
+  return `${selModel}|${thinking}|${normPerm}|${pySortJsonStringify(cleanOverrides)}`;
+}
+
+function compactModelLabel(value, maxLen = 48) {
+  const text = String(value || "").trim().replace(/\s+/g, " ") || "auto";
+  if (text.length <= maxLen) return text;
+  return text.slice(0, Math.max(1, maxLen - 1)).trimEnd() + "…";
+}
+
+function buildPillDirectiveLocal(prefs = state.prefs) {
+  const src = prefs && typeof prefs === "object" ? prefs : {};
+  const rawModel = String(src.selected_model || "auto").trim() || "auto";
+  const selKey = rawModel.toLowerCase();
+  const foundModel = MODELS.find((m) => m.id === selKey);
+  const modelInfo = foundModel
+    ? {
+        name: compactModelLabel(foundModel.name, 48),
+        short: compactModelLabel(foundModel.short, 48),
+      }
+    : {
+        name: compactModelLabel(rawModel, 48),
+        short: compactModelLabel(rawModel, 48),
+      };
+  const thinkRaw = String(src.thinking_level || "high").trim().toLowerCase();
+  const thinkObj = EFFORTS.find((e) => e.id === thinkRaw) || EFFORTS[2];
+  const thinkLabel = thinkObj.label;
+
+  const normPerm = normalizePillPermission(src.pill_permission);
+  const tier = TIER_META_LOCAL[normPerm];
+  const resolved = resolveCommandAllocationLocal(normPerm, src.command_overrides);
+
+  const webCmds = [];
+  const hybridCmds = [];
+  const agyCmds = [];
+  for (const item of resolved) {
+    const grp = (ALLOCATION_MODE_META_LOCAL[item.mode] || {}).group || "antigravity";
+    if (grp === "web") webCmds.push(item.command);
+    else if (grp === "hybrid") hybridCmds.push(item.command);
+    else agyCmds.push(item.command);
+  }
+  const summaryParts = [];
+  if (webCmds.length) summaryParts.push("Web: " + webCmds.join(","));
+  if (hybridCmds.length) summaryParts.push("Song song: " + hybridCmds.join(","));
+  if (agyCmds.length) summaryParts.push("AGY: " + agyCmds.join(","));
+  const summaryLine = summaryParts.join(" | ");
+
+  const label = `Gemini Web · ${modelInfo.short} (${thinkLabel}) · ${tier.badge}`;
+  const description = `Phân quyền ${tier.label} — ${tier.description}`;
+  const cfgNote = `Cấu hình: ${modelInfo.name}, Thinking: ${thinkLabel}.`;
+  const kg4Note =
+    'Chung cho Pill dùng model="panel"; riêng lệnh /kg4 (/g4, kg4:) giữ model="gemini-4", extended_thinking=True.';
+  const boundaryNote =
+    "Giới hạn thực: Gemini Web chỉ suy luận/nghiên cứu và đọc chỉ-đọc; " +
+    "AGY giữ toàn quyền ghi file, chạy shell/test, /browser, /schedule, /compact và điều phối subagent /teamwork.";
+
+  let coreRule = "";
+  if (normPerm === "low") {
+    coreRule =
+      "[PILL GEMINI WEB · QUYỀN THẤP (TƯ VẤN)] " +
+      "AGY chủ trì đọc repo, lập kế hoạch, sửa file, gỡ lỗi và chạy test. " +
+      'Chỉ gọi `gemini_web_ask` (`model="panel"`, kèm `conversation_id`, `workspace_dir`) ' +
+      "hoặc `gemini_web_deep_research` khi người dùng yêu cầu, cần nghiên cứu ngoài hoặc tham khảo ý kiến thứ 2.";
+  } else if (normPerm === "medium") {
+    coreRule =
+      "[PILL GEMINI WEB · QUYỀN TRUNG BÌNH (ĐỒNG DẪN)] " +
+      "Với tác vụ thiết kế, lập kế hoạch, refactor nhiều file hoặc gỡ lỗi phức tạp, " +
+      'hãy gọi `gemini_web_ask` (hoặc `gemini_web_chat` nếu đa lượt; truyền `model="panel"`, `conversation_id`, `workspace_dir`) ' +
+      "để Gemini Web suy luận/viết code mẫu trước khi AGY tinh chỉnh theo repo và sửa file. Sửa nhỏ 1 dòng làm trực tiếp.";
+  } else {
+    coreRule =
+      "[PILL GEMINI WEB · QUYỀN CAO (WEB CHỦ TRÌ SUY LUẬN)] " +
+      "Gemini Web là Brain, AGY chỉ là Hands. Với mọi tác vụ không tầm thường, KHÔNG tự suy luận hay tự thiết kế cục bộ: " +
+      "chỉ đọc dữ liệu thô còn thiếu để cung cấp sự thật nền, rồi gọi `gemini_web_ask`/`gemini_web_chat` " +
+      '(`model="panel"`, `conversation_id`, `workspace_dir`). ' +
+      "AGY áp dụng đúng patch/bước Web trả về, bắt buộc chạy build/test thật để kiểm chứng và gửi lại lỗi thô cho Web nếu thất bại.";
+  }
+
+  let text = `${coreRule}\n${cfgNote} ${kg4Note}\n${boundaryNote}\nPhân bổ slash: ${summaryLine}`;
+  if (text.length > MAX_PILL_DIRECTIVE_CHARS) {
+    text = text.slice(0, MAX_PILL_DIRECTIVE_CHARS - 1).trimEnd() + "…";
+  }
+
   return {
-    label: `Gemini Web · ${m.short} (${e.label})`,
-    text: `[CHẾ ĐỘ GEMINI WEB ĐANG BẬT] Với yêu cầu này, hãy ưu tiên gọi MCP tool \`gemini_web_ask\` (server \`gemini-web\`, truyền \`model="panel"\`) để Gemini Web thực hiện phần suy luận / thiết kế / viết code dài bằng quota Gemini Web trước (cấu hình hiện tại: ${m.name}, Thinking: ${e.label}), sau đó bạn mới dùng kết quả đó để ghi file hoặc chạy lệnh trong workspace.`,
+    label,
+    description,
+    text,
+    summary_line: summaryLine,
   };
 }
 
-async function syncComposerPill(enable) {
+function buildPillText() {
+  const sig = computePillSignatureLocal(state.prefs);
+  if (state.delegationMatrix?.pill_preview && state.delegationMatrix.signature === sig) {
+    return state.delegationMatrix.pill_preview;
+  }
+  return buildPillDirectiveLocal(state.prefs);
+}
+
+async function syncComposerPill(enable, { force = false } = {}) {
   if (!state.hostCaps?.updateModelContext) return;
   try {
     if (enable) {
-      const { label, text } = buildPillText();
+      const sig = computePillSignatureLocal(state.prefs);
+      if (!force && state.lastPillSignature === sig) return;
+      const { label, description, text } = buildPillText();
       await app.updateModelContext({
         content: [
           {
@@ -586,13 +926,15 @@ async function syncComposerPill(enable) {
             _meta: {
               "com.google.antigravity/ui": {
                 label,
-                description: "Tự động đẩy phần suy luận/viết code nặng sang Google Gemini Web MCP",
+                description: description || "Tự động đẩy phần suy luận/viết code nặng sang Google Gemini Web MCP",
               },
             },
           },
         ],
       });
+      state.lastPillSignature = sig;
     } else {
+      state.lastPillSignature = "";
       await app.updateModelContext({ content: [] });
     }
   } catch (err) {
@@ -786,7 +1128,18 @@ function applyDirectChatPayload(payload) {
 }
 
 async function savePrefs(partial, updatePillIfActive = true) {
-  const next = { ...state.prefs, ...partial };
+  const reqSeq = ++state.savePrefsSeq;
+  const prevPrefs = {
+    ...state.prefs,
+    command_overrides: { ...(state.prefs.command_overrides || {}) },
+  };
+  const prevMatrix = state.delegationMatrix;
+  const rawNext = { ...state.prefs, ...partial };
+  const next = {
+    ...rawNext,
+    pill_permission: normalizePillPermission(rawNext.pill_permission),
+    command_overrides: sanitizeCommandOverrides(rawNext.command_overrides),
+  };
   state.prefs = next;
   render();
   try {
@@ -796,21 +1149,51 @@ async function savePrefs(partial, updatePillIfActive = true) {
         selected_model: next.selected_model,
         thinking_level: next.thinking_level,
         attach_pill: Boolean(next.attach_pill),
+        pill_permission: next.pill_permission,
+        command_overrides: next.command_overrides,
         sync_transcript: Boolean(state.syncTranscript),
         auto_compact_guard: Boolean(next.auto_compact_guard),
         compact_threshold_pct: Number(next.compact_threshold_pct || 75),
       },
       20000
     );
+    if (reqSeq !== state.savePrefsSeq) return;
     const payload = parseStructured(res);
+    if (res?.isError || payload?.ok === false) {
+      throw new Error(payload?.error || "Không thể lưu tùy chọn");
+    }
     if (payload?.prefs) {
-      state.prefs = { ...state.prefs, ...payload.prefs };
+      state.prefs = {
+        ...state.prefs,
+        ...payload.prefs,
+        pill_permission: normalizePillPermission(
+          payload.prefs.pill_permission ?? state.prefs.pill_permission
+        ),
+        command_overrides: sanitizeCommandOverrides(
+          payload.prefs.command_overrides ?? state.prefs.command_overrides
+        ),
+      };
     }
-    if (updatePillIfActive && state.prefs.attach_pill) {
-      await syncComposerPill(true);
+    if (payload?.delegation_matrix && typeof payload.delegation_matrix === "object") {
+      state.delegationMatrix = payload.delegation_matrix;
     }
+    if (state.prefs.attach_pill) {
+      if (updatePillIfActive || !prevPrefs.attach_pill) {
+        await syncComposerPill(true);
+      }
+    } else {
+      state.lastPillSignature = "";
+      if (prevPrefs.attach_pill || Object.prototype.hasOwnProperty.call(partial || {}, "attach_pill")) {
+        await syncComposerPill(false);
+      }
+    }
+    if (reqSeq !== state.savePrefsSeq) return;
     render();
   } catch (err) {
+    if (reqSeq !== state.savePrefsSeq) return;
+    state.prefs = prevPrefs;
+    state.delegationMatrix = prevMatrix;
+    render();
     showToast("Lỗi lưu tùy chọn: " + (err?.message || err), true);
   }
 }
@@ -1435,12 +1818,25 @@ async function maybeGateWithCompact(actionSpec) {
   return true;
 }
 
-function buildHandoverPromptMessage(handoverMd, shortId, actionSpec) {
+function buildPermissionAwareDirective(cidNote = "") {
   const m = modelMeta(state.prefs.selected_model);
   const e = effortMeta(state.prefs.thinking_level);
+  const perm = normalizePillPermission(state.prefs.pill_permission);
+  const tier = TIER_META_LOCAL[perm];
+  const cfg = `\`model="panel"\` — ${m.name}, Thinking: ${e.label}${cidNote}`;
+  if (perm === "low") {
+    return `[Cấp quyền ${tier.label}] AGY chủ trì thực hiện; chỉ gọi MCP tool \`gemini_web_ask\` (server \`gemini-web\`, ${cfg}) khi cần ý kiến thứ 2, nghiên cứu ngoài hoặc lệnh \`/kg4\` (\`model="gemini-4"\`).`;
+  }
+  if (perm === "high") {
+    return `[Cấp quyền ${tier.label} · Web chủ trì suy luận] Gemini Web là Brain, AGY là Hands — không tự suy luận cục bộ cho tác vụ phức tạp; hãy gom sự thật thô còn thiếu rồi gọi MCP tool \`gemini_web_ask\` (server \`gemini-web\`, ${cfg}; riêng \`/kg4\` dùng \`model="gemini-4"\`), áp dụng đúng giải pháp trả về vào workspace và chạy build/test thật để kiểm chứng.`;
+  }
+  return `[Cấp quyền ${tier.label}] Dùng MCP tool \`gemini_web_ask\` (server \`gemini-web\`, ${cfg}; riêng \`/kg4\` dùng \`model="gemini-4"\`) để Gemini Web suy luận/thiết kế trước bằng quota Gemini Web, sau đó AGY tinh chỉnh theo repo và áp dụng vào workspace.`;
+}
+
+function buildHandoverPromptMessage(handoverMd, shortId, actionSpec) {
   const base = String(handoverMd || "").trim();
   if (actionSpec?.kind === "send_agent") {
-    return `${base}\n\n---\n\nDùng tool \`gemini_web_ask\` (server \`gemini-web\`, truyền \`model="panel"\` — ${m.name}, Thinking: ${e.label}) để thiết kế/giải quyết yêu cầu sau bằng quota Gemini Web trước, rồi áp dụng kết quả vào workspace:\n\n${actionSpec.text}`;
+    return `${base}\n\n---\n\n${buildPermissionAwareDirective("")}\n\nYêu cầu:\n${actionSpec.text}`;
   }
   if (actionSpec?.kind === "forward_agent") {
     return `${base}\n\n---\n\nDưới đây là kết quả/code do Google Gemini Web thiết kế sẵn. Hãy áp dụng trực tiếp vào workspace (kiểm tra file đích rồi ghi/chỉnh sửa):\n\n${actionSpec.replyText}`;
@@ -1904,10 +2300,8 @@ async function sendTaskToAgent(overrideOpts = null) {
     if (gated) return;
   }
   const shouldClear = isOverride ? Boolean(overrideOpts.clearComposer) : true;
-  const m = modelMeta(state.prefs.selected_model);
-  const e = effortMeta(state.prefs.thinking_level);
   const cidNote = state.pinnedConversationId
-    ? `, truyền \`conversation_id="${state.pinnedConversationId}"\``
+    ? `, \`conversation_id="${state.pinnedConversationId}"\``
     : "";
   try {
     const res = await app.sendMessage({
@@ -1915,7 +2309,7 @@ async function sendTaskToAgent(overrideOpts = null) {
       content: [
         {
           type: "text",
-          text: `Dùng tool \`gemini_web_ask\` (server \`gemini-web\`, truyền \`model="panel"\` — ${m.name}, Thinking: ${e.label}${cidNote}) để thiết kế/giải quyết yêu cầu sau bằng quota Gemini Web trước, rồi áp dụng kết quả vào workspace:\n\n${text}`,
+          text: `${buildPermissionAwareDirective(cidNote)}\n\nYêu cầu:\n${text}`,
         },
       ],
     });
@@ -2470,6 +2864,12 @@ function renderTopBar() {
     typeof weeklyPct === "number" ? `${tierShort} · ${weeklyPct}%` : tierShort;
 
   const showFollowHost = state.syncTranscript && state.pinSource === "manual";
+  const pillOn = Boolean(state.prefs.attach_pill);
+  const normPerm = normalizePillPermission(state.prefs.pill_permission);
+  const tierMeta = TIER_META_LOCAL[normPerm];
+  const pillBadgeHtml = pillOn
+    ? `<span class="pill-tier-badge pill-tier-${escapeHtml(normPerm)}" title="${escapeHtml(tierMeta.label)} · ${escapeHtml(tierMeta.brain_owner)}">Pill: ${escapeHtml(tierMeta.topbar_badge)}</span>`
+    : "";
 
   topBar.innerHTML = `
     <div class="brand">
@@ -2491,6 +2891,7 @@ function renderTopBar() {
         <span class="count-badge">${artifactsCount}</span>
       </button>
       <button type="button" id="btnSettingsPopover" class="top-btn ${state.settingsOpen ? "active" : ""}" title="Quota & Cài đặt">
+        ${pillBadgeHtml}
         <span>${escapeHtml(quotaLabel)}</span>
         ${ICON_SLIDERS}
       </button>
@@ -3149,6 +3550,107 @@ function renderSettingsPopover() {
   const guardOn = state.prefs.auto_compact_guard !== false;
   const guardThr = Number(state.prefs.compact_threshold_pct || 75);
 
+  const normPerm = normalizePillPermission(state.prefs.pill_permission);
+  const cleanOverrides = sanitizeCommandOverrides(state.prefs.command_overrides);
+  const overrideCount = Object.keys(cleanOverrides).length;
+  const tierMeta = TIER_META_LOCAL[normPerm];
+  const localSig = computePillSignatureLocal(state.prefs);
+  const matrixCommands =
+    state.delegationMatrix?.signature === localSig &&
+    Array.isArray(state.delegationMatrix?.commands)
+      ? state.delegationMatrix.commands
+      : resolveCommandAllocationLocal(normPerm, cleanOverrides);
+
+  const modeBadgeClass = (mode) => {
+    const grp = (ALLOCATION_MODE_META_LOCAL[mode] || {}).group || "antigravity";
+    if (grp === "web") return "mode-web";
+    if (grp === "hybrid") return "mode-hybrid";
+    return "mode-agy";
+  };
+  const modeBadgeText = (mode) =>
+    (ALLOCATION_MODE_META_LOCAL[mode] || ALLOCATION_MODE_META_LOCAL.antigravity_only).badge_label;
+
+  const matrixRowsHtml = matrixCommands
+    .map((item) => {
+      const cmd = item.command;
+      const mode = item.mode;
+      const allowed = Array.isArray(item.allowed_modes) ? item.allowed_modes : [mode];
+      const locked = allowed.length <= 1 || Boolean(item.locked);
+      const hasExplicit = Object.prototype.hasOwnProperty.call(cleanOverrides, cmd);
+      const ctrlHtml = locked
+        ? `<span class="slash-lock-badge" title="${escapeHtml(item.locked_reason || "Khóa theo năng lực thực tế của hệ thống")}">${ICON_LOCK}<span>Khóa theo năng lực</span></span>`
+        : `<select class="slash-select" data-cmd-override="${escapeHtml(cmd)}" title="Chọn chế độ điều phối cho ${escapeHtml(cmd)}">
+             <option value="default" ${!hasExplicit ? "selected" : ""}>Mặc định (theo cấp quyền · ${escapeHtml(modeBadgeText(item.default_mode || mode))})</option>
+             ${allowed
+               .map(
+                 (m) =>
+                   `<option value="${escapeHtml(m)}" ${hasExplicit && cleanOverrides[cmd] === m ? "selected" : ""}>${escapeHtml(modeBadgeText(m))}</option>`
+               )
+               .join("")}
+           </select>`;
+
+      return `
+        <div class="slash-row">
+          <div class="slash-row-head">
+            <span class="slash-cmd-title">
+              <span class="slash-cmd-name">${escapeHtml(cmd)}</span>
+              <span class="slash-cmd-label" title="${escapeHtml(item.label || "")}">${escapeHtml(item.label || "")}</span>
+            </span>
+            <span class="slash-mode-badge ${modeBadgeClass(mode)}">${escapeHtml(modeBadgeText(mode))}</span>
+          </div>
+          <div class="slash-row-ctrl">${ctrlHtml}</div>
+        </div>
+      `;
+    })
+    .join("");
+
+  const pillPanelHtml = canPill
+    ? `
+      <button type="button" id="btnTogglePillPref" class="setting-row ${pillOn ? "on" : ""}">
+        <span>Gắn pill Gemini Web vào ô chat</span>
+        <span class="setting-state">${pillOn ? "BẬT" : "TẮT"}</span>
+      </button>
+      <div class="pill-perm-panel ${pillOn ? "" : "dimmed"}">
+        <div class="pill-perm-head">
+          <span>Cấp quyền Pill (Brain / Hands)</span>
+          <span>${pillOn ? escapeHtml(tierMeta.badge) : "Đang tắt pill"}</span>
+        </div>
+        <div id="pillPermissionGroup" class="pill-perm-group" role="group" aria-label="Cấp quyền Pill Gemini Web">
+          ${VALID_PILL_PERMISSIONS.map((perm) => {
+            const tm = TIER_META_LOCAL[perm];
+            return `<button type="button" class="pill-perm-btn ${normPerm === perm ? "active" : ""}" data-pill-perm="${escapeHtml(perm)}">${escapeHtml(tm.label)}</button>`;
+          }).join("")}
+        </div>
+        <p class="pill-perm-desc">
+          <strong>${escapeHtml(tierMeta.brain_owner)}</strong> · Hands: <strong>${escapeHtml(tierMeta.hands_owner)}</strong>. ${escapeHtml(tierMeta.description)}
+        </p>
+        <div id="slashAllocSection" class="slash-alloc-section">
+          <button type="button" id="btnToggleSlashMatrix" class="slash-toggle-btn" aria-expanded="${state.slashMatrixExpanded ? "true" : "false"}">
+            <span>Phân bổ lệnh Slash (${matrixCommands.length} lệnh)</span>
+            <span class="slash-toggle-meta">
+              ${overrideCount > 0 ? `<span class="count-badge">${overrideCount} tùy chỉnh</span>` : ""}
+              <span>${state.slashMatrixExpanded ? "Thu gọn" : "Mở rộng"}</span>
+            </span>
+          </button>
+          ${
+            state.slashMatrixExpanded
+              ? `
+            <div class="slash-matrix-list">${matrixRowsHtml}</div>
+            ${
+              overrideCount > 0
+                ? `<div class="slash-matrix-foot">
+                     <button type="button" id="btnResetCmdOverrides" class="slash-reset-btn">Đặt lại mặc định</button>
+                   </div>`
+                : ""
+            }
+          `
+              : ""
+          }
+        </div>
+      </div>
+    `
+    : `<div class="ambiguity-desc">Mở panel từ nút + ở Side Pane để gắn pill vào ô chat chính.</div>`;
+
   pop.className = "popover open";
   pop.innerHTML = `
     <div class="pop-title">
@@ -3180,14 +3682,7 @@ function renderSettingsPopover() {
         <option value="85" ${guardThr === 85 ? "selected" : ""}>85%</option>
       </select>
     </div>
-    ${
-      canPill
-        ? `<button type="button" id="btnTogglePillPref" class="setting-row ${pillOn ? "on" : ""}">
-             <span>Gắn pill Gemini Web vào ô chat</span>
-             <span class="setting-state">${pillOn ? "BẬT" : "TẮT"}</span>
-           </button>`
-        : `<div class="ambiguity-desc">Mở panel từ nút + ở Side Pane để gắn pill vào ô chat chính.</div>`
-    }
+    ${pillPanelHtml}
   `;
 
   pop.onclick = (ev) => ev.stopPropagation();
@@ -3219,9 +3714,48 @@ function renderSettingsPopover() {
   if (btnPill) {
     btnPill.onclick = async () => {
       const nextOn = !state.prefs.attach_pill;
-      await syncComposerPill(nextOn);
-      await savePrefs({ attach_pill: nextOn }, false);
+      await savePrefs({ attach_pill: nextOn }, nextOn);
       showToast(nextOn ? "Đã gắn pill Gemini Web vào ô chat" : "Đã gỡ pill khỏi ô chat");
+    };
+  }
+  pop.querySelectorAll("[data-pill-perm]").forEach((btn) => {
+    btn.onclick = async () => {
+      const perm = normalizePillPermission(btn.dataset.pillPerm);
+      if (perm === normPerm) return;
+      await savePrefs({ pill_permission: perm }, true);
+      showToast(`Đã đặt quyền Pill: ${TIER_META_LOCAL[perm].label}`);
+    };
+  });
+  const btnToggleMatrix = el("btnToggleSlashMatrix");
+  if (btnToggleMatrix) {
+    btnToggleMatrix.onclick = () => {
+      state.slashMatrixExpanded = !state.slashMatrixExpanded;
+      renderSettingsPopover();
+    };
+  }
+  pop.querySelectorAll("[data-cmd-override]").forEach((sel) => {
+    sel.onchange = async (ev) => {
+      const cmd = sel.dataset.cmdOverride;
+      const val = String(ev.target.value || "default").trim().toLowerCase();
+      const nextOverrides = { ...(state.prefs.command_overrides || {}) };
+      if (val === "default") {
+        delete nextOverrides[cmd];
+      } else {
+        nextOverrides[cmd] = val;
+      }
+      await savePrefs({ command_overrides: nextOverrides }, true);
+      showToast(
+        val === "default"
+          ? `Đã đưa ${cmd} về mặc định theo cấp quyền`
+          : `Đã đặt ${cmd}: ${modeBadgeText(val)}`
+      );
+    };
+  });
+  const btnResetOverrides = el("btnResetCmdOverrides");
+  if (btnResetOverrides) {
+    btnResetOverrides.onclick = async () => {
+      await savePrefs({ command_overrides: {} }, true);
+      showToast("Đã đặt lại toàn bộ lệnh slash về mặc định");
     };
   }
 }
@@ -3993,6 +4527,9 @@ async function init() {
     if (ctx?.theme) applyDocumentTheme(ctx.theme);
     if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
     state.hostCaps = app.getHostCapabilities() || {};
+    if (state.prefs.attach_pill) {
+      syncComposerPill(true);
+    }
     const hostCid = extractHostCid(ctx);
     const saved = ctx?.viewState;
     let restoredFromViewState = false;
