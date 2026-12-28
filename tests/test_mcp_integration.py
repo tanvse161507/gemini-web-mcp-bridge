@@ -1384,6 +1384,277 @@ class TestMcpIntegration(unittest.IsolatedAsyncioTestCase):
             self.assertIn("hết hạn hoặc chưa xác thực", str(ctx.exception))
             self.assertIsNone(unauth_bridge._client)
 
+    async def test_canned_refusal_triggers_degradation_and_auto_fallback(self) -> None:
+        # False-positive guards: long answer or code block mentioning "mô hình ngôn ngữ" must NOT trigger refusal
+        long_ok = SimpleNamespace(
+            text="Tôi là một mô hình ngôn ngữ lớn được thiết kế để giải thích chi tiết. " + ("Nội dung kỹ thuật hữu ích. " * 15),
+            thoughts=None,
+            images=[],
+            citations=[],
+        )
+        code_ok = SimpleNamespace(
+            text="Tôi là một mô hình ngôn ngữ không thể chạy trực tiếp lệnh:\n```bash\necho hi\n```",
+            thoughts=None,
+            images=[],
+            citations=[],
+        )
+        self.assertFalse(client_mod._is_upstream_canned_refusal(long_ok))
+        self.assertFalse(client_mod._is_upstream_canned_refusal(code_ok))
+        for canned in (
+            "Tôi không được lập trình để làm điều đó.",
+            "Tôi không thể trợ giúp về điều đó, vì tôi chỉ là một mô hình ngôn ngữ.",
+            "Yêu cầu của bạn nằm ngoài khả năng tôi được lập trình. Tôi chỉ có thể tạo văn bản.",
+            "Tôi là một mô hình ngôn ngữ nên điều đó nằm ngoài mục đích mà tôi được tạo ra.",
+            "I'm not programmed to assist with that.",
+        ):
+            self.assertTrue(
+                client_mod._is_upstream_canned_refusal(
+                    SimpleNamespace(text=canned, thoughts=None, images=[], citations=[])
+                ),
+                msg=f"Expected refusal match for: {canned}",
+            )
+
+        # 1. chat() fallback on canned refusal
+        def _refusal_handler_chat(sess, prompt, ext):
+            if sess.model == "resolved:gemini-neon":
+                return SimpleNamespace(
+                    text="Tôi không được lập trình để làm điều đó.",
+                    thoughts=None,
+                    citations=[],
+                    images=[],
+                )
+            return SimpleNamespace(
+                text="Trả lời thật từ Auto",
+                thoughts="OK",
+                citations=[],
+                images=[],
+            )
+
+        b_chat = client_mod.GeminiWebBridge()
+        await b_chat.init_client()
+        self.fake_clients[-1].chat_handler = lambda s, p, e: asyncio.sleep(0, result=_refusal_handler_chat(s, p, e))
+        res_chat = await b_chat.chat("Câu hỏi", session_id="s_refusal", model="gemini-neon")
+        self.assertEqual(res_chat["text"], "Trả lời thật từ Auto")
+        self.assertEqual(res_chat["model"], "auto")
+        self.assertEqual(res_chat["fallback_from"], "gemini-neon")
+        self.assertIn("gemini-neon", b_chat.list_degraded_models())
+        self.assertEqual(b_chat.get_circuit_breaker_summary()["gemini-neon"]["last_error"], "upstream_refusal")
+
+        # 2. generate() fallback on canned refusal
+        def _refusal_handler_gen(prompt, model, ext):
+            if model == "resolved:gemini-neon":
+                return SimpleNamespace(
+                    text="Tôi không thể giúp bạn việc đó, vì tôi chỉ là một mô hình ngôn ngữ nên không có khả năng hiểu.",
+                    thoughts=None,
+                    citations=[],
+                    images=[],
+                )
+            return SimpleNamespace(
+                text="Gen thật từ Auto",
+                thoughts=None,
+                citations=[],
+                images=[],
+            )
+
+        b_gen = client_mod.GeminiWebBridge()
+        await b_gen.init_client()
+        self.fake_clients[-1].generate_handler = lambda p, m, e: asyncio.sleep(0, result=_refusal_handler_gen(p, m, e))
+        res_gen = await b_gen.generate("Câu hỏi gen", model="gemini-neon")
+        self.assertEqual(res_gen["text"], "Gen thật từ Auto")
+        self.assertEqual(res_gen["model"], "auto")
+        self.assertEqual(res_gen["fallback_from"], "gemini-neon")
+        self.assertIn("gemini-neon", b_gen.list_degraded_models())
+        self.assertEqual(b_gen.get_circuit_breaker_summary()["gemini-neon"]["last_error"], "upstream_refusal")
+
+        # 3. EphemeralChatHandle fallback on canned refusal
+        b_eph = client_mod.GeminiWebBridge()
+        await b_eph.init_client()
+        self.fake_clients[-1].chat_handler = lambda s, p, e: asyncio.sleep(0, result=_refusal_handler_chat(s, p, e))
+        ephem = await b_eph.create_ephemeral_chat(model="gemini-neon")
+        res_eph = await ephem.send_message("Câu hỏi ephem")
+        self.assertEqual(res_eph["text"], "Trả lời thật từ Auto")
+        self.assertEqual(res_eph["model"], "auto")
+        self.assertEqual(res_eph["fallback_from"], "gemini-neon")
+        self.assertIn("gemini-neon", b_eph.list_degraded_models())
+        self.assertEqual(b_eph.get_circuit_breaker_summary()["gemini-neon"]["last_error"], "upstream_refusal")
+
+    def test_resolve_model_auto_prefers_tu_dong_when_argon_missing(self) -> None:
+        m_auto = SimpleNamespace(model_name="gemini-tự-động", description="Thích ứng với nhu cầu của bạn")
+        m_hel = SimpleNamespace(model_name="gemini-helium", description="Helium")
+        m_neo = SimpleNamespace(model_name="gemini-neon", description="Neon")
+
+        class _NoArgonClient:
+            def list_models(self):
+                return [m_auto, m_hel, m_neo]
+
+            def resolve_model(self, name: str):
+                if name == "gemini-argon":
+                    raise ValueError("gemini-argon not found")
+                for m in (m_auto, m_hel, m_neo):
+                    if m.model_name == name:
+                        return m
+                raise ValueError(f"unknown {name}")
+
+        picked = self.bridge._resolve_model(_NoArgonClient(), "auto")
+        self.assertIs(picked, m_auto)
+
+        # Fallback via description/name scan when exact candidate names don't match
+        m_custom = SimpleNamespace(model_name="gemini-x", description="Chế độ Tự động thích ứng")
+
+        class _DescOnlyClient:
+            def list_models(self):
+                return [m_hel, m_custom]
+
+            def resolve_model(self, name: str):
+                raise ValueError("not found")
+
+        self.assertIs(self.bridge._resolve_model(_DescOnlyClient(), "auto"), m_custom)
+
+    async def test_transient_network_error_auto_retries_without_duplicating_turn(self) -> None:
+        self._create_user_session(self.cid_a, "Net Retry Session")
+        await self.bridge.init_client()
+        calls = {"n": 0}
+
+        async def _flaky(sess, prompt, ext):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise ConnectionResetError("stream dropped")
+            return SimpleNamespace(text="Phục hồi OK", thoughts=None, citations=[], images=[])
+
+        self.fake_clients[-1].chat_handler = _flaky
+        with patch.object(mcp_server, "CHAT_NETWORK_RETRY_BACKOFF_SEC", 0.0):
+            res = await mcp_server.app_direct_chat(
+                message="Câu hỏi sẽ bị đứt mạng 1 lần",
+                model="auto",
+                sync_transcript=True,
+                conversation_id=self.cid_a,
+                client_ts=7001,
+            )
+        self.assertFalse(res.is_error)
+        self.assertEqual(res.structured_content["reply"], "Phục hồi OK")
+        self.assertEqual(calls["n"], 2)
+        hist = client_mod.load_panel_chat_history(self.cid_a)
+        self.assertEqual([m["role"] for m in hist], ["user", "assistant"])
+
+        # Lỗi không tạm thời KHÔNG được retry
+        calls["n"] = 0
+
+        async def _fatal(sess, prompt, ext):
+            calls["n"] += 1
+            raise ValueError("lỗi logic")
+
+        self.fake_clients[-1].chat_handler = _fatal
+        with patch.object(mcp_server, "CHAT_NETWORK_RETRY_BACKOFF_SEC", 0.0):
+            res2 = await mcp_server.app_direct_chat(
+                message="Lỗi logic",
+                model="auto",
+                sync_transcript=True,
+                conversation_id=self.cid_a,
+                client_ts=7002,
+            )
+        self.assertTrue(res2.is_error)
+        self.assertEqual(calls["n"], 1)
+
+        self.assertTrue(client_mod.is_transient_network_error(ConnectionResetError("x")))
+        self.assertTrue(client_mod.is_transient_network_error(client_mod.APIError("Failed to generate contents. Status: 503")))
+        self.assertFalse(client_mod.is_transient_network_error(TimeoutError("ttft")))
+        self.assertFalse(client_mod.is_transient_network_error(ValueError("x")))
+        self.assertFalse(client_mod.is_transient_network_error(client_mod._UpstreamRefusalError("refusal")))
+
+    def test_clean_elicitations_group_xml(self) -> None:
+        raw = (
+            "1 + 1 = 2.\n\n"
+            '<ElicitationsGroup message="Nếu bạn muốn xét ngoài hệ thập phân:">\n'
+            '  <Elicitation label="Hệ nhị phân" query="1+1 nhị phân"/>\n'
+            "</ElicitationsGroup>\n"
+        )
+        self.assertEqual(client_mod._clean_model_response_text(raw), "1 + 1 = 2.")
+        partial = "Nội dung chính.\n<ElicitationsGroup message=\"đang stream"
+        self.assertEqual(client_mod._clean_model_response_text(partial), "Nội dung chính.")
+
+    async def test_model_switch_rehydrates_full_context(self) -> None:
+        self._create_user_session(self.cid_a, "Switch Rehydrate Session")
+        captured: list[tuple[str, str]] = []
+
+        class _SwitchStreamSess:
+            def __init__(self, metadata=None, model=None):
+                self.metadata = list(metadata) if metadata else []
+                self.model = model
+
+            async def send_message(self, prompt: str, extended_thinking: bool = True):
+                raise AssertionError("Should use send_message_stream")
+
+            async def send_message_stream(self, prompt: str, extended_thinking: bool = True):
+                captured.append((str(self.model), prompt))
+                if not self.metadata:
+                    self.metadata = [f"c_{len(captured)}", f"r_{len(captured)}"]
+                # When neon is tested in fallback phase, refuse so auto retry fires with fallback_message
+                if self.model == "resolved:gemini-neon" and "FORCE_REFUSE" in prompt:
+                    yield SimpleNamespace(
+                        text="Tôi không được lập trình để làm điều đó.",
+                        thoughts=None,
+                        images=[],
+                        citations=[],
+                    )
+                    return
+                yield SimpleNamespace(
+                    text="Phản hồi hoàn chỉnh",
+                    thoughts="T",
+                    images=[],
+                    citations=[],
+                )
+
+        class _SwitchStreamClient(_FakeGeminiClient):
+            def start_chat(self, metadata=None, model=None):
+                return _SwitchStreamSess(metadata=metadata, model=model)
+
+        with patch.object(client_mod, "GeminiClient", side_effect=lambda *a, **kw: _SwitchStreamClient()):
+            # Turn 1 on auto
+            r1 = await mcp_server.app_direct_chat(
+                message="TURN_ONE_CONTEXT_MARKER",
+                model="auto",
+                thinking_level="high",
+                sync_transcript=True,
+                conversation_id=self.cid_a,
+                client_ts=1001,
+            )
+            self.assertFalse(r1.is_error)
+            self.assertTrue(
+                self.bridge.will_start_fresh_remote_session(f"panel_{self.cid_a}", "gemini-neon")
+            )
+
+            # Turn 2 switches auto -> gemini-neon (starts fresh remote session -> must rehydrate!)
+            r2 = await mcp_server.app_direct_chat(
+                message="TURN_TWO_SWITCH_TO_NEON",
+                model="gemini-neon",
+                thinking_level="high",
+                sync_transcript=True,
+                conversation_id=self.cid_a,
+                client_ts=1002,
+            )
+            self.assertFalse(r2.is_error)
+            neon_prompt = captured[-1][1]
+            self.assertIn("Switch Rehydrate Session", neon_prompt)
+            self.assertIn("TURN_ONE_CONTEXT_MARKER", neon_prompt)
+            self.assertIn("TURN_TWO_SWITCH_TO_NEON", neon_prompt)
+
+            # Turn 3 stays on gemini-neon (is_initial=False) but hits mid-turn refusal fallback to auto -> must carry fallback_message history!
+            r3 = await mcp_server.app_direct_chat(
+                message="TURN_THREE_FORCE_REFUSE",
+                model="gemini-neon",
+                thinking_level="high",
+                sync_transcript=True,
+                conversation_id=self.cid_a,
+                client_ts=1003,
+            )
+            self.assertFalse(r3.is_error)
+            self.assertEqual(r3.structured_content.get("fallback_from"), "gemini-neon")
+            auto_fb_prompt = captured[-1][1]
+            self.assertEqual(captured[-1][0], "resolved:gemini-argon")
+            self.assertIn("TURN_ONE_CONTEXT_MARKER", auto_fb_prompt)
+            self.assertIn("TURN_TWO_SWITCH_TO_NEON", auto_fb_prompt)
+            self.assertIn("TURN_THREE_FORCE_REFUSE", auto_fb_prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

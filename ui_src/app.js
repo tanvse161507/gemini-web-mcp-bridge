@@ -1103,7 +1103,7 @@ function applyDirectChatPayload(payload) {
   if (payload.fallback_from) {
     msgEntry.fallback_from = payload.fallback_from;
     showToast(
-      `Model ${modelMeta(payload.fallback_from).short} đang phản hồi chậm trên Google Web, đã tự chuyển sang Tự động`
+      `Model ${modelMeta(payload.fallback_from).short} đang gặp sự cố/từ chối trên Google Web, đã tự chuyển sang Tự động`
     );
   }
   if (typeof payload.active_thread_id === "string") {
@@ -3666,7 +3666,7 @@ function renderSettingsPopover() {
     </div>
     <div class="pop-title"><span>Tích hợp Antigravity</span></div>
     <button type="button" id="btnToggleSyncPref" class="setting-row ${syncOn ? "on" : ""}">
-      <span>Đọc ngữ cảnh phiên hiện tại</span>
+      <span>Đọc ngữ cảnh phiên hiện tại${syncOn ? "" : " (Chat độc lập)"}</span>
       <span class="setting-state">${syncOn ? "BẬT" : "TẮT"}</span>
     </button>
     <button type="button" id="btnToggleCompactGuard" class="setting-row ${guardOn ? "on" : ""}">
@@ -3707,6 +3707,11 @@ function renderSettingsPopover() {
       state.syncTranscript ? state.pinnedConversationId || "" : "",
       state.pinSource || "manual",
       true
+    );
+    showToast(
+      state.syncTranscript
+        ? "Đã bật đọc ngữ cảnh phiên hiện tại"
+        : "Đã chuyển sang chế độ Chat độc lập"
     );
     renderSettingsPopover();
   };

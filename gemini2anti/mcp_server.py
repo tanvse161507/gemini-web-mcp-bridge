@@ -27,6 +27,7 @@ except (ImportError, ModuleNotFoundError):
 
 from gemini2anti.client import (
     bridge,
+    is_transient_network_error,
     load_panel_prefs,
     save_panel_prefs,
     resolve_thinking_and_prompt,
@@ -1326,7 +1327,42 @@ def _accepts_kwarg(fn: Any, kw: str) -> bool:
         return False
 
 
+CHAT_NETWORK_MAX_RETRIES = 2
+CHAT_NETWORK_RETRY_BACKOFF_SEC = 1.5
+
+
 async def _call_bridge_chat(
+    *,
+    on_retry: Optional[Callable[[int, BaseException], None]] = None,
+    max_retries: int = CHAT_NETWORK_MAX_RETRIES,
+    **kwargs: Any,
+) -> Dict[str, Any]:
+    """Gọi bridge.chat có tự thử lại khi đứt kết nối tạm thời (phiên chỉ commit khi thành công nên không trùng lượt)."""
+    attempt = 0
+    while True:
+        try:
+            return await _call_bridge_chat_once(**kwargs)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            ev = kwargs.get("cancel_event")
+            if (
+                attempt >= max_retries
+                or not is_transient_network_error(exc)
+                or (ev is not None and ev.is_set())
+            ):
+                raise
+            attempt += 1
+            logger.warning("Đứt kết nối Gemini Web (%s), tự thử lại lần %d/%d", exc, attempt, max_retries)
+            if on_retry is not None:
+                try:
+                    on_retry(attempt, exc)
+                except Exception:
+                    pass
+            await asyncio.sleep(CHAT_NETWORK_RETRY_BACKOFF_SEC * attempt)
+
+
+async def _call_bridge_chat_once(
     *,
     message: str,
     session_id: str,
@@ -1336,6 +1372,7 @@ async def _call_bridge_chat(
     cancel_event: Optional[asyncio.Event] = None,
     stream_progress_cb: Optional[Callable[[int, bool], None]] = None,
     stream_chunk_cb: Optional[Callable[[str, Optional[str]], None]] = None,
+    fallback_message: Optional[str] = None,
 ) -> Dict[str, Any]:
     if bridge.get_session_generation(session_id) != expected_generation:
         return {
@@ -1361,6 +1398,8 @@ async def _call_bridge_chat(
         kwargs["stream_progress_cb"] = stream_progress_cb
     if stream_chunk_cb is not None and _accepts_kwarg(bridge.chat, "stream_chunk_cb"):
         kwargs["stream_chunk_cb"] = stream_chunk_cb
+    if fallback_message is not None and _accepts_kwarg(bridge.chat, "fallback_message"):
+        kwargs["fallback_message"] = fallback_message
     return await bridge.chat(**kwargs)
 
 
@@ -1599,9 +1638,19 @@ async def _execute_direct_chat_core(
         ):
             await bridge.restore_session_checkpoint(eff_session_id, last_cp)
 
-    need_panel_rehydrate = (not bridge.has_session(eff_session_id)) and bool(prior_history_raw)
+    will_reset_remote = (
+        bridge.will_start_fresh_remote_session(eff_session_id, sel_model)
+        if hasattr(bridge, "will_start_fresh_remote_session")
+        else (not bridge.has_session(eff_session_id))
+    )
+    need_panel_rehydrate = will_reset_remote and bool(prior_history_raw)
     rehydrated_panel_block = (
         _format_prior_panel_history(prior_history_raw) if need_panel_rehydrate else ""
+    )
+    fallback_panel_block = (
+        _format_prior_panel_history(prior_history_raw)
+        if (not need_panel_rehydrate and bool(prior_history_raw))
+        else rehydrated_panel_block
     )
     cp_before = bridge.get_session_checkpoint(eff_session_id)
     gen_before = bridge.get_session_generation(eff_session_id)
@@ -1667,7 +1716,7 @@ async def _execute_direct_chat_core(
         _emit_live("preparing", f"Đang đọc ngữ cảnh phiên #{active_conv['short_id']}...")
         saved_ws = await async_load_session_workspaces(conv_key)
         prev_step = bridge.get_synced_step(eff_session_id)
-        is_initial = (not bridge.has_session(eff_session_id)) or (prev_step is None)
+        is_initial = will_reset_remote or (prev_step is None)
 
         def _prep_session_context() -> Tuple[SafeSessionReader, str, List[Dict[str, Any]], Dict[str, Any]]:
             ws_roots = discover_session_workspaces(conv_key, explicit_dirs=saved_ws or None)
@@ -1704,6 +1753,12 @@ async def _execute_direct_chat_core(
         return _cancelled_result()
 
     ext, final_prompt = resolve_thinking_and_prompt(prompt_to_send, sel_thinking)
+    fallback_prompt_raw = (
+        f"{fallback_panel_block}\n\n{prompt_to_send}"
+        if (fallback_panel_block and not need_panel_rehydrate)
+        else prompt_to_send
+    )
+    _, fallback_final_prompt = resolve_thinking_and_prompt(fallback_prompt_raw, sel_thinking)
 
     t0 = time.time()
     round_counter = {"n": 0}
@@ -1760,6 +1815,13 @@ async def _execute_direct_chat_core(
             )
             _emit_live(phase, stage_txt)
 
+        def _on_net_retry(attempt_no: int, _exc: BaseException) -> None:
+            live_box["current_partial_text"] = ""
+            _emit_live(
+                "thinking",
+                f"Mất kết nối tạm thời tới Gemini Web — đang tự kết nối lại (lần {attempt_no}/{CHAT_NETWORK_MAX_RETRIES})...",
+            )
+
         def _on_round_tools(items: List[Dict[str, Any]]) -> None:
             live_box["live_inspected"] = list(items)
             live_box["current_partial_text"] = ""
@@ -1768,6 +1830,7 @@ async def _execute_direct_chat_core(
         if reader is not None:
             async def _send_panel(p: str) -> Dict[str, Any]:
                 _begin_round()
+                use_fallback = fallback_final_prompt if round_counter["n"] == 1 else None
                 try:
                     round_res = await _call_bridge_chat(
                         message=p,
@@ -1778,6 +1841,8 @@ async def _execute_direct_chat_core(
                         cancel_event=cancel_event,
                         stream_progress_cb=_on_stream_progress,
                         stream_chunk_cb=_on_stream_chunk,
+                        fallback_message=use_fallback,
+                        on_retry=_on_net_retry,
                     )
                 finally:
                     _finish_round_state()
@@ -1802,6 +1867,8 @@ async def _execute_direct_chat_core(
                     cancel_event=cancel_event,
                     stream_progress_cb=_on_stream_progress,
                     stream_chunk_cb=_on_stream_chunk,
+                    fallback_message=fallback_final_prompt,
+                    on_retry=_on_net_retry,
                 )
             finally:
                 _finish_round_state()
@@ -2559,7 +2626,16 @@ async def gemini_web_ask(
             ephem = await bridge.create_ephemeral_chat(model=use_model)
 
             async def _send_ephem(p: str) -> Dict[str, Any]:
-                return await ephem.send_message(prompt=p, extended_thinking=use_ext)
+                for attempt_no in range(CHAT_NETWORK_MAX_RETRIES + 1):
+                    try:
+                        return await ephem.send_message(prompt=p, extended_thinking=use_ext)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        if attempt_no >= CHAT_NETWORK_MAX_RETRIES or not is_transient_network_error(exc):
+                            raise
+                        await asyncio.sleep(CHAT_NETWORK_RETRY_BACKOFF_SEC * (attempt_no + 1))
+                raise RuntimeError("unreachable")
 
             res = await run_with_readonly_tools(_send_ephem, reader, full_prompt)
 

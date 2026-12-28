@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 import threading
 import time
@@ -25,6 +26,11 @@ except Exception:
 
     class ModelInvalidError(Exception):
         pass
+
+
+class _UpstreamRefusalError(APIError):
+    """Raised internally when a specific model returns a canned refusal instead of answering."""
+    pass
 from gemini2anti.config import (
     extract_psid_credentials_from_cookie_list,
     filter_google_auth_cookies,
@@ -165,6 +171,99 @@ def _is_model_inconsistent_error(exc: Exception) -> bool:
     if isinstance(exc, APIError) and "inconsistent" in str(exc).lower():
         return True
     return "model_inconsistent" in str(exc).lower() or "inconsistent with the conversation history" in str(exc).lower()
+
+
+_ELICITATIONS_BLOCK_RE = re.compile(
+    r"<ElicitationsGroup\b[^>]*>[\s\S]*?</ElicitationsGroup>",
+    re.IGNORECASE,
+)
+_ELICITATIONS_OPEN_TAIL_RE = re.compile(
+    r"<ElicitationsGroup\b[\s\S]*$",
+    re.IGNORECASE,
+)
+_UPSTREAM_REFUSAL_PATTERNS = (
+    # Vietnamese canned refusals
+    re.compile(r"(?:tôi\s+)?không được lập trình để\s+(?:làm|thực hiện|giúp|trợ giúp|trả lời)", re.IGNORECASE),
+    re.compile(r"nằm ngoài khả năng\s+(?:tôi|mà tôi)\s+được lập trình", re.IGNORECASE),
+    re.compile(
+        r"(?:tôi\s+)?(?:không thể|chưa thể)\s+(?:giúp|trợ giúp)(?:\s+bạn)?\s+(?:về\s+)?(?:điều|việc)\s+đó.{0,80}(?:mô hình ngôn ngữ|trí tuệ nhân tạo|\bai\b)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:tôi là|tôi chỉ là|là)\s+một\s+(?:mô hình ngôn ngữ|công nghệ trí tuệ nhân tạo|trí tuệ nhân tạo).{0,80}(?:không được thiết kế|nằm ngoài mục đích|không có khả năng|không thể giúp|không thể trợ giúp|không thể hiểu)",
+        re.IGNORECASE,
+    ),
+    re.compile(r"yêu cầu của bạn nằm ngoài khả năng.{0,80}(?:chỉ có thể tạo văn bản|mô hình ngôn ngữ|trí tuệ nhân tạo)", re.IGNORECASE),
+    re.compile(r"nằm ngoài mục đích.{0,60}được tạo ra", re.IGNORECASE),
+    # English canned refusals
+    re.compile(r"i(?:'m| am) not programmed to (?:do|assist with|help with) that", re.IGNORECASE),
+    re.compile(r"(?:that|your request) is (?:beyond|outside) (?:my programming|what i(?:'m| am) programmed)", re.IGNORECASE),
+    re.compile(
+        r"(?:as|i(?:'m| am)(?: just)?) a (?:large )?language model.{0,80}(?:not able|cannot|can't|not designed|unable to (?:help|assist)|outside)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"i(?:'m| am) a text-based ai.{0,80}(?:cannot|can't|unable to) (?:help|assist)",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _clean_model_response_text(text: Any) -> str:
+    """Loại bỏ thẻ XML nội bộ `<ElicitationsGroup ...>...</ElicitationsGroup>` (kể cả khi stream dở)."""
+    raw = str(text or "")
+    if not raw:
+        return ""
+    cleaned = _ELICITATIONS_BLOCK_RE.sub("", raw)
+    cleaned = _ELICITATIONS_OPEN_TAIL_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
+try:
+    from curl_cffi.requests.exceptions import RequestException as _CurlRequestException
+except Exception:  # pragma: no cover
+    _CurlRequestException = None  # type: ignore[assignment]
+
+_TRANSIENT_API_ERROR_RE = re.compile(
+    r"status:\s*(?:5\d\d|429|408)|temporar|connection|reset by peer|disconnect|incomplete|"
+    r"eof|broken pipe|network|unreachable|stream (?:ended|closed)",
+    re.IGNORECASE,
+)
+
+
+def is_transient_network_error(exc: BaseException) -> bool:
+    """Lỗi mạng/kết nối tạm thời (đứt stream, reset, 5xx...) — an toàn để tự thử lại vì phiên chỉ commit khi thành công."""
+    if isinstance(exc, (asyncio.CancelledError, _UpstreamRefusalError, ModelInvalidError)):
+        return False
+    if isinstance(exc, TimeoutError):
+        return False
+    if isinstance(exc, (ConnectionError, BrokenPipeError)):
+        return True
+    if _CurlRequestException is not None and isinstance(exc, _CurlRequestException):
+        return True
+    if isinstance(exc, APIError):
+        msg = str(exc)
+        if "inconsistent" in msg.lower() or "usage limit" in msg.lower():
+            return False
+        return bool(_TRANSIENT_API_ERROR_RE.search(msg))
+    if isinstance(exc, OSError):
+        return True
+    return False
+
+
+def _is_upstream_canned_refusal(response: Any) -> bool:
+    """Nhận diện phản hồi từ chối rập khuôn ngắn của upstream Gemini Web (không bắt nhầm câu trả lời thật)."""
+    if response is None:
+        return False
+    clean = _clean_model_response_text(getattr(response, "text", None) or "")
+    if not clean or len(clean) > 280:
+        return False
+    if "```" in clean or "[[SESSION_TOOL:" in clean:
+        return False
+    if getattr(response, "images", None) or getattr(response, "citations", None):
+        return False
+    normalized = " ".join(clean.split())
+    return any(pat.search(normalized) for pat in _UPSTREAM_REFUSAL_PATTERNS)
 
 DEFAULT_PANEL_PREFS: Dict[str, Any] = {
     "selected_model": "auto",
@@ -1159,6 +1258,10 @@ class EphemeralChatHandle:
                                 )
                             else:
                                 raise
+                        if is_specific and _is_upstream_canned_refusal(response):
+                            raise _UpstreamRefusalError(
+                                f"Model {req_model} returned upstream canned refusal"
+                            )
                         self.chat_session = attempt_session
                         if is_specific:
                             self._bridge.record_model_success(req_model)
@@ -1188,7 +1291,11 @@ class EphemeralChatHandle:
                             else:
                                 raise
                         else:
-                            reason = "ttft_timeout" if isinstance(exc, TimeoutError) else type(exc).__name__.lower()
+                            reason = (
+                                "upstream_refusal"
+                                if isinstance(exc, _UpstreamRefusalError)
+                                else ("ttft_timeout" if isinstance(exc, TimeoutError) else type(exc).__name__.lower())
+                            )
                             self._bridge.mark_model_degraded(req_model, reason=reason)
                             fallback_from = req_model
                             effective_label = "auto"
@@ -1209,7 +1316,7 @@ class EphemeralChatHandle:
                                 stream_chunk_cb=stream_chunk_cb,
                             )
         result: Dict[str, Any] = {
-            "text": response.text,
+            "text": _clean_model_response_text(response.text),
             "model": effective_label,
             "images": [getattr(img, "url", "") for img in (getattr(response, "images", None) or [])],
             "thoughts": getattr(response, "thoughts", None),
@@ -1487,7 +1594,7 @@ class GeminiWebBridge:
                 if _has_valid_output(chunk):
                     state["got_first"] = True
                     state["last_output"] = chunk
-                    c_text = str(getattr(chunk, "text", None) or "")
+                    c_text = _clean_model_response_text(getattr(chunk, "text", None) or "")
                     c_thoughts = getattr(chunk, "thoughts", None)
                     if stream_progress_cb is not None:
                         try:
@@ -1549,6 +1656,34 @@ class GeminiWebBridge:
 
     def has_session(self, session_id: str) -> bool:
         return session_id in self._sessions
+
+    def will_start_fresh_remote_session(
+        self,
+        session_id: str,
+        model: Optional[str] = None,
+    ) -> bool:
+        """Kiểm tra lượt gọi tiếp theo cho `session_id` với `model` có phải tạo phiên remote mới (`metadata=None`) không."""
+        existing_sess = self._sessions.get(session_id)
+        if existing_sess is None:
+            return True
+        meta = list(getattr(existing_sess, "metadata", None) or [])
+        if not meta or not meta[0]:
+            return True
+        if model is None:
+            return False
+        effective_tag = (
+            "auto"
+            if (not _is_specific_model(model) or self.is_model_degraded(model))
+            else model.strip().lower()
+        )
+        prev_tag = self._session_model_tags.get(session_id, "")
+        if (
+            prev_tag
+            and prev_tag != effective_tag
+            and callable(getattr(existing_sess, "send_message_stream", None))
+        ):
+            return True
+        return False
 
     def get_synced_step(self, session_id: str) -> Optional[int]:
         return self._synced_steps.get(session_id)
@@ -1845,7 +1980,20 @@ class GeminiWebBridge:
 
         name_clean = model_name.lower().strip()
         if name_clean in ["auto", "default", "gemini", "gemini-web", "current", "gemini-4", "gemini 4", "gemini4", "argon", "gemini-argon", "4-argon", "4 argon"]:
-            return _try_candidates(["gemini-argon"])
+            resolved = _try_candidates(["gemini-argon", "gemini-tự-động", "gemini-auto", "auto"])
+            if resolved is not None:
+                return resolved
+            try:
+                models = client.list_models() or []
+            except Exception:
+                models = []
+            for m in models:
+                m_name = str(getattr(m, "model_name", "") or "").lower()
+                m_desc = str(getattr(m, "description", "") or "").lower()
+                hay = f"{m_name} {m_desc}"
+                if any(tok in hay for tok in ("tự-động", "tự động", "auto", "adaptive", "thích ứng")):
+                    return m
+            return None
 
         alias_map = {
             "gemini-4": ["gemini-argon"],
@@ -1924,12 +2072,21 @@ class GeminiWebBridge:
                         ttft_sec=_model_ttft_timeout(effective_model),
                         total_sec=TOTAL_TURN_TIMEOUT_SEC,
                     )
+                    if is_specific and not fallback_from and _is_upstream_canned_refusal(response):
+                        raise _UpstreamRefusalError(
+                            f"Model {req_model} returned upstream canned refusal"
+                        )
                     if is_specific and not fallback_from:
                         self.record_model_success(req_model)
-                except TimeoutError:
+                except (TimeoutError, _UpstreamRefusalError) as exc:
                     if not _is_specific_model(effective_model):
                         raise
-                    self.mark_model_degraded(effective_model, reason="ttft_timeout")
+                    reason = (
+                        "upstream_refusal"
+                        if isinstance(exc, _UpstreamRefusalError)
+                        else "ttft_timeout"
+                    )
+                    self.mark_model_degraded(effective_model, reason=reason)
                     fallback_from = req_model
                     effective_model = "auto"
                     client = await self.init_client(force_refresh=True, refresh_cookies=False)
@@ -1954,7 +2111,7 @@ class GeminiWebBridge:
                         total_sec=TOTAL_TURN_TIMEOUT_SEC,
                     )
                 res_payload: Dict[str, Any] = {
-                    "text": response.text,
+                    "text": _clean_model_response_text(response.text),
                     "model": effective_model,
                     "images": [getattr(img, "url", "") for img in (getattr(response, "images", None) or [])],
                     "thoughts": getattr(response, "thoughts", None),
@@ -2029,6 +2186,7 @@ class GeminiWebBridge:
         cancel_event: Optional[asyncio.Event] = None,
         stream_progress_cb: Optional[Callable[[int, bool], None]] = None,
         stream_chunk_cb: Optional[Callable[[str, Optional[str]], None]] = None,
+        fallback_message: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Gửi tin nhắn trong phiên hội thoại nhiều lượt với Circuit Breaker, TTFT streaming timeout
@@ -2048,15 +2206,16 @@ class GeminiWebBridge:
                 "citations": [],
             }
 
-        def _make_session_factories(sess_obj: Any):
+        def _make_session_factories(sess_obj: Any, msg_text: Optional[str] = None):
+            use_text = message if msg_text is None else msg_text
             s_fn = getattr(sess_obj, "send_message_stream", None)
             sf = (
-                (lambda: s_fn(prompt=message, extended_thinking=extended_thinking))
+                (lambda: s_fn(prompt=use_text, extended_thinking=extended_thinking))
                 if callable(s_fn)
                 else None
             )
             cf = lambda: sess_obj.send_message(
-                prompt=message, extended_thinking=extended_thinking
+                prompt=use_text, extended_thinking=extended_thinking
             )
             return sf, cf
 
@@ -2104,7 +2263,10 @@ class GeminiWebBridge:
                 attempt_session.model = resolved_model
 
             try:
-                sf, cf = _make_session_factories(attempt_session)
+                sf, cf = _make_session_factories(
+                    attempt_session,
+                    fallback_message if (attempt_meta is None and fallback_message) else message,
+                )
                 try:
                     response = await self._run_streaming_or_bounded(
                         client,
@@ -2121,7 +2283,7 @@ class GeminiWebBridge:
                         attempt_session = client.start_chat(metadata=None, model=resolved_model)
                         if resolved_model is not None or fallback_from is not None:
                             attempt_session.model = resolved_model
-                        sf, cf = _make_session_factories(attempt_session)
+                        sf, cf = _make_session_factories(attempt_session, fallback_message or message)
                         response = await self._run_streaming_or_bounded(
                             client,
                             stream_factory=sf,
@@ -2134,6 +2296,10 @@ class GeminiWebBridge:
                         )
                     else:
                         raise
+                if is_specific and fallback_from is None and _is_upstream_canned_refusal(response):
+                    raise _UpstreamRefusalError(
+                        f"Model {req_model} returned upstream canned refusal"
+                    )
                 if is_specific and fallback_from is None:
                     self.record_model_success(model)
             except (TimeoutError, ModelInvalidError, APIError) as exc:
@@ -2152,7 +2318,7 @@ class GeminiWebBridge:
                         attempt_session = client.start_chat(metadata=None, model=retry_resolved)
                         if retry_resolved is not None or fallback_from is not None:
                             attempt_session.model = retry_resolved
-                        sf, cf = _make_session_factories(attempt_session)
+                        sf, cf = _make_session_factories(attempt_session, fallback_message or message)
                         response = await self._run_streaming_or_bounded(
                             client,
                             stream_factory=sf,
@@ -2166,7 +2332,11 @@ class GeminiWebBridge:
                     else:
                         raise
                 else:
-                    reason = "ttft_timeout" if isinstance(exc, TimeoutError) else type(exc).__name__.lower()
+                    reason = (
+                        "upstream_refusal"
+                        if isinstance(exc, _UpstreamRefusalError)
+                        else ("ttft_timeout" if isinstance(exc, TimeoutError) else type(exc).__name__.lower())
+                    )
                     self.mark_model_degraded(model, reason=reason)
                     fallback_from = model
                     target_model_name = "auto"
@@ -2181,7 +2351,7 @@ class GeminiWebBridge:
                             return _aborted_payload(auto_resolved)
                     attempt_session = client.start_chat(metadata=None, model=auto_resolved)
                     attempt_session.model = auto_resolved
-                    sf, cf = _make_session_factories(attempt_session)
+                    sf, cf = _make_session_factories(attempt_session, fallback_message or message)
                     response = await self._run_streaming_or_bounded(
                         client,
                         stream_factory=sf,
@@ -2211,7 +2381,7 @@ class GeminiWebBridge:
                         existing_sess.metadata = list(new_meta)
 
         result: Dict[str, Any] = {
-            "text": response.text,
+            "text": _clean_model_response_text(response.text),
             "session_id": session_id,
             "model": target_model_name if fallback_from else (model or get_default_model()),
             "images": [getattr(img, "url", "") for img in (getattr(response, "images", None) or [])],
