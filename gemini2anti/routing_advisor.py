@@ -1,0 +1,728 @@
+"""
+Bộ đánh giá rủi ro định tuyến trước khi suy luận (Pre-Reasoning Routing Advisor).
+
+Module thuần Python (không I/O, không mạng, không đọc clock hệ thống trực tiếp):
+dùng chung cho `mcp_server.py` (`app_preflight_check`, status payload) và
+`delegation_policy.py` (`risk_context` cho Pill directive).
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+VALID_ADVISOR_ACTIONS: Tuple[str, ...] = (
+    "direct_chat",
+    "send_agent",
+    "forward_agent",
+    "mcp_ask",
+    "mcp_chat",
+)
+
+_AUTO_MODEL_ALIASES: Set[str] = {
+    "",
+    "auto",
+    "default",
+    "gemini",
+    "gemini-web",
+    "current",
+    "gemini-4",
+    "gemini 4",
+    "gemini4",
+    "argon",
+    "gemini-argon",
+    "4-argon",
+    "4 argon",
+}
+
+_MODEL_SHORT_LABELS: Dict[str, str] = {
+    "auto": "Tự động",
+    "gemini-helium": "Helium",
+    "gemini-neon": "Neon",
+    "gemini-carbon": "Carbon",
+}
+
+_HEAVY_PROMPT_INDICATOR_RE = re.compile(
+    r"(?:"
+    r"\b(?:audit|entire\s+repo|all\s+files|codebase|multi[- ]?file|full\s+review|scan\s+all)\b"
+    r"|toàn\s+bộ\s+repo|toàn\s+bộ\s+mã\s+nguồn|tất\s+cả\s+file|nhiều\s+file"
+    r"|kiểm\s+tra\s+toàn|rà\s+soát\s+toàn|kiến\s+trúc\s+toàn"
+    r")",
+    re.IGNORECASE,
+)
+
+_REASONING_PROMPT_INDICATOR_RE = re.compile(
+    r"(?:"
+    r"\b(?:architect|architecture|refactor|debug|root\s+cause|design|review|audit|plan|analy[sz]e|investigate)\b"
+    r"|kiến\s+trúc|phân\s+tích|tìm\s+nguyên\s+nhân|thiết\s+kế|gỡ\s+lỗi|kế\s+hoạch|suy\s+luận|phản\s+biện"
+    r")",
+    re.IGNORECASE,
+)
+
+_ERROR_REASON_LABELS: Dict[str, str] = {
+    "upstream_refusal": "vừa trả về từ chối rập khuôn (upstream_refusal)",
+    "ttft_timeout": "vừa bị timeout chờ phản hồi đầu (ttft_timeout)",
+    "stream_dropped": "vừa bị đứt đường truyền stream (stream_dropped)",
+    "timeout": "vừa bị timeout upstream",
+}
+
+
+def normalize_advisor_model(model_name: Any) -> str:
+    low = str(model_name or "").strip().lower()
+    if low in _AUTO_MODEL_ALIASES:
+        return "auto"
+    if low == "neon":
+        return "gemini-neon"
+    if low == "helium":
+        return "gemini-helium"
+    if low == "carbon":
+        return "gemini-carbon"
+    return low
+
+
+def _model_display_name(norm_model: str) -> str:
+    return _MODEL_SHORT_LABELS.get(norm_model, norm_model or "Tự động")
+
+
+def _describe_cb_error(last_error: str, remaining_sec: float) -> str:
+    err_key = (last_error or "").strip().lower()
+    reason_desc = _ERROR_REASON_LABELS.get(err_key)
+    if not reason_desc:
+        reason_desc = f"vừa gặp lỗi ({last_error})" if last_error else "đang gặp sự cố upstream"
+    if remaining_sec > 0:
+        return f"{reason_desc}, còn ~{int(round(remaining_sec))}s hồi phục"
+    return reason_desc
+
+
+def _collect_attachment_stats(
+    attachments: Optional[List[Dict[str, Any]]],
+    prompt_text: str,
+) -> Dict[str, Any]:
+    atts = attachments if isinstance(attachments, list) else []
+    att_count = len(atts)
+    att_bytes = 0
+    att_chars = 0
+    for item in atts:
+        if not isinstance(item, dict):
+            continue
+        raw_bytes = item.get("bytes")
+        if raw_bytes is None:
+            raw_bytes = item.get("size_bytes")
+        if raw_bytes is None:
+            raw_bytes = item.get("size")
+        try:
+            att_bytes += max(0, int(raw_bytes or 0))
+        except (TypeError, ValueError):
+            pass
+
+        raw_chars = item.get("chars")
+        if raw_chars is None:
+            raw_chars = item.get("char_count")
+        if raw_chars is not None:
+            try:
+                att_chars += max(0, int(raw_chars or 0))
+            except (TypeError, ValueError):
+                pass
+        else:
+            inline_txt = item.get("content")
+            if inline_txt is None:
+                inline_txt = item.get("text")
+            if isinstance(inline_txt, str):
+                att_chars += len(inline_txt)
+
+    prompt_str = str(prompt_text or "")
+    prompt_chars = len(prompt_str)
+    total_chars = prompt_chars + att_chars
+    has_heavy_indicator = bool(_HEAVY_PROMPT_INDICATOR_RE.search(prompt_str))
+    has_reasoning_indicator = bool(_REASONING_PROMPT_INDICATOR_RE.search(prompt_str))
+    return {
+        "attachment_count": att_count,
+        "attachment_bytes": att_bytes,
+        "attachment_chars": att_chars,
+        "prompt_chars": prompt_chars,
+        "total_chars": total_chars,
+        "heavy_indicator": has_heavy_indicator,
+        "reasoning_indicator": has_reasoning_indicator,
+    }
+
+
+def evaluate_routing_risk(
+    *,
+    action: str = "direct_chat",
+    selected_model: str = "auto",
+    thinking_level: str = "high",
+    prompt_text: str = "",
+    attachments: Optional[List[Dict[str, Any]]] = None,
+    host_mode: Optional[Dict[str, Any]] = None,
+    context_health: Optional[Dict[str, Any]] = None,
+    client_health: Optional[Dict[str, Any]] = None,
+    degraded_models: Optional[List[str]] = None,
+    circuit_breakers: Optional[Dict[str, Any]] = None,
+    sync_transcript: bool = True,
+    panel_turn_count: int = 0,
+    prefs: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Đánh giá toàn diện 8 tín hiệu rủi ro trước khi bước vào suy luận và đề xuất
+    các lựa chọn chuyển đổi 1 chạm phù hợp.
+    """
+    prefs_dict = prefs if isinstance(prefs, dict) else {}
+
+    norm_action = str(action or "direct_chat").strip().lower()
+    if norm_action not in VALID_ADVISOR_ACTIONS:
+        norm_action = "direct_chat"
+
+    raw_model = str(selected_model or "").strip()
+    if not raw_model and prefs_dict.get("selected_model"):
+        raw_model = str(prefs_dict.get("selected_model") or "").strip()
+    norm_model = normalize_advisor_model(raw_model or "auto")
+
+    raw_thinking = str(thinking_level or "").strip().lower()
+    if not raw_thinking and prefs_dict.get("thinking_level"):
+        raw_thinking = str(prefs_dict.get("thinking_level") or "").strip().lower()
+    norm_thinking = raw_thinking if raw_thinking in ("low", "medium", "high") else "high"
+
+    pill_perm = str(prefs_dict.get("pill_permission") or "medium").strip().lower()
+    if pill_perm not in ("low", "medium", "high"):
+        pill_perm = "medium"
+
+    ch_client = client_health if isinstance(client_health, dict) else {}
+    raw_degraded = (
+        degraded_models
+        if degraded_models is not None
+        else ch_client.get("degraded_models")
+    )
+    raw_cbs = (
+        circuit_breakers
+        if circuit_breakers is not None
+        else ch_client.get("circuit_breakers")
+    )
+
+    cb_by_model: Dict[str, Dict[str, Any]] = {}
+    if isinstance(raw_cbs, dict):
+        for k, v in raw_cbs.items():
+            mk = normalize_advisor_model(k)
+            if mk and isinstance(v, dict):
+                cb_by_model[mk] = dict(v)
+
+    degraded_set: Set[str] = set()
+    if isinstance(raw_degraded, (list, tuple, set)):
+        for m in raw_degraded:
+            nm = normalize_advisor_model(m)
+            if nm and nm != "auto":
+                degraded_set.add(nm)
+    for mk, entry in cb_by_model.items():
+        if mk != "auto" and str(entry.get("state") or "").strip().lower() in ("open", "half_open"):
+            degraded_set.add(mk)
+
+    risks: List[Dict[str, Any]] = []
+    summary_parts: List[str] = []
+
+    # 1. model_degraded
+    model_cb = cb_by_model.get(norm_model) or {}
+    model_cb_state = str(model_cb.get("state") or "closed").strip().lower()
+    is_locked_model = norm_model == "gemini-carbon"
+    is_model_degraded = (
+        is_locked_model
+        or (norm_model != "auto" and norm_model in degraded_set)
+        or (norm_model != "auto" and model_cb_state in ("open", "half_open"))
+    )
+    if is_model_degraded:
+        m_label = _model_display_name(norm_model)
+        last_err = str(model_cb.get("last_error") or "")
+        try:
+            rem_sec = max(0.0, float(model_cb.get("remaining_sec") or 0.0))
+        except (TypeError, ValueError):
+            rem_sec = 0.0
+        if is_locked_model:
+            title = "Model Carbon đang bị khóa"
+            reason = (
+                "gemini-carbon hiện bị khóa trên cầu nối Gemini Web; "
+                "nên chuyển sang Tự động hoặc Helium."
+            )
+            summary_parts.append("Carbon bị khóa")
+        else:
+            title = f"Model {m_label} đang gặp sự cố upstream"
+            detail = _describe_cb_error(last_err, rem_sec)
+            reason = f"{norm_model} {detail}."
+            summary_parts.append(f"{m_label} lỗi upstream")
+        risks.append(
+            {
+                "code": "model_degraded",
+                "severity": "high",
+                "title": title,
+                "reason": reason,
+                "meta": {
+                    "model": norm_model,
+                    "cb_state": model_cb_state,
+                    "last_error": last_err,
+                    "remaining_sec": round(rem_sec, 1),
+                    "locked": is_locked_model,
+                },
+            }
+        )
+
+    # 2. host_model_degraded & 3. host_panel_mismatch
+    hm = host_mode if isinstance(host_mode, dict) else None
+    host_panel_model = normalize_advisor_model(hm.get("panel_model")) if hm else "auto"
+    host_mapped = bool(hm.get("mapped")) if hm else False
+    host_raw_model = str(hm.get("raw_model") or "") if hm else ""
+    host_label = str(hm.get("label") or _model_display_name(host_panel_model)) if hm else ""
+    mirror_mode = bool(
+        (hm and (hm.get("mirror_mode") or hm.get("mirrorMode")))
+        or prefs_dict.get("mirror_mode")
+        or prefs_dict.get("mirrorMode")
+    )
+
+    host_cb = cb_by_model.get(host_panel_model) or {}
+    host_cb_state = str(host_cb.get("state") or "closed").strip().lower()
+    is_host_degraded = bool(
+        hm
+        and (
+            bool(hm.get("upstream_degraded"))
+            or (
+                host_panel_model != "auto"
+                and (
+                    host_panel_model in degraded_set
+                    or host_cb_state in ("open", "half_open")
+                )
+            )
+        )
+    )
+    host_degraded_sev = "high" if (norm_action == "send_agent" or mirror_mode) else "medium"
+    if is_host_degraded and hm is not None:
+        h_last_err = str(host_cb.get("last_error") or "")
+        try:
+            h_rem = max(0.0, float(host_cb.get("remaining_sec") or 0.0))
+        except (TypeError, ValueError):
+            h_rem = 0.0
+        detail = _describe_cb_error(h_last_err, h_rem)
+        risks.append(
+            {
+                "code": "host_model_degraded",
+                "severity": host_degraded_sev,
+                "title": f"Model Host ({host_label}) đang gặp sự cố upstream",
+                "reason": (
+                    f"Antigravity Host đang dùng {host_raw_model or host_label} "
+                    f"(ánh xạ {host_panel_model}) nhưng {host_panel_model} {detail}."
+                ),
+                "meta": {
+                    "host_raw_model": host_raw_model,
+                    "host_label": host_label,
+                    "panel_model": host_panel_model,
+                    "last_error": h_last_err,
+                    "remaining_sec": round(h_rem, 1),
+                    "mirror_mode": mirror_mode,
+                },
+            }
+        )
+        summary_parts.append(f"Host {host_label} lỗi")
+
+    if hm is not None and host_mapped and norm_model != "auto" and host_panel_model != norm_model:
+        paired_degraded = is_model_degraded or is_host_degraded
+        explicit_mismatch_warn = bool(prefs_dict.get("warn_host_panel_mismatch"))
+        mismatch_sev = "medium" if (paired_degraded or explicit_mismatch_warn) else "info"
+        risks.append(
+            {
+                "code": "host_panel_mismatch",
+                "severity": mismatch_sev,
+                "title": "Model Panel khác với model Host Antigravity",
+                "reason": (
+                    f"Panel đang chọn {_model_display_name(norm_model)} ({norm_model}), "
+                    f"trong khi Host Antigravity đang chạy {host_label} ({host_panel_model})."
+                ),
+                "meta": {
+                    "selected_model": norm_model,
+                    "host_panel_model": host_panel_model,
+                    "host_label": host_label,
+                },
+            }
+        )
+        if mismatch_sev == "medium":
+            summary_parts.append("Lệch model Host/Panel")
+
+    # 4. context_near_limit
+    ch_ctx = context_health if isinstance(context_health, dict) else None
+    has_valid_ctx = bool(sync_transcript and ch_ctx is not None)
+    ctx_level = "ok"
+    ctx_cp_token = "none"
+    has_context_risk = False
+    ctx_usage_pct = 0.0
+    if has_valid_ctx and ch_ctx is not None:
+        raw_level = str(ch_ctx.get("level") or "ok").strip().lower()
+        ctx_level = raw_level if raw_level in ("ok", "warn", "critical") else "ok"
+        cp_val = ch_ctx.get("checkpoint_count")
+        if cp_val is not None:
+            try:
+                ctx_cp_token = f"cp{int(cp_val)}"
+                cp_int = int(cp_val)
+            except (TypeError, ValueError):
+                cp_int = 0
+                ctx_cp_token = "none"
+        else:
+            cp_int = 0
+        try:
+            ctx_usage_pct = float(ch_ctx.get("usage_pct") or 0.0)
+        except (TypeError, ValueError):
+            ctx_usage_pct = 0.0
+        try:
+            est_tokens = int(ch_ctx.get("estimated_tokens") or 0)
+        except (TypeError, ValueError):
+            est_tokens = 0
+        try:
+            ceil_tokens = int(ch_ctx.get("ceiling_tokens") or 0)
+        except (TypeError, ValueError):
+            ceil_tokens = 0
+        try:
+            active_steps = int(ch_ctx.get("active_steps") or 0)
+        except (TypeError, ValueError):
+            active_steps = 0
+        try:
+            thr_pct = int(ch_ctx.get("threshold_pct") or prefs_dict.get("compact_threshold_pct") or 75)
+        except (TypeError, ValueError):
+            thr_pct = 75
+        near_limit = bool(ch_ctx.get("near_limit"))
+
+        ctx_high = ctx_level == "critical" or near_limit
+        ctx_med = (active_steps >= 80) or (ctx_usage_pct >= max(60, thr_pct - 10))
+        if ctx_high or ctx_med:
+            has_context_risk = True
+            ctx_sev = "high" if ctx_high else "medium"
+            if ctx_level == "ok":
+                ctx_level = "warn"
+            pct_str = f"{round(ctx_usage_pct, 1):g}"
+            risks.append(
+                {
+                    "code": "context_near_limit",
+                    "severity": ctx_sev,
+                    "title": (
+                        f"Ngữ cảnh Antigravity sắp đầy ({pct_str}%)"
+                        if ctx_high
+                        else f"Ngữ cảnh Antigravity đang tăng cao ({pct_str}%)"
+                    ),
+                    "reason": (
+                        f"Phiên AGY đã dùng {pct_str}% ngữ cảnh "
+                        f"({est_tokens:,}/{ceil_tokens:,} tokens, {active_steps} bước active, {cp_int} checkpoint)."
+                    ),
+                    "meta": {
+                        "usage_pct": ctx_usage_pct,
+                        "estimated_tokens": est_tokens,
+                        "ceiling_tokens": ceil_tokens,
+                        "active_steps": active_steps,
+                        "checkpoint_count": cp_int,
+                        "threshold_pct": thr_pct,
+                        "level": ctx_level,
+                        "near_limit": near_limit,
+                    },
+                }
+            )
+            summary_parts.append(f"Ngữ cảnh AGY {pct_str}%")
+
+    # 5. heavy_payload
+    payload_stats = _collect_attachment_stats(attachments, prompt_text)
+    is_heavy_payload = bool(
+        payload_stats["attachment_count"] >= 3
+        or payload_stats["total_chars"] >= 12_000
+        or payload_stats["attachment_bytes"] >= 24_000
+        or (payload_stats["prompt_chars"] >= 4_000 and payload_stats["heavy_indicator"])
+    )
+    if is_heavy_payload:
+        reasons_hp: List[str] = []
+        if payload_stats["attachment_count"] >= 3:
+            reasons_hp.append(f"{payload_stats['attachment_count']} tệp đính kèm")
+        if payload_stats["total_chars"] >= 12_000:
+            reasons_hp.append(f"{payload_stats['total_chars']:,} ký tự")
+        if payload_stats["attachment_bytes"] >= 24_000:
+            reasons_hp.append(f"{payload_stats['attachment_bytes']:,} bytes đính kèm")
+        if payload_stats["prompt_chars"] >= 4_000 and payload_stats["heavy_indicator"]:
+            reasons_hp.append("yêu cầu phân tích/quét nhiều file")
+        risks.append(
+            {
+                "code": "heavy_payload",
+                "severity": "medium",
+                "title": "Tải trọng prompt / đính kèm lớn",
+                "reason": (
+                    "Ngữ cảnh gửi đi khá nặng ("
+                    + ", ".join(reasons_hp)
+                    + "), dễ kéo dài thời gian suy luận hoặc tăng nguy cơ đứt stream."
+                ),
+                "meta": {
+                    "attachment_count": payload_stats["attachment_count"],
+                    "prompt_chars": payload_stats["prompt_chars"],
+                    "attachment_chars": payload_stats["attachment_chars"],
+                    "attachment_bytes": payload_stats["attachment_bytes"],
+                    "total_chars": payload_stats["total_chars"],
+                    "heavy_indicator": payload_stats["heavy_indicator"],
+                },
+            }
+        )
+        summary_parts.append("Payload nặng")
+
+    # 6. panel_thread_long
+    try:
+        turn_count = max(0, int(panel_turn_count or 0))
+    except (TypeError, ValueError):
+        turn_count = 0
+    is_panel_thread_long = norm_action == "direct_chat" and turn_count >= 10
+    if is_panel_thread_long:
+        risks.append(
+            {
+                "code": "panel_thread_long",
+                "severity": "medium",
+                "title": f"Luồng chat Web hiện tại đã dài ({turn_count} lượt)",
+                "reason": (
+                    f"Đoạn chat Gemini Web hiện có {turn_count} tin nhắn/lượt; "
+                    "luồng dài làm tăng độ trễ upstream và nguy cơ lệch ngữ cảnh."
+                ),
+                "meta": {"panel_turn_count": turn_count},
+            }
+        )
+        summary_parts.append(f"Luồng Web dài ({turn_count})")
+
+    # 7. client_connection_risk
+    needs_recycle = bool(ch_client.get("needs_recycle"))
+    cookie_rotation_risk = bool(ch_client.get("cookie_rotation_risk"))
+    has_client_conn_risk = needs_recycle or cookie_rotation_risk
+    if has_client_conn_risk:
+        conn_details: List[str] = []
+        if needs_recycle:
+            conn_details.append("kết nối HTTP/2 đã chạy lâu hoặc idle quá ngưỡng")
+        if cookie_rotation_risk:
+            conn_details.append("cookie phiên có thể sắp cần làm mới")
+        risks.append(
+            {
+                "code": "client_connection_risk",
+                "severity": "medium",
+                "title": "Kết nối Gemini Web cần làm mới",
+                "reason": (
+                    "Phát hiện "
+                    + " và ".join(conn_details)
+                    + "; hệ thống sẽ tự làm mới sạch kết nối trước/cùng lượt chạy hoặc bạn có thể định tuyến lại."
+                ),
+                "meta": {
+                    "needs_recycle": needs_recycle,
+                    "cookie_rotation_risk": cookie_rotation_risk,
+                    "client_age_sec": ch_client.get("client_age_sec"),
+                    "client_idle_sec": ch_client.get("client_idle_sec"),
+                    "cookie_age_sec": ch_client.get("cookie_age_sec"),
+                },
+            }
+        )
+        summary_parts.append("Kết nối cần làm mới")
+
+    # 8. long_running_stream_risk
+    high_thinking_risk_factors: List[str] = []
+    if norm_thinking == "high":
+        if norm_model == "gemini-neon":
+            high_thinking_risk_factors.append("model Neon dễ nghẽn")
+        if is_heavy_payload:
+            high_thinking_risk_factors.append("payload nặng")
+        if is_panel_thread_long:
+            high_thinking_risk_factors.append(f"luồng Web {turn_count} lượt")
+        if has_client_conn_risk:
+            high_thinking_risk_factors.append("kết nối cần recycle")
+
+    heavy_reasoning_prompt = bool(
+        is_heavy_payload
+        or (payload_stats["prompt_chars"] >= 1200 and payload_stats["reasoning_indicator"])
+        or payload_stats["prompt_chars"] >= 6000
+    )
+    low_perm_heavy_agent = (
+        norm_action == "send_agent"
+        and pill_perm == "low"
+        and heavy_reasoning_prompt
+    )
+
+    has_long_stream_risk = bool(high_thinking_risk_factors) or low_perm_heavy_agent
+    long_stream_sev = "medium"
+    if has_long_stream_risk:
+        if len(high_thinking_risk_factors) >= 2 or (
+            norm_thinking == "high"
+            and norm_model == "gemini-neon"
+            and (is_model_degraded or is_heavy_payload or is_panel_thread_long or has_client_conn_risk)
+        ):
+            long_stream_sev = "high"
+
+        lr_reasons: List[str] = []
+        if high_thinking_risk_factors:
+            lr_reasons.append(
+                "Thinking Cao kết hợp với " + ", ".join(high_thinking_risk_factors)
+            )
+        if low_perm_heavy_agent:
+            lr_reasons.append(
+                "giao Agent khi quyền Pill đang ở mức Thấp với tác vụ suy luận nặng "
+                "(nên đưa phần suy luận sang Panel Gemini Web / model=\"panel\")"
+            )
+        risks.append(
+            {
+                "code": "long_running_stream_risk",
+                "severity": long_stream_sev,
+                "title": "Nguy cơ đứt stream hoặc suy luận kéo dài",
+                "reason": "; ".join(lr_reasons) + ".",
+                "meta": {
+                    "thinking_level": norm_thinking,
+                    "factors": high_thinking_risk_factors,
+                    "low_perm_heavy_agent": low_perm_heavy_agent,
+                },
+            }
+        )
+        summary_parts.append("Nguy cơ đứt stream dài")
+
+    # overall_level & should_confirm
+    has_blocking_risk = any(r["severity"] in ("high", "medium") for r in risks)
+    bypass_gate = bool(prefs_dict.get("skipAdvisorGate") or prefs_dict.get("skip_advisor_gate"))
+    should_confirm = bool(has_blocking_risk and not bypass_gate)
+
+    if not has_blocking_risk:
+        overall_level = "ok"
+    elif (
+        ctx_level == "critical"
+        or is_model_degraded
+        or (is_host_degraded and host_degraded_sev == "high")
+        or (has_long_stream_risk and long_stream_sev == "high")
+    ):
+        overall_level = "critical"
+    else:
+        overall_level = "warn"
+
+    # Applicable options & recommended_option_id
+    options: List[Dict[str, Any]] = []
+    recommended_option_id = ""
+
+    if should_confirm:
+        can_switch_model = (
+            norm_model != "auto"
+            and (
+                is_model_degraded
+                or norm_model == "gemini-neon"
+                or is_locked_model
+            )
+        )
+        if can_switch_model:
+            options.append(
+                {
+                    "id": "switch_model_and_run",
+                    "label": "Chuyển sang Tự động & chạy ngay",
+                    "description": "Đổi model sang Tự động (ổn định) rồi thực thi ngay yêu cầu.",
+                    "kind": "secondary",
+                    "target_model": "auto",
+                    "target_thinking": "",
+                }
+            )
+
+        if has_context_risk and has_valid_ctx:
+            options.append(
+                {
+                    "id": "handover_new_session_and_run",
+                    "label": "Sang phiên mới gọn & chạy tiếp",
+                    "description": "Bàn giao ngữ cảnh gọn sang phiên 0% bloat rồi chạy tiếp.",
+                    "kind": "secondary",
+                }
+            )
+
+        if norm_action == "direct_chat" and (
+            is_panel_thread_long or (is_heavy_payload and turn_count >= 5)
+        ):
+            options.append(
+                {
+                    "id": "new_panel_thread_and_run",
+                    "label": "Mở đoạn chat Web mới & chạy",
+                    "description": "Lưu đoạn hiện tại vào Lịch sử và bắt đầu luồng Web sạch.",
+                    "kind": "secondary",
+                }
+            )
+
+        if norm_action == "send_agent" and (
+            is_host_degraded or has_context_risk or has_long_stream_risk or is_heavy_payload
+        ):
+            options.append(
+                {
+                    "id": "route_to_gemini_web_panel",
+                    "label": "Chạy suy luận trên Panel Gemini Web",
+                    "description": "Đưa yêu cầu vào Panel Gemini Web (0 tốn token Antigravity).",
+                    "kind": "secondary",
+                }
+            )
+
+        if norm_action == "direct_chat" and (
+            is_model_degraded
+            or is_heavy_payload
+            or is_panel_thread_long
+            or has_client_conn_risk
+            or has_long_stream_risk
+        ) and not (is_host_degraded and host_degraded_sev == "high") and ctx_level != "critical":
+            options.append(
+                {
+                    "id": "route_to_agent",
+                    "label": "Chuyển sang Giao Agent thực thi",
+                    "description": "Giao Antigravity Agent xử lý và sửa file/chạy lệnh.",
+                    "kind": "secondary",
+                }
+            )
+
+        options.append(
+            {
+                "id": "keep_and_run",
+                "label": "Giữ nguyên & chạy tiếp",
+                "description": "Tiếp tục với cấu hình hiện tại (tự làm mới kết nối nếu cần).",
+                "kind": "ghost",
+            }
+        )
+
+        option_ids = {opt["id"] for opt in options}
+        if is_model_degraded and "switch_model_and_run" in option_ids:
+            recommended_option_id = "switch_model_and_run"
+        elif has_context_risk and "handover_new_session_and_run" in option_ids:
+            recommended_option_id = "handover_new_session_and_run"
+        elif norm_action == "send_agent" and "route_to_gemini_web_panel" in option_ids:
+            recommended_option_id = "route_to_gemini_web_panel"
+        elif is_panel_thread_long and "new_panel_thread_and_run" in option_ids:
+            recommended_option_id = "new_panel_thread_and_run"
+        elif "switch_model_and_run" in option_ids:
+            recommended_option_id = "switch_model_and_run"
+        else:
+            non_ghost = [opt["id"] for opt in options if opt["kind"] != "ghost"]
+            recommended_option_id = non_ghost[0] if non_ghost else "keep_and_run"
+
+        for opt in options:
+            if opt["id"] == recommended_option_id and opt["kind"] != "ghost":
+                opt["kind"] = "primary"
+
+    # primary_reason
+    sev_rank = {"high": 0, "medium": 1, "info": 2}
+    if risks:
+        top_risk = min(risks, key=lambda r: sev_rank.get(r["severity"], 9))
+        primary_reason = str(top_risk.get("reason") or top_risk.get("title") or "")
+    else:
+        primary_reason = "Hệ thống khỏe mạnh — không phát hiện rủi ro trước suy luận."
+
+    # snooze_key
+    active_codes = sorted({r["code"] for r in risks if r["severity"] in ("high", "medium")})
+    if not active_codes and risks:
+        active_codes = sorted({r["code"] for r in risks})
+    codes_token = ",".join(active_codes) if active_codes else "none"
+    snooze_key = f"{norm_action}|{norm_model}|{ctx_cp_token}|{ctx_level}|{codes_token}"
+
+    # pill_risk_summary
+    if has_blocking_risk and summary_parts:
+        dedup_parts: List[str] = []
+        for sp in summary_parts:
+            if sp not in dedup_parts:
+                dedup_parts.append(sp)
+        pill_risk_summary = "; ".join(dedup_parts)
+        if len(pill_risk_summary) > 140:
+            pill_risk_summary = pill_risk_summary[:139].rstrip() + "…"
+    else:
+        pill_risk_summary = ""
+
+    return {
+        "should_confirm": should_confirm,
+        "overall_level": overall_level,
+        "action": norm_action,
+        "primary_reason": primary_reason,
+        "risks": risks,
+        "recommended_option_id": recommended_option_id,
+        "options": options,
+        "snooze_key": snooze_key,
+        "pill_risk_summary": pill_risk_summary,
+    }

@@ -879,7 +879,8 @@ class TestMcpIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(client_mod.STREAM_CHUNK_IDLE_TIMEOUT_SEC)
         self.assertIsNone(client_mod.TOTAL_TURN_TIMEOUT_SEC)
         self.assertGreaterEqual(client_mod.CLIENT_GENERATION_TIMEOUT_SEC, 1800.0)
-        self.assertEqual(client_mod.WEB_STREAM_WATCHDOG_SEC, 120.0)
+        self.assertEqual(client_mod.WEB_STREAM_WATCHDOG_SEC, 300.0)
+        self.assertEqual(client_mod.WEB_STREAM_FAST_WATCHDOG_SEC, 120.0)
 
         captured_init: list[dict] = []
 
@@ -896,7 +897,7 @@ class TestMcpIntegration(unittest.IsolatedAsyncioTestCase):
             cl = await self.bridge.init_client(force_refresh=True)
             self.assertEqual(len(captured_init), 1)
             self.assertGreaterEqual(captured_init[0]["timeout"], 1800)
-            self.assertEqual(cl.watchdog_timeout, 120.0)
+            self.assertEqual(cl.watchdog_timeout, 300.0)
 
     async def test_empty_skeleton_candidates_frame_does_not_arm_idle_timeout(self) -> None:
         self.assertFalse(

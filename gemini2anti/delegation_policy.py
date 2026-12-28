@@ -506,16 +506,96 @@ def _compact_model_label(value: Any, max_len: int = 48) -> str:
     return text
 
 
+def _resolve_pill_risk_warning(
+    risk_context: Optional[Dict[str, Any]],
+    selected_model: str,
+    thinking_level: str,
+) -> Tuple[str, str, str]:
+    """
+    Trích xuất `(summary, risk_key, overall_level)` từ `risk_context` (có thể là
+    `RoutingAdvisory` đầy đủ hoặc dict gọn `{degraded_models, host_model, context_health, client_health}`).
+    Trả về `("", "", "ok")` khi an toàn hoặc `risk_context` là `None`.
+    """
+    if not isinstance(risk_context, dict) or not risk_context:
+        return "", "", "ok"
+
+    if "overall_level" in risk_context:
+        lvl = str(risk_context.get("overall_level") or "ok").strip().lower()
+        if lvl not in ("warn", "critical"):
+            return "", "", "ok"
+        summary = " ".join(str(risk_context.get("pill_risk_summary") or "").split())
+        if not summary:
+            parts: List[str] = []
+            for r in risk_context.get("risks") or []:
+                if isinstance(r, dict) and r.get("severity") in ("high", "medium"):
+                    piece = str(r.get("title") or r.get("code") or "").strip()
+                    if piece:
+                        parts.append(piece)
+            summary = "; ".join(parts)
+        if not summary:
+            summary = " ".join(str(risk_context.get("primary_reason") or "").split())
+        if not summary:
+            summary = "Cảnh báo rủi ro phiên/model"
+        risk_key = str(risk_context.get("snooze_key") or f"{lvl}|{summary}")
+        return summary, risk_key, lvl
+
+    from gemini2anti.routing_advisor import evaluate_routing_risk
+
+    raw_hm = risk_context.get("host_mode")
+    hm: Optional[Dict[str, Any]] = None
+    if isinstance(raw_hm, dict):
+        hm = raw_hm
+    else:
+        host_model = risk_context.get("host_model")
+        if isinstance(host_model, dict):
+            hm = host_model
+        elif isinstance(host_model, str) and host_model.strip():
+            hm_str = host_model.strip()
+            hm = {"panel_model": hm_str, "mapped": True, "label": hm_str}
+
+    try:
+        panel_turns = int(risk_context.get("panel_turn_count") or 0)
+    except (TypeError, ValueError):
+        panel_turns = 0
+
+    advisory = evaluate_routing_risk(
+        action=str(risk_context.get("action") or "direct_chat"),
+        selected_model=selected_model,
+        thinking_level=thinking_level,
+        host_mode=hm,
+        context_health=risk_context.get("context_health") if isinstance(risk_context.get("context_health"), dict) else None,
+        client_health=risk_context.get("client_health") if isinstance(risk_context.get("client_health"), dict) else None,
+        degraded_models=risk_context.get("degraded_models") if isinstance(risk_context.get("degraded_models"), list) else None,
+        circuit_breakers=risk_context.get("circuit_breakers") if isinstance(risk_context.get("circuit_breakers"), dict) else None,
+        sync_transcript=bool(risk_context.get("sync_transcript", True)),
+        panel_turn_count=panel_turns,
+    )
+    lvl = str(advisory.get("overall_level") or "ok")
+    if lvl not in ("warn", "critical"):
+        return "", "", "ok"
+    summary = str(advisory.get("pill_risk_summary") or advisory.get("primary_reason") or "").strip()
+    risk_key = str(advisory.get("snooze_key") or f"{lvl}|{summary}")
+    return summary, risk_key, lvl
+
+
+_PREFLIGHT_ACTION_GUIDANCE = (
+    "Nếu tác vụ nặng/dễ đứt stream, báo ngắn và hỏi người dùng đồng ý "
+    "chuyển model/phiên gọn hoặc chia nhỏ bước trước khi suy luận."
+)
+
+
 def build_pill_directive(
     selected_model: str,
     thinking_level: str,
     pill_permission: str,
     command_overrides: Optional[Dict[str, str]] = None,
+    risk_context: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, str]:
     """
     Sinh directive gắn vào Pill ô chat Antigravity (`updateModelContext`).
     Đảm bảo `len(text) <= 1200`, nêu rõ ngoại lệ `/kg4`, giới hạn năng lực thực tế
     của Gemini Web và bảng tóm tắt phân bổ lệnh slash.
+    Khi `risk_context` có cảnh báo (`warn`/`critical`), nối thêm mục `Preflight:` gọn.
     """
     sel_key = (selected_model or "auto").strip().lower() or "auto"
     fallback_model = _compact_model_label(selected_model, 48)
@@ -570,6 +650,27 @@ def build_pill_directive(
         # Fallback an toàn nếu sau này chỉnh sửa chuỗi vượt ngưỡng
         text = text[: MAX_PILL_DIRECTIVE_CHARS - 1].rstrip() + "…"
 
+    risk_summary, _, risk_level = _resolve_pill_risk_warning(
+        risk_context,
+        selected_model=sel_key,
+        thinking_level=think_key,
+    )
+    if risk_level in ("warn", "critical") and risk_summary:
+        summary_clean = " ".join(risk_summary.split()).rstrip(". ")
+        remaining = MAX_PILL_DIRECTIVE_CHARS - len(text) - 1
+        if remaining > len("Preflight: …"):
+            prefix = "Preflight: "
+            mid = f". {_PREFLIGHT_ACTION_GUIDANCE}"
+            preflight_line = f"{prefix}{summary_clean}{mid}"
+            if len(preflight_line) > remaining:
+                avail_summary = remaining - len(prefix) - len(mid)
+                if avail_summary >= 12:
+                    short_sum = summary_clean[: avail_summary - 1].rstrip() + "…"
+                    preflight_line = f"{prefix}{short_sum}{mid}"
+                else:
+                    preflight_line = preflight_line[: remaining - 1].rstrip() + "…"
+            text = f"{text}\n{preflight_line}"
+
     return {
         "label": label,
         "description": description,
@@ -578,7 +679,10 @@ def build_pill_directive(
     }
 
 
-def get_delegation_matrix_payload(prefs: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def get_delegation_matrix_payload(
+    prefs: Optional[Dict[str, Any]] = None,
+    risk_context: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """Tổng hợp payload chuẩn cho MCP Server và MCP App UI từ `prefs` hiện hành."""
     src = prefs if isinstance(prefs, dict) else {}
     sel_model = str(src.get("selected_model") or "auto").strip() or "auto"
@@ -588,13 +692,19 @@ def get_delegation_matrix_payload(prefs: Optional[Dict[str, Any]] = None) -> Dic
     norm_perm = normalize_pill_permission(src.get("pill_permission"))
     clean_overrides = sanitize_command_overrides(src.get("command_overrides"))
     resolved = resolve_command_allocation(norm_perm, clean_overrides)
-    directive = build_pill_directive(sel_model, thinking, norm_perm, clean_overrides)
+    directive = build_pill_directive(
+        sel_model,
+        thinking,
+        norm_perm,
+        clean_overrides,
+        risk_context=risk_context,
+    )
     signature = (
         f"{sel_model}|{thinking}|{norm_perm}|"
         f"{json.dumps(clean_overrides, sort_keys=True, ensure_ascii=False)}"
     )
 
-    return {
+    payload: Dict[str, Any] = {
         "selected_model": sel_model,
         "thinking_level": thinking,
         "pill_permission": norm_perm,
@@ -604,3 +714,11 @@ def get_delegation_matrix_payload(prefs: Optional[Dict[str, Any]] = None) -> Dic
         "pill_preview": directive,
         "signature": signature,
     }
+    _, risk_key, risk_level = _resolve_pill_risk_warning(
+        risk_context,
+        selected_model=sel_model,
+        thinking_level=thinking,
+    )
+    if risk_level in ("warn", "critical") and risk_key:
+        payload["risk_key"] = risk_key
+    return payload

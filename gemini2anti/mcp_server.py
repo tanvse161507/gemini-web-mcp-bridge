@@ -8,6 +8,7 @@ ghim cứng transcript.jsonl và ngữ cảnh chỉ-đọc theo TỪNG phiên (t
 import asyncio
 from contextlib import asynccontextmanager
 import ctypes
+import hashlib
 import inspect
 import json
 import logging
@@ -17,7 +18,7 @@ import re
 import subprocess
 import time
 import uuid
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 import mcp.types as mcp_types
 try:
@@ -49,6 +50,7 @@ from gemini2anti.delegation_policy import (
     get_delegation_matrix_payload,
     sanitize_command_overrides,
 )
+from gemini2anti.routing_advisor import evaluate_routing_risk
 from gemini2anti.transcript_reader import (
     list_recent_conversations,
     resolve_conversation_id_strict,
@@ -115,6 +117,92 @@ _EMPTY_SESSION_CONTEXT: Dict[str, Any] = {
     "recent_steps": [],
     "tasks": [],
 }
+
+MCP_PROGRESS_HEARTBEAT_SEC: float = 10.0
+MCP_RESULT_CACHE_TTL_SEC: float = 300.0
+MCP_RESULT_CACHE_MAX_ENTRIES: int = 64
+_MCP_EXEC_CACHE: Dict[str, Dict[str, Any]] = {}
+
+
+class _AbortedByResetError(RuntimeError):
+    """Internal marker so aborted-by-reset results are formatted cleanly without caching."""
+
+
+def _get_bridge_client_health_safe() -> Dict[str, Any]:
+    fn = getattr(bridge, "get_client_health", None)
+    if callable(fn):
+        try:
+            res = fn()
+            if isinstance(res, dict):
+                return res
+        except Exception:
+            pass
+    return {
+        "client_active": False,
+        "client_age_sec": 0.0,
+        "client_idle_sec": 0.0,
+        "turns_count": 0,
+        "cookie_age_sec": 0.0,
+        "inflight_turns": 0,
+        "needs_recycle": False,
+        "cookie_rotation_risk": False,
+        "degraded_models": bridge.list_degraded_models() if callable(getattr(bridge, "list_degraded_models", None)) else [],
+        "circuit_breakers": bridge.get_circuit_breaker_summary() if callable(getattr(bridge, "get_circuit_breaker_summary", None)) else {},
+    }
+
+
+def _evaluate_baseline_advisory(
+    prefs: Dict[str, Any],
+    *,
+    action: str = "direct_chat",
+    model: str = "",
+    thinking_level: str = "",
+    prompt_text: str = "",
+    attachments: Optional[List[Dict[str, Any]]] = None,
+    host_mode: Optional[Dict[str, Any]] = None,
+    context_health: Optional[Dict[str, Any]] = None,
+    client_health: Optional[Dict[str, Any]] = None,
+    degraded_models: Optional[List[str]] = None,
+    circuit_breakers: Optional[Dict[str, Any]] = None,
+    sync_transcript: bool = True,
+    panel_turn_count: int = 0,
+) -> Dict[str, Any]:
+    ch = client_health if isinstance(client_health, dict) else _get_bridge_client_health_safe()
+    deg = (
+        list(degraded_models)
+        if isinstance(degraded_models, list)
+        else (
+            list(ch.get("degraded_models") or [])
+            if isinstance(ch.get("degraded_models"), list)
+            else (bridge.list_degraded_models() if callable(getattr(bridge, "list_degraded_models", None)) else [])
+        )
+    )
+    cbs = (
+        circuit_breakers
+        if isinstance(circuit_breakers, dict)
+        else (
+            ch.get("circuit_breakers")
+            if isinstance(ch.get("circuit_breakers"), dict)
+            else (bridge.get_circuit_breaker_summary() if callable(getattr(bridge, "get_circuit_breaker_summary", None)) else {})
+        )
+    )
+    sel_model = (model or prefs.get("selected_model") or "auto").strip()
+    sel_thinking = (thinking_level or prefs.get("thinking_level") or "high").strip()
+    return evaluate_routing_risk(
+        action=action,
+        selected_model=sel_model,
+        thinking_level=sel_thinking,
+        prompt_text=prompt_text,
+        attachments=attachments,
+        host_mode=host_mode,
+        context_health=context_health,
+        client_health=ch,
+        degraded_models=deg,
+        circuit_breakers=cbs,
+        sync_transcript=sync_transcript,
+        panel_turn_count=panel_turn_count,
+        prefs=prefs,
+    )
 
 @asynccontextmanager
 async def _mcp_lifespan(_server: Any):
@@ -312,6 +400,9 @@ async def _context_state_strict(
     workspace_dir: str = "",
     ctx: Optional[Context] = None,
     persist_workspace: bool = False,
+    include_host_sync: bool = False,
+    threshold_pct: int = 75,
+    include_viewed: bool = False,
 ) -> Dict[str, Any]:
     """
     Giải quyết ngữ cảnh CHẶT CHẼ cho 1 request:
@@ -320,8 +411,19 @@ async def _context_state_strict(
     """
     recent = await asyncio.to_thread(list_recent_conversations, 12)
     if not sync_transcript:
-        tstate = await async_list_panel_chat_threads("standalone")
-        return {
+        if include_viewed:
+            tstate, raw_hist, viewed_info = await asyncio.gather(
+                async_list_panel_chat_threads("standalone"),
+                async_load_panel_chat_history("standalone"),
+                asyncio.to_thread(host_sync.detect_viewed_conversation_info),
+            )
+        else:
+            tstate, raw_hist = await asyncio.gather(
+                async_list_panel_chat_threads("standalone"),
+                async_load_panel_chat_history("standalone"),
+            )
+            viewed_info = None
+        out: Dict[str, Any] = {
             "recent_conversations": recent,
             "active_conversation": None,
             "pin_status": "unpinned",
@@ -329,12 +431,15 @@ async def _context_state_strict(
             "ambiguous_candidates": [],
             "conv_key": "standalone",
             "session_context": dict(_EMPTY_SESSION_CONTEXT),
-            "chat_history": sanitize_chat_history_for_ui(
-                await async_load_panel_chat_history("standalone")
-            ),
+            "chat_history": sanitize_chat_history_for_ui(raw_hist),
             "thread_state": tstate,
             "error": None,
         }
+        if include_host_sync or include_viewed:
+            out["context_health"] = None
+            out["host_mode"] = None
+            out["viewed_info"] = viewed_info
+        return out
 
     cid_arg = (conversation_id or "").strip()
     res = await asyncio.to_thread(resolve_conversation_id_strict, cid_arg, 180)
@@ -347,16 +452,38 @@ async def _context_state_strict(
             ctx=ctx,
             persist_explicit=persist_workspace,
         )
-        session_context = await asyncio.to_thread(
-            _build_session_context_payload,
-            conv_id,
-            ws_roots,
-        )
-        chat_history = sanitize_chat_history_for_ui(
-            await async_load_panel_chat_history(conv_id)
-        )
-        tstate = await async_list_panel_chat_threads(conv_id)
-        return {
+        if include_host_sync:
+            def _gather_pinned_sync():
+                sc_payload = _build_session_context_payload(conv_id, ws_roots)
+                hs_bundle = _read_host_sync_bundle(
+                    conv_id,
+                    threshold_pct,
+                    include_viewed=include_viewed,
+                )
+                return sc_payload, hs_bundle
+
+            (
+                (session_context, (context_health, host_mode, viewed_info)),
+                raw_hist,
+                tstate,
+            ) = await asyncio.gather(
+                asyncio.to_thread(_gather_pinned_sync),
+                async_load_panel_chat_history(conv_id),
+                async_list_panel_chat_threads(conv_id),
+            )
+        else:
+            session_context, raw_hist, tstate = await asyncio.gather(
+                asyncio.to_thread(_build_session_context_payload, conv_id, ws_roots),
+                async_load_panel_chat_history(conv_id),
+                async_list_panel_chat_threads(conv_id),
+            )
+            context_health, host_mode = None, None
+            viewed_info = (
+                await asyncio.to_thread(host_sync.detect_viewed_conversation_info)
+                if include_viewed
+                else None
+            )
+        out = {
             "recent_conversations": recent,
             "active_conversation": active_conv,
             "pin_status": "pinned",
@@ -364,12 +491,22 @@ async def _context_state_strict(
             "ambiguous_candidates": [],
             "conv_key": conv_id,
             "session_context": session_context,
-            "chat_history": chat_history,
+            "chat_history": sanitize_chat_history_for_ui(raw_hist),
             "thread_state": tstate,
             "error": None,
         }
+        if include_host_sync or include_viewed:
+            out["context_health"] = context_health
+            out["host_mode"] = host_mode
+            out["viewed_info"] = viewed_info
+        return out
 
-    return {
+    viewed_info = (
+        await asyncio.to_thread(host_sync.detect_viewed_conversation_info)
+        if include_viewed
+        else None
+    )
+    out = {
         "recent_conversations": recent,
         "active_conversation": None,
         "pin_status": res["status"],
@@ -381,6 +518,11 @@ async def _context_state_strict(
         "thread_state": {"active_thread_id": "", "is_new_empty": True, "threads": []},
         "error": res.get("error"),
     }
+    if include_host_sync or include_viewed:
+        out["context_health"] = None
+        out["host_mode"] = None
+        out["viewed_info"] = viewed_info
+    return out
 
 
 def _safe_status_payload_from_ctx_state(
@@ -390,12 +532,20 @@ def _safe_status_payload_from_ctx_state(
     host_conversation_id: str = "",
     context_health: Optional[Dict[str, Any]] = None,
     viewed_info: Optional[Dict[str, Any]] = None,
+    client_health: Optional[Dict[str, Any]] = None,
+    host_mode: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     usage_summary = status.get("usage_summary") or {}
+    ch = client_health if isinstance(client_health, dict) else _get_bridge_client_health_safe()
     degraded = (
         status.get("degraded_models")
         if isinstance(status.get("degraded_models"), list)
         else bridge.list_degraded_models()
+    )
+    cbs = (
+        status.get("circuit_breakers")
+        if isinstance(status.get("circuit_breakers"), dict)
+        else (ch.get("circuit_breakers") if isinstance(ch.get("circuit_breakers"), dict) else None)
     )
     ac = ctx_state.get("active_conversation")
     if context_health is None and isinstance(ac, dict) and ac.get("id"):
@@ -403,6 +553,22 @@ def _safe_status_payload_from_ctx_state(
             ac["id"],
             threshold_pct=int(prefs.get("compact_threshold_pct", 75)),
         )
+    chat_hist = ctx_state.get("chat_history") or []
+    panel_turn_count = sum(
+        1 for m in chat_hist if isinstance(m, dict) and m.get("role") == "user"
+    )
+    sync_on = ctx_state.get("pin_status") != "unpinned"
+    routing_advisory = _evaluate_baseline_advisory(
+        prefs,
+        action="direct_chat",
+        host_mode=host_mode,
+        context_health=context_health,
+        client_health=ch,
+        degraded_models=degraded,
+        circuit_breakers=cbs,
+        sync_transcript=sync_on,
+        panel_turn_count=panel_turn_count,
+    )
     v_info = viewed_info if isinstance(viewed_info, dict) else {}
     v_cid = str(v_info.get("cid") or host_conversation_id or "")
     v_source = str(v_info.get("source") or "")
@@ -416,14 +582,14 @@ def _safe_status_payload_from_ctx_state(
         "default_model": status.get("default_model", "gemini-4"),
         "usage_summary": usage_summary,
         "prefs": prefs,
-        "delegation_matrix": get_delegation_matrix_payload(prefs),
+        "delegation_matrix": get_delegation_matrix_payload(prefs, risk_context=routing_advisory),
         "recent_conversations": ctx_state["recent_conversations"],
         "active_conversation": ac,
         "pin_status": ctx_state["pin_status"],
         "pin_source": ctx_state["pin_source"],
         "ambiguous_candidates": ctx_state["ambiguous_candidates"],
         "session_context": ctx_state["session_context"],
-        "chat_history": ctx_state["chat_history"],
+        "chat_history": chat_hist,
         "active_thread_id": (ctx_state.get("thread_state") or {}).get("active_thread_id", ""),
         "is_new_empty": bool((ctx_state.get("thread_state") or {}).get("is_new_empty", True)),
         "chat_threads": (ctx_state.get("thread_state") or {}).get("threads") or [],
@@ -433,6 +599,8 @@ def _safe_status_payload_from_ctx_state(
         "viewed_annotation_ns": v_ann_ns,
         "degraded_models": degraded,
         "context_health": context_health,
+        "client_health": ch,
+        "routing_advisory": routing_advisory,
         "active_job": _get_active_job_for_conv(ctx_state.get("conv_key") or ""),
         "updated_at": "Vừa cập nhật",
     }
@@ -441,6 +609,23 @@ def _safe_status_payload_from_ctx_state(
     if ctx_state.get("error"):
         payload["error"] = ctx_state["error"]
     return payload
+
+
+def _read_host_sync_bundle(
+    conv_id: str,
+    threshold_pct: int,
+    *,
+    include_viewed: bool = False,
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Đọc gộp context_health, host_mode và (tuỳ chọn) viewed_info trong một lần dispatch thread."""
+    ctx_health = (
+        host_sync.read_context_health(conv_id, threshold_pct)
+        if conv_id
+        else None
+    )
+    h_mode = host_sync.read_host_mode(conv_id) if conv_id else None
+    v_info = host_sync.detect_viewed_conversation_info() if include_viewed else None
+    return ctx_health, h_mode, v_info
 
 
 async def _build_panel_payload(
@@ -460,25 +645,22 @@ async def _build_panel_payload(
         if sync_transcript is not None
         else bool(prefs.get("sync_transcript", True))
     )
+    threshold_pct = int(prefs.get("compact_threshold_pct", 75))
     ctx_state = await _context_state_strict(
         conversation_id=conversation_id,
         sync_transcript=sync_on,
         workspace_dir=workspace_dir,
         ctx=ctx,
         persist_workspace=persist_workspace,
+        include_host_sync=True,
+        threshold_pct=threshold_pct,
     )
     ac = ctx_state.get("active_conversation")
-    context_health = (
-        await asyncio.to_thread(
-            host_sync.read_context_health,
-            ac["id"],
-            int(prefs.get("compact_threshold_pct", 75)),
-        )
-        if isinstance(ac, dict) and ac.get("id")
-        else None
-    )
+    context_health = ctx_state.get("context_health")
+    host_mode = ctx_state.get("host_mode")
     try:
         status = await bridge.get_status(force_refresh=force_refresh)
+        ch = _get_bridge_client_health_safe()
         payload = _safe_status_payload_from_ctx_state(
             status,
             ctx_state=ctx_state,
@@ -486,6 +668,8 @@ async def _build_panel_payload(
             host_conversation_id=host_conversation_id,
             context_health=context_health,
             viewed_info=viewed_info,
+            client_health=ch,
+            host_mode=host_mode,
         )
         us = payload["usage_summary"]
         tier = us.get("tier_label") or "Google Gemini Web"
@@ -502,6 +686,20 @@ async def _build_panel_payload(
         return summary, payload
     except Exception as e:
         logger.error(f"Lỗi khi tải trạng thái Gemini Web panel: {e}")
+        ch = _get_bridge_client_health_safe()
+        chat_hist = ctx_state.get("chat_history") or []
+        panel_turn_count = sum(
+            1 for m in chat_hist if isinstance(m, dict) and m.get("role") == "user"
+        )
+        routing_advisory = _evaluate_baseline_advisory(
+            prefs,
+            action="direct_chat",
+            host_mode=host_mode,
+            context_health=context_health,
+            client_health=ch,
+            sync_transcript=sync_on,
+            panel_turn_count=panel_turn_count,
+        )
         payload = {
             "status": "error",
             "auth_source": "",
@@ -516,15 +714,20 @@ async def _build_panel_payload(
             "available_models": [],
             "default_model": "gemini-4",
             "prefs": prefs,
-            "delegation_matrix": get_delegation_matrix_payload(prefs),
+            "delegation_matrix": get_delegation_matrix_payload(prefs, risk_context=routing_advisory),
             "recent_conversations": ctx_state["recent_conversations"],
             "active_conversation": ctx_state["active_conversation"],
             "pin_status": ctx_state["pin_status"],
             "pin_source": ctx_state["pin_source"],
             "ambiguous_candidates": ctx_state["ambiguous_candidates"],
             "session_context": ctx_state["session_context"],
-            "chat_history": ctx_state["chat_history"],
+            "chat_history": chat_hist,
             "host_conversation_id": host_conversation_id,
+            "context_health": context_health,
+            "client_health": ch,
+            "routing_advisory": routing_advisory,
+            "degraded_models": ch.get("degraded_models") or bridge.list_degraded_models(),
+            "active_job": _get_active_job_for_conv(ctx_state.get("conv_key") or ""),
             "updated_at": "Lỗi cập nhật",
         }
         return f"Không thể kết nối Gemini Web: {e}", payload
@@ -610,25 +813,38 @@ async def app_select_conversation(
     ctx: Context = None,
 ) -> mcp_types.CallToolResult:
     """App-only: nạp metadata + session_context + lịch sử chat của đúng 1 phiên cho riêng tab hiện tại."""
+    prefs = load_panel_prefs()
     ctx_state = await _context_state_strict(
         conversation_id=conversation_id,
         sync_transcript=bool(sync_transcript),
         ctx=ctx,
+        include_host_sync=True,
+        threshold_pct=int(prefs.get("compact_threshold_pct", 75)),
+        include_viewed=True,
     )
     has_err = bool(ctx_state.get("error"))
-    prefs = load_panel_prefs()
     ac = ctx_state.get("active_conversation")
-    context_health = (
-        await asyncio.to_thread(
-            host_sync.read_context_health,
-            ac["id"],
-            int(prefs.get("compact_threshold_pct", 75)),
-        )
-        if isinstance(ac, dict) and ac.get("id")
-        else None
-    )
-    viewed_info = await asyncio.to_thread(host_sync.detect_viewed_conversation_info)
+    context_health = ctx_state.get("context_health")
+    host_mode = ctx_state.get("host_mode")
+    viewed_info = ctx_state.get("viewed_info")
+    viewed_info = viewed_info if isinstance(viewed_info, dict) else {}
     viewed_cid = str(viewed_info.get("cid") or "")
+    ch = _get_bridge_client_health_safe()
+    degraded = bridge.list_degraded_models()
+    chat_hist = ctx_state["chat_history"] or []
+    panel_turn_count = sum(
+        1 for m in chat_hist if isinstance(m, dict) and m.get("role") == "user"
+    )
+    routing_advisory = _evaluate_baseline_advisory(
+        prefs,
+        action="direct_chat",
+        host_mode=host_mode,
+        context_health=context_health,
+        client_health=ch,
+        degraded_models=degraded,
+        sync_transcript=bool(sync_transcript),
+        panel_turn_count=panel_turn_count,
+    )
     payload: Dict[str, Any] = {
         "ok": not has_err,
         "pin_status": ctx_state["pin_status"],
@@ -637,12 +853,14 @@ async def app_select_conversation(
         "recent_conversations": ctx_state["recent_conversations"],
         "active_conversation": ac,
         "session_context": ctx_state["session_context"],
-        "chat_history": ctx_state["chat_history"],
+        "chat_history": chat_hist,
         "active_thread_id": (ctx_state.get("thread_state") or {}).get("active_thread_id", ""),
         "is_new_empty": bool((ctx_state.get("thread_state") or {}).get("is_new_empty", True)),
         "chat_threads": (ctx_state.get("thread_state") or {}).get("threads") or [],
-        "degraded_models": bridge.list_degraded_models(),
+        "degraded_models": degraded,
         "context_health": context_health,
+        "client_health": ch,
+        "routing_advisory": routing_advisory,
         "viewed_conversation_id": viewed_cid,
         "viewed_conversation_source": str(viewed_info.get("source") or ""),
         "viewed_annotation_ns": int(viewed_info.get("ann_view_ns") or 0),
@@ -664,6 +882,7 @@ async def app_sync_host(conversation_id: str = "") -> mcp_types.CallToolResult:
     prefs = load_panel_prefs()
     host_mode = None
     context_health = None
+    pinned_id = ""
     if cid and cid.lower() not in ("auto", "unpinned", "none", "off"):
         res = await asyncio.to_thread(resolve_conversation_id_strict, cid)
         if res["status"] == "pinned" and res["conversation_id"]:
@@ -674,12 +893,22 @@ async def app_sync_host(conversation_id: str = "") -> mcp_types.CallToolResult:
                 pinned_id,
                 int(prefs.get("compact_threshold_pct", 75)),
             )
+    ch = _get_bridge_client_health_safe()
     degraded = bridge.list_degraded_models()
     if isinstance(host_mode, dict):
         pm = host_mode.get("panel_model") or "auto"
         is_deg = pm in degraded
         host_mode["upstream_degraded"] = is_deg
         host_mode["effective_panel_model"] = "auto" if is_deg else pm
+    routing_advisory = _evaluate_baseline_advisory(
+        prefs,
+        action="direct_chat",
+        host_mode=host_mode,
+        context_health=context_health,
+        client_health=ch,
+        degraded_models=degraded,
+        sync_transcript=bool(pinned_id),
+    )
     sidebar = await asyncio.to_thread(host_sync.build_sidebar)
     viewed_info = await asyncio.to_thread(host_sync.detect_viewed_conversation_info)
     viewed_cid = str(viewed_info.get("cid") or "")
@@ -689,11 +918,143 @@ async def app_sync_host(conversation_id: str = "") -> mcp_types.CallToolResult:
             "ok": True,
             "host_mode": host_mode,
             "context_health": context_health,
+            "client_health": ch,
+            "routing_advisory": routing_advisory,
             "sidebar": sidebar,
             "degraded_models": degraded,
             "viewed_conversation_id": viewed_cid,
             "viewed_conversation_source": str(viewed_info.get("source") or ""),
             "viewed_annotation_ns": int(viewed_info.get("ann_view_ns") or 0),
+        },
+    )
+
+
+def _stat_attachments_for_preflight(
+    reader: Optional[SafeSessionReader],
+    attachments: Optional[List[Dict[str, Any]]],
+) -> List[Dict[str, Any]]:
+    """Ước lượng nhanh dung lượng tệp đính kèm (có cap) để đánh giá rủi ro payload nặng."""
+    if not attachments or not isinstance(attachments, list):
+        return []
+    out: List[Dict[str, Any]] = []
+    for idx, item in enumerate(attachments[:20]):
+        if not isinstance(item, dict):
+            continue
+        entry = dict(item)
+        if idx < 5 and reader is not None and reader.valid and entry.get("bytes") is None and entry.get("chars") is None:
+            k = str(entry.get("kind") or "").strip().lower()
+            target = str(entry.get("target") or "").strip()
+            root = str(entry.get("root") or "").strip()
+            if target:
+                if k == "file":
+                    resolved, _, err = reader._resolve_workspace_target(target, root=root, expect_dir=False)
+                    if not err and resolved is not None:
+                        try:
+                            st_size = int(resolved.stat().st_size)
+                            entry["bytes"] = st_size
+                            entry["chars"] = min(st_size, 6000)
+                        except OSError:
+                            pass
+                elif k == "artifact":
+                    res = reader.read_artifact(target)
+                    if res.get("ok"):
+                        content = str(res.get("content") or "")
+                        entry["bytes"] = len(content.encode("utf-8", errors="replace"))
+                        entry["chars"] = min(len(content), 6000)
+                elif k == "step":
+                    try:
+                        res = reader.read_step(int(target))
+                        if res.get("ok"):
+                            content = str(res.get("content") or "")
+                            entry["bytes"] = len(content.encode("utf-8", errors="replace"))
+                            entry["chars"] = min(len(content), 6000)
+                    except (TypeError, ValueError):
+                        pass
+        out.append(entry)
+    return out
+
+
+@mcp.tool(name="app_preflight_check", meta=APP_ONLY_META)
+async def app_preflight_check(
+    action: str = "direct_chat",
+    message: str = "",
+    model: str = "",
+    thinking_level: str = "",
+    sync_transcript: bool = True,
+    conversation_id: str = "",
+    attachments: Optional[List[Dict[str, str]]] = None,
+    panel_turn_count: int = 0,
+) -> mcp_types.CallToolResult:
+    """App-only: đánh giá rủi ro định tuyến trước khi bước vào suy luận (model, host mode, context health, payload, client health)."""
+    prefs = load_panel_prefs()
+    client_health = _get_bridge_client_health_safe()
+    degraded_models = bridge.list_degraded_models()
+    circuit_breakers = (
+        bridge.get_circuit_breaker_summary()
+        if callable(getattr(bridge, "get_circuit_breaker_summary", None))
+        else (client_health.get("circuit_breakers") or {})
+    )
+
+    host_mode: Optional[Dict[str, Any]] = None
+    context_health: Optional[Dict[str, Any]] = None
+    stat_attachments: Optional[List[Dict[str, Any]]] = (
+        [dict(a) for a in attachments if isinstance(a, dict)]
+        if isinstance(attachments, list)
+        else None
+    )
+
+    cid_arg = (conversation_id or "").strip()
+    if sync_transcript and cid_arg and cid_arg.lower() not in ("auto", "unpinned", "none", "off"):
+        res_conv = await asyncio.to_thread(resolve_conversation_id_strict, cid_arg)
+        if res_conv["status"] == "pinned" and res_conv["conversation_id"]:
+            pinned_id = res_conv["conversation_id"]
+            host_mode = await asyncio.to_thread(host_sync.read_host_mode, pinned_id)
+            if isinstance(host_mode, dict):
+                pm = host_mode.get("panel_model") or "auto"
+                is_deg = pm in degraded_models
+                host_mode["upstream_degraded"] = is_deg
+                host_mode["effective_panel_model"] = "auto" if is_deg else pm
+            context_health = await asyncio.to_thread(
+                host_sync.read_context_health,
+                pinned_id,
+                int(prefs.get("compact_threshold_pct", 75)),
+            )
+            if attachments and isinstance(attachments, list):
+                ws_roots = await _resolve_workspaces_for_cid(pinned_id)
+
+                def _stat_sync() -> List[Dict[str, Any]]:
+                    r = SafeSessionReader(pinned_id, workspace_roots=ws_roots)
+                    return _stat_attachments_for_preflight(r, attachments)
+
+                stat_attachments = await asyncio.to_thread(_stat_sync)
+
+    sel_model = (model or prefs.get("selected_model") or "auto").strip()
+    sel_thinking = (thinking_level or prefs.get("thinking_level") or "high").strip()
+    advisory = evaluate_routing_risk(
+        action=action,
+        selected_model=sel_model,
+        thinking_level=sel_thinking,
+        prompt_text=message,
+        attachments=stat_attachments,
+        host_mode=host_mode,
+        context_health=context_health,
+        client_health=client_health,
+        degraded_models=degraded_models,
+        circuit_breakers=circuit_breakers,
+        sync_transcript=bool(sync_transcript),
+        panel_turn_count=panel_turn_count,
+        prefs=prefs,
+    )
+    summary_txt = str(advisory.get("primary_reason") or "Preflight checked")
+    return mcp_types.CallToolResult(
+        content=[mcp_types.TextContent(type="text", text=summary_txt)],
+        structured_content={
+            "ok": True,
+            "advisory": advisory,
+            "client_health": client_health,
+            "context_health": context_health,
+            "host_mode": host_mode,
+            "degraded_models": degraded_models,
         },
     )
 
@@ -1253,10 +1614,18 @@ async def app_save_prefs(
     if compact_threshold_pct is not None:
         updates["compact_threshold_pct"] = int(compact_threshold_pct)
     prefs = save_panel_prefs(updates)
+    ch = _get_bridge_client_health_safe()
+    routing_advisory = _evaluate_baseline_advisory(
+        prefs,
+        action="direct_chat",
+        client_health=ch,
+        sync_transcript=bool(prefs.get("sync_transcript", True)),
+    )
     res_payload = {
         "ok": True,
         "prefs": prefs,
-        "delegation_matrix": get_delegation_matrix_payload(prefs),
+        "delegation_matrix": get_delegation_matrix_payload(prefs, risk_context=routing_advisory),
+        "routing_advisory": routing_advisory,
     }
     return mcp_types.CallToolResult(
         content=[mcp_types.TextContent(type="text", text=json.dumps(res_payload, ensure_ascii=False))],
@@ -1357,6 +1726,12 @@ async def _call_bridge_chat(
             if on_retry is not None:
                 try:
                     on_retry(attempt, exc)
+                except Exception:
+                    pass
+            ensure_fn = getattr(bridge, "ensure_healthy_client", None)
+            if callable(ensure_fn):
+                try:
+                    await ensure_fn(force_recycle=True)
                 except Exception:
                     pass
             await asyncio.sleep(CHAT_NETWORK_RETRY_BACKOFF_SEC * attempt)
@@ -2557,6 +2932,287 @@ async def _resolve_model_tool_session(
     return host_cid, None
 
 
+def _ctx_has_progress_token(ctx: Optional[Context]) -> bool:
+    """Kiểm tra an toàn xem host MCP có đính kèm progressToken/progress_token cho request hiện tại hay không."""
+    if ctx is None:
+        return False
+    try:
+        direct_tok = getattr(ctx, "progress_token", None)
+        if direct_tok is not None and direct_tok != "":
+            return True
+    except Exception:
+        pass
+
+    rc = _get_request_context(ctx)
+    if rc is None:
+        return False
+    try:
+        meta_obj = getattr(rc, "meta", None)
+        if meta_obj is not None:
+            for attr in ("progress_token", "progressToken"):
+                val = getattr(meta_obj, attr, None)
+                if val is not None and val != "":
+                    return True
+            meta_dict = _as_dict(meta_obj)
+            for key in ("progress_token", "progressToken"):
+                val = meta_dict.get(key)
+                if val is not None and val != "":
+                    return True
+
+        req_obj = getattr(rc, "request", None)
+        params_obj = getattr(req_obj, "params", None) if req_obj is not None else getattr(rc, "params", None)
+        if params_obj is not None:
+            raw_pmeta = getattr(params_obj, "_meta", None)
+            if raw_pmeta is not None:
+                for attr in ("progress_token", "progressToken"):
+                    val = getattr(raw_pmeta, attr, None)
+                    if val is not None and val != "":
+                        return True
+            params_dict = _as_dict(params_obj)
+            p_meta = _as_dict(params_dict.get("_meta"))
+            for key in ("progress_token", "progressToken"):
+                val = p_meta.get(key)
+                if val is not None and val != "":
+                    return True
+    except Exception:
+        return False
+    return False
+
+
+class _McpProgressHeartbeat:
+    """Gửi heartbeat `ctx.report_progress` định kỳ trong lúc suy luận dài (chỉ bật khi host cấp progressToken)."""
+
+    def __init__(
+        self,
+        ctx: Optional[Context],
+        initial_message: str = "Đang suy luận trên Gemini Web...",
+    ) -> None:
+        self.ctx = ctx
+        self._stage = str(initial_message or "Đang suy luận trên Gemini Web...")
+        self._stop_event = asyncio.Event()
+        self._task: Optional[asyncio.Task] = None
+        self._started_at: float = 0.0
+
+    def set_stage(self, message: str) -> None:
+        if message:
+            self._stage = str(message)
+
+    async def _emit(self) -> None:
+        if self.ctx is None:
+            return
+        report_fn = getattr(self.ctx, "report_progress", None)
+        if not callable(report_fn):
+            return
+        elapsed = round(max(0.0, time.monotonic() - self._started_at), 1)
+        try:
+            await report_fn(progress=elapsed, total=None, message=self._stage)
+        except Exception:
+            pass
+
+    async def _loop(self) -> None:
+        await self._emit()
+        while not self._stop_event.is_set():
+            interval = max(0.01, float(MCP_PROGRESS_HEARTBEAT_SEC))
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
+                break
+            except asyncio.TimeoutError:
+                await self._emit()
+
+    async def __aenter__(self) -> "_McpProgressHeartbeat":
+        if (
+            self.ctx is not None
+            and callable(getattr(self.ctx, "report_progress", None))
+            and _ctx_has_progress_token(self.ctx)
+        ):
+            self._started_at = time.monotonic()
+            self._task = asyncio.create_task(self._loop())
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self._stop_event.set()
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+        self._task = None
+
+
+def _make_mcp_exec_cache_key(*parts: Any) -> str:
+    raw = json.dumps(parts, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _prune_mcp_exec_cache(now: Optional[float] = None) -> None:
+    cur_now = time.monotonic() if now is None else now
+    ttl = max(0.0, float(MCP_RESULT_CACHE_TTL_SEC))
+    max_entries = max(1, int(MCP_RESULT_CACHE_MAX_ENTRIES))
+
+    done_by_entry: Dict[int, Tuple[float, Dict[str, Any]]] = {}
+    for k, entry in list(_MCP_EXEC_CACHE.items()):
+        status = entry.get("status")
+        if status == "done":
+            fin_at = float(entry.get("finished_at") or 0.0)
+            if (cur_now - fin_at) > ttl:
+                _MCP_EXEC_CACHE.pop(k, None)
+            else:
+                done_by_entry.setdefault(id(entry), (fin_at, entry))
+        else:
+            task = entry.get("task")
+            if task is not None and task.done():
+                _MCP_EXEC_CACHE.pop(k, None)
+
+    if len(done_by_entry) > max_entries:
+        sorted_entries = sorted(done_by_entry.values(), key=lambda item: item[0])
+        evict_ids = {
+            id(entry) for _, entry in sorted_entries[: len(sorted_entries) - max_entries]
+        }
+        for k, entry in list(_MCP_EXEC_CACHE.items()):
+            if id(entry) in evict_ids:
+                _MCP_EXEC_CACHE.pop(k, None)
+
+
+def _invalidate_mcp_chat_cache(
+    session_id: str,
+    keep_key: str = "",
+    keep_entry: Optional[Dict[str, Any]] = None,
+) -> None:
+    for k, entry in list(_MCP_EXEC_CACHE.items()):
+        if k == keep_key or (keep_entry is not None and entry is keep_entry):
+            continue
+        if (
+            entry.get("kind") == "chat"
+            and entry.get("session_id") == session_id
+            and entry.get("status") == "done"
+        ):
+            _MCP_EXEC_CACHE.pop(k, None)
+
+
+def _purge_mcp_exec_cache_for_sessions(
+    session_ids: List[str],
+    bound_cids: Optional[List[str]] = None,
+) -> None:
+    sid_set = {s for s in session_ids if s}
+    cid_set = {c for c in (bound_cids or []) if c}
+    for k, entry in list(_MCP_EXEC_CACHE.items()):
+        e_sid = str(entry.get("session_id") or "")
+        e_cid = str(entry.get("bound_cid") or "")
+        if e_sid and e_sid in sid_set:
+            _MCP_EXEC_CACHE.pop(k, None)
+        elif not sid_set and e_cid and e_cid in cid_set:
+            _MCP_EXEC_CACHE.pop(k, None)
+
+
+async def _run_with_mcp_exec_cache(
+    *,
+    cache_key: str,
+    kind: str,
+    bound_cid: str,
+    session_id: str,
+    hb: _McpProgressHeartbeat,
+    coro_factory: Callable[[Callable[[str], None]], Awaitable[str]],
+    on_done: Optional[Callable[[Dict[str, Any]], None]] = None,
+    alias_keys_fn: Optional[Callable[[], List[str]]] = None,
+) -> str:
+    """
+    Hợp nhất các lượt gọi trùng khóa nội dung đang chạy (`asyncio.shield`) và dùng lại
+    kết quả vừa hoàn tất trong TTL (`MCP_RESULT_CACHE_TTL_SEC`), tuyệt đối không cache lỗi.
+    """
+    _prune_mcp_exec_cache()
+    existing = _MCP_EXEC_CACHE.get(cache_key)
+    if existing is not None:
+        status = existing.get("status")
+        if status == "done":
+            fin_at = float(existing.get("finished_at") or 0.0)
+            if (time.monotonic() - fin_at) <= float(MCP_RESULT_CACHE_TTL_SEC):
+                return str(existing.get("result_text") or "")
+            _MCP_EXEC_CACHE.pop(cache_key, None)
+        else:
+            task = existing.get("task")
+            if task is not None and not task.done():
+                cur_stage = str(existing.get("stage") or "")
+                if cur_stage:
+                    hb.set_stage(cur_stage)
+                hbs = existing.setdefault("heartbeats", [])
+                hbs.append(hb)
+                try:
+                    async with hb:
+                        return await asyncio.shield(task)
+                finally:
+                    try:
+                        hbs.remove(hb)
+                    except ValueError:
+                        pass
+            elif task is not None and task.done():
+                if not task.cancelled() and task.exception() is None and existing.get("status") == "done":
+                    return str(existing.get("result_text") or "")
+                _MCP_EXEC_CACHE.pop(cache_key, None)
+
+    entry: Dict[str, Any] = {
+        "kind": kind,
+        "key": cache_key,
+        "bound_cid": bound_cid,
+        "session_id": session_id,
+        "status": "running",
+        "stage": hb._stage,
+        "heartbeats": [hb],
+        "task": None,
+        "result_text": "",
+        "finished_at": 0.0,
+        "created_at": time.monotonic(),
+    }
+
+    def _broadcast_stage(msg: str) -> None:
+        if not msg:
+            return
+        entry["stage"] = msg
+        for active_hb in list(entry.get("heartbeats") or ()):
+            try:
+                active_hb.set_stage(msg)
+            except Exception:
+                pass
+
+    async def _bg_runner() -> str:
+        try:
+            result_text = await coro_factory(_broadcast_stage)
+            entry["result_text"] = result_text
+            entry["finished_at"] = time.monotonic()
+            entry["status"] = "done"
+            if alias_keys_fn is not None:
+                for ak in alias_keys_fn():
+                    if ak and ak != cache_key:
+                        _MCP_EXEC_CACHE[ak] = entry
+            if on_done is not None:
+                on_done(entry)
+            _prune_mcp_exec_cache()
+            return result_text
+        except BaseException:
+            if _MCP_EXEC_CACHE.get(cache_key) is entry:
+                _MCP_EXEC_CACHE.pop(cache_key, None)
+            raise
+
+    task = asyncio.create_task(_bg_runner())
+
+    def _consume_bg_exc(t: asyncio.Task) -> None:
+        if not t.cancelled():
+            try:
+                t.exception()
+            except BaseException:
+                pass
+
+    task.add_done_callback(_consume_bg_exc)
+    entry["task"] = task
+    _MCP_EXEC_CACHE[cache_key] = entry
+
+    try:
+        async with hb:
+            return await asyncio.shield(task)
+    finally:
+        try:
+            entry["heartbeats"].remove(hb)
+        except ValueError:
+            pass
+
+
 @mcp.tool()
 async def gemini_web_ask(
     prompt: str,
@@ -2596,54 +3252,102 @@ async def gemini_web_ask(
         use_model, use_ext, use_prompt = _resolve_model_and_thinking(
             model, extended_thinking, prompt
         )
+        norm_ws = (workspace_dir or "").strip()
+        prompt_hash = hashlib.sha256((use_prompt or "").strip().encode("utf-8")).hexdigest()
+        cache_key = _make_mcp_exec_cache_key(
+            "ask",
+            bound_cid,
+            norm_ws,
+            str(use_model),
+            bool(use_ext),
+            bool(include_session_context),
+            prompt_hash,
+        )
+        hb = _McpProgressHeartbeat(
+            ctx,
+            f"Đang suy luận trên Gemini Web ({use_model})...",
+        )
 
-        if not include_session_context or not bound_cid:
-            res = await bridge.generate(
-                prompt=use_prompt,
-                model=use_model,
-                extended_thinking=use_ext,
-            )
-        else:
-            ws_roots = await _resolve_workspaces_for_cid(
-                bound_cid,
-                explicit_workspace_dir=workspace_dir,
-                ctx=ctx,
-                persist_explicit=False,
-            )
-            reader = SafeSessionReader(bound_cid, workspace_roots=ws_roots)
-            snap = build_session_snapshot(
-                bound_cid,
-                workspace_roots=ws_roots,
-                min_step_index=-1,
-                is_initial=True,
-            )
-            ctx_txt = snap.get("context_text") or ""
-            full_prompt = (
-                f"{ctx_txt}\n\nCâu hỏi / yêu cầu hiện tại của người dùng:\n{use_prompt}"
-                if ctx_txt
-                else use_prompt
-            )
-            ephem = await bridge.create_ephemeral_chat(model=use_model)
+        async def _ask_impl(set_stage: Callable[[str], None]) -> str:
+            def _on_progress(char_count: int, has_thoughts: bool) -> None:
+                if char_count > 0:
+                    set_stage(f"Đang nhận phản hồi từ Gemini Web ({char_count} ký tự)...")
+                elif has_thoughts:
+                    set_stage(f"Đang suy luận sâu trên Gemini Web ({use_model})...")
 
-            async def _send_ephem(p: str) -> Dict[str, Any]:
-                for attempt_no in range(CHAT_NETWORK_MAX_RETRIES + 1):
-                    try:
-                        return await ephem.send_message(prompt=p, extended_thinking=use_ext)
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        if attempt_no >= CHAT_NETWORK_MAX_RETRIES or not is_transient_network_error(exc):
+            if not include_session_context or not bound_cid:
+                res = await bridge.generate(
+                    prompt=use_prompt,
+                    model=use_model,
+                    extended_thinking=use_ext,
+                )
+            else:
+                set_stage(f"Đang đọc ngữ cảnh phiên #{bound_cid[:8]}...")
+                ws_roots = await _resolve_workspaces_for_cid(
+                    bound_cid,
+                    explicit_workspace_dir=workspace_dir,
+                    ctx=ctx,
+                    persist_explicit=False,
+                )
+                reader = SafeSessionReader(bound_cid, workspace_roots=ws_roots)
+                snap = build_session_snapshot(
+                    bound_cid,
+                    workspace_roots=ws_roots,
+                    min_step_index=-1,
+                    is_initial=True,
+                )
+                ctx_txt = snap.get("context_text") or ""
+                full_prompt = (
+                    f"{ctx_txt}\n\nCâu hỏi / yêu cầu hiện tại của người dùng:\n{use_prompt}"
+                    if ctx_txt
+                    else use_prompt
+                )
+                set_stage(f"Đang suy luận trên Gemini Web ({use_model})...")
+                ephem = await bridge.create_ephemeral_chat(model=use_model)
+
+                async def _send_ephem(p: str) -> Dict[str, Any]:
+                    send_kwargs: Dict[str, Any] = {
+                        "prompt": p,
+                        "extended_thinking": use_ext,
+                    }
+                    if _accepts_kwarg(ephem.send_message, "stream_progress_cb"):
+                        send_kwargs["stream_progress_cb"] = _on_progress
+                    for attempt_no in range(CHAT_NETWORK_MAX_RETRIES + 1):
+                        try:
+                            return await ephem.send_message(**send_kwargs)
+                        except asyncio.CancelledError:
                             raise
-                        await asyncio.sleep(CHAT_NETWORK_RETRY_BACKOFF_SEC * (attempt_no + 1))
-                raise RuntimeError("unreachable")
+                        except Exception as exc:
+                            if attempt_no >= CHAT_NETWORK_MAX_RETRIES or not is_transient_network_error(exc):
+                                raise
+                            set_stage(
+                                f"Đứt kết nối tạm thời — đang tự thử lại ({attempt_no + 1}/{CHAT_NETWORK_MAX_RETRIES})..."
+                            )
+                            ensure_fn = getattr(bridge, "ensure_healthy_client", None)
+                            if callable(ensure_fn):
+                                try:
+                                    await ensure_fn(force_recycle=True)
+                                except Exception:
+                                    pass
+                            await asyncio.sleep(CHAT_NETWORK_RETRY_BACKOFF_SEC * (attempt_no + 1))
+                    raise RuntimeError("unreachable")
 
-            res = await run_with_readonly_tools(_send_ephem, reader, full_prompt)
+                res = await run_with_readonly_tools(_send_ephem, reader, full_prompt)
 
-        text = res.get("text", "")
-        images = res.get("images", [])
-        if images:
-            text += "\n\n**Ảnh đính kèm từ Gemini:**\n" + "\n".join([f"- {url}" for url in images])
-        return text
+            text = res.get("text", "")
+            images = res.get("images", [])
+            if images:
+                text += "\n\n**Ảnh đính kèm từ Gemini:**\n" + "\n".join([f"- {url}" for url in images])
+            return text
+
+        return await _run_with_mcp_exec_cache(
+            cache_key=cache_key,
+            kind="ask",
+            bound_cid=bound_cid,
+            session_id="",
+            hb=hb,
+            coro_factory=_ask_impl,
+        )
     except Exception as e:
         logger.error(f"Lỗi khi gọi gemini_web_ask: {e}")
         return f"Lỗi kết nối Gemini Web: {str(e)}"
@@ -2693,69 +3397,131 @@ async def gemini_web_chat(
         )
         eff_session_id = f"mcp_{bound_cid}:{session_id}" if bound_cid else f"mcp_raw:{session_id}"
         gen_before = bridge.get_session_generation(eff_session_id)
+        synced_step_before = bridge.get_synced_step(eff_session_id)
+        norm_ws = (workspace_dir or "").strip()
+        msg_hash = hashlib.sha256((use_msg or "").strip().encode("utf-8")).hexdigest()
 
-        def _is_cancelled() -> bool:
-            return bridge.get_session_generation(eff_session_id) != gen_before
-
-        if not include_session_context or not bound_cid:
-            res = await _call_bridge_chat(
-                message=use_msg,
-                session_id=eff_session_id,
-                model=use_model,
-                extended_thinking=use_ext,
-                expected_generation=gen_before,
-            )
-            if res.get("aborted_by_reset") or _is_cancelled():
-                return "Lỗi phiên chat Gemini Web: Phiên chat đã được đặt lại trong khi đang xử lý (aborted_by_reset)."
-        else:
-            ws_roots = await _resolve_workspaces_for_cid(
+        def _build_chat_cache_key(step_val: Optional[int]) -> str:
+            return _make_mcp_exec_cache_key(
+                "chat",
                 bound_cid,
-                explicit_workspace_dir=workspace_dir,
-                ctx=ctx,
-                persist_explicit=False,
-            )
-            reader = SafeSessionReader(bound_cid, workspace_roots=ws_roots)
-            prev_step = bridge.get_synced_step(eff_session_id)
-            is_initial = (not bridge.has_session(eff_session_id)) or (prev_step is None)
-            snap = build_session_snapshot(
-                bound_cid,
-                workspace_roots=ws_roots,
-                min_step_index=-1 if is_initial else prev_step,
-                is_initial=is_initial,
-            )
-            latest_step = (snap.get("meta") or {}).get("latest_step_index")
-            ctx_txt = snap.get("context_text") or ""
-            full_msg = (
-                f"{ctx_txt}\n\nCâu hỏi / yêu cầu hiện tại của người dùng:\n{use_msg}"
-                if ctx_txt
-                else use_msg
+                norm_ws,
+                eff_session_id,
+                str(use_model),
+                bool(use_ext),
+                bool(include_session_context),
+                gen_before,
+                step_val,
+                msg_hash,
             )
 
-            async def _send_mcp_chat(p: str) -> Dict[str, Any]:
-                return await _call_bridge_chat(
-                    message=p,
+        cache_key = _build_chat_cache_key(synced_step_before)
+        hb = _McpProgressHeartbeat(
+            ctx,
+            f"Đang suy luận trên Gemini Web ({use_model})...",
+        )
+
+        async def _chat_impl(set_stage: Callable[[str], None]) -> str:
+            def _is_cancelled() -> bool:
+                return bridge.get_session_generation(eff_session_id) != gen_before
+
+            def _on_progress(char_count: int, has_thoughts: bool) -> None:
+                if char_count > 0:
+                    set_stage(f"Đang nhận phản hồi từ Gemini Web ({char_count} ký tự)...")
+                elif has_thoughts:
+                    set_stage(f"Đang suy luận sâu trên Gemini Web ({use_model})...")
+
+            def _on_retry(attempt_no: int, _exc: BaseException) -> None:
+                set_stage(
+                    f"Đứt kết nối tạm thời — đang tự thử lại ({attempt_no}/{CHAT_NETWORK_MAX_RETRIES})..."
+                )
+
+            if not include_session_context or not bound_cid:
+                res = await _call_bridge_chat(
+                    message=use_msg,
                     session_id=eff_session_id,
                     model=use_model,
                     extended_thinking=use_ext,
                     expected_generation=gen_before,
+                    stream_progress_cb=_on_progress,
+                    on_retry=_on_retry,
                 )
+                if res.get("aborted_by_reset") or _is_cancelled():
+                    raise _AbortedByResetError(
+                        "Phiên chat đã được đặt lại trong khi đang xử lý (aborted_by_reset)."
+                    )
+            else:
+                set_stage(f"Đang đọc ngữ cảnh phiên #{bound_cid[:8]}...")
+                ws_roots = await _resolve_workspaces_for_cid(
+                    bound_cid,
+                    explicit_workspace_dir=workspace_dir,
+                    ctx=ctx,
+                    persist_explicit=False,
+                )
+                reader = SafeSessionReader(bound_cid, workspace_roots=ws_roots)
+                prev_step = bridge.get_synced_step(eff_session_id)
+                is_initial = (not bridge.has_session(eff_session_id)) or (prev_step is None)
+                snap = build_session_snapshot(
+                    bound_cid,
+                    workspace_roots=ws_roots,
+                    min_step_index=-1 if is_initial else prev_step,
+                    is_initial=is_initial,
+                )
+                latest_step = (snap.get("meta") or {}).get("latest_step_index")
+                ctx_txt = snap.get("context_text") or ""
+                full_msg = (
+                    f"{ctx_txt}\n\nCâu hỏi / yêu cầu hiện tại của người dùng:\n{use_msg}"
+                    if ctx_txt
+                    else use_msg
+                )
+                set_stage(f"Đang suy luận trên Gemini Web ({use_model})...")
 
-            res = await _call_readonly_tools(
-                _send_mcp_chat,
-                reader,
-                full_msg,
-                check_cancelled=_is_cancelled,
-            )
-            if res.get("aborted_by_reset") or _is_cancelled():
-                return "Lỗi phiên chat Gemini Web: Phiên chat đã được đặt lại trong khi đang xử lý (aborted_by_reset)."
-            if latest_step is not None:
-                bridge.set_synced_step(eff_session_id, latest_step)
+                async def _send_mcp_chat(p: str) -> Dict[str, Any]:
+                    return await _call_bridge_chat(
+                        message=p,
+                        session_id=eff_session_id,
+                        model=use_model,
+                        extended_thinking=use_ext,
+                        expected_generation=gen_before,
+                        stream_progress_cb=_on_progress,
+                        on_retry=_on_retry,
+                    )
 
-        text = res.get("text", "")
-        images = res.get("images", [])
-        if images:
-            text += "\n\n**Ảnh đính kèm:**\n" + "\n".join([f"- {url}" for url in images])
-        return text
+                res = await _call_readonly_tools(
+                    _send_mcp_chat,
+                    reader,
+                    full_msg,
+                    check_cancelled=_is_cancelled,
+                )
+                if res.get("aborted_by_reset") or _is_cancelled():
+                    raise _AbortedByResetError(
+                        "Phiên chat đã được đặt lại trong khi đang xử lý (aborted_by_reset)."
+                    )
+                if latest_step is not None:
+                    bridge.set_synced_step(eff_session_id, latest_step)
+
+            text = res.get("text", "")
+            images = res.get("images", [])
+            if images:
+                text += "\n\n**Ảnh đính kèm:**\n" + "\n".join([f"- {url}" for url in images])
+            return text
+
+        return await _run_with_mcp_exec_cache(
+            cache_key=cache_key,
+            kind="chat",
+            bound_cid=bound_cid,
+            session_id=eff_session_id,
+            hb=hb,
+            coro_factory=_chat_impl,
+            alias_keys_fn=lambda: [_build_chat_cache_key(bridge.get_synced_step(eff_session_id))],
+            on_done=lambda ent: _invalidate_mcp_chat_cache(
+                eff_session_id,
+                keep_key=cache_key,
+                keep_entry=ent,
+            ),
+        )
+    except _AbortedByResetError as e:
+        return f"Lỗi phiên chat Gemini Web: {str(e)}"
     except Exception as e:
         logger.error(f"Lỗi khi gọi gemini_web_chat: {e}")
         return f"Lỗi phiên chat Gemini Web: {str(e)}"
@@ -2830,13 +3596,17 @@ async def gemini_web_reset_session(
 
         full_cid = res_conv["conversation_id"]
         scoped_id = f"mcp_{full_cid}:{session_id}"
+        alt_id = f"mcp_{cid_arg}:{session_id}" if cid_arg != full_cid else ""
+        _purge_mcp_exec_cache_for_sessions(
+            [scoped_id, alt_id],
+            bound_cids=[full_cid, cid_arg],
+        )
         success = await bridge.reset_session(session_id=scoped_id)
-        if cid_arg != full_cid:
-            alt_id = f"mcp_{cid_arg}:{session_id}"
-            if await bridge.reset_session(session_id=alt_id):
-                success = True
+        if alt_id and await bridge.reset_session(session_id=alt_id):
+            success = True
         label = scoped_id
     else:
+        _purge_mcp_exec_cache_for_sessions([f"mcp_raw:{session_id}", session_id])
         s_raw = await bridge.reset_session(session_id=f"mcp_raw:{session_id}")
         s_leg = await bridge.reset_session(session_id=session_id)
         success = s_raw or s_leg

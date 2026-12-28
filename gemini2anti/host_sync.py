@@ -116,7 +116,7 @@ def read_host_mode(conversation_id: str) -> Optional[Dict[str, Any]]:
         return None
 
     for line in reversed(lines):
-        if not line.strip():
+        if not line.strip() or "PLANNER_RESPONSE" not in line:
             continue
         try:
             obj = json.loads(line)

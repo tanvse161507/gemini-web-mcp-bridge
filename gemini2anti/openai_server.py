@@ -34,6 +34,8 @@ logger = logging.getLogger("GeminiWebOpenAI")
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = int(os.environ.get("GEMINI_WEB_OPENAI_PORT", "8781") or "8781")
+DEFAULT_SSE_KEEPALIVE_SEC: float = float(os.environ.get("GEMINI_WEB_OPENAI_KEEPALIVE_SEC", "15.0") or "15.0")
+OPENAI_TRANSIENT_MAX_RETRIES: int = 2
 TOOL_TAG_OPEN = "<GEMINI_WEB_TOOL_CALLS>"
 TOOL_TAG_CLOSE = "</GEMINI_WEB_TOOL_CALLS>"
 _TOOL_TAG_RE = re.compile(
@@ -331,10 +333,18 @@ def _models_payload() -> Dict[str, Any]:
 
 def _make_default_runner(bridge_instance: Any) -> StreamRunner:
     from gemini2anti.client import (
-        AUTO_TTFT_TIMEOUT_SEC,
         TOTAL_TURN_TIMEOUT_SEC,
+        AuthError,
+        GeminiTimeoutError,
+        ModelInvalidError,
+        TemporarilyBlockedError,
+        _UpstreamRefusalError,
+        _apply_turn_watchdog,
+        _clean_model_response_text,
         _is_specific_model,
+        _is_upstream_canned_refusal,
         _model_ttft_timeout,
+        is_transient_network_error,
     )
 
     async def _run(
@@ -350,59 +360,128 @@ def _make_default_runner(bridge_instance: Any) -> StreamRunner:
             if not allowed:
                 effective_model = "auto"
 
-        client = await bridge_instance.init_client()
-        resolved_model = bridge_instance._resolve_model(client, effective_model)
-        stream_fn = getattr(client, "generate_content_stream", None)
-        s_factory = (
-            (lambda: stream_fn(prompt=prompt, model=resolved_model, extended_thinking=extended_thinking))
-            if callable(stream_fn)
-            else None
-        )
-        c_factory = lambda: client.generate_content(
-            prompt=prompt,
-            model=resolved_model,
-            extended_thinking=extended_thinking,
-        )
-        try:
-            response = await bridge_instance._run_streaming_or_bounded(
-                client,
-                stream_factory=s_factory,
-                coro_factory=c_factory,
-                ttft_sec=_model_ttft_timeout(effective_model),
-                total_sec=TOTAL_TURN_TIMEOUT_SEC,
-                stream_chunk_cb=on_chunk,
-            )
-            if is_specific and effective_model == bridge_model:
-                bridge_instance.record_model_success(bridge_model)
-        except TimeoutError:
-            if not _is_specific_model(effective_model):
-                raise
-            bridge_instance.mark_model_degraded(effective_model, reason="ttft_timeout")
-            effective_model = "auto"
-            client = await bridge_instance.init_client(force_refresh=True, refresh_cookies=False)
-            resolved_model = bridge_instance._resolve_model(client, "auto")
-            fb_stream = getattr(client, "generate_content_stream", None)
-            fb_sf = (
-                (lambda: fb_stream(prompt=prompt, model=resolved_model, extended_thinking=extended_thinking))
-                if callable(fb_stream)
+        async def _get_client(force_recycle: bool = False) -> Any:
+            if force_recycle:
+                return await bridge_instance.init_client(force_refresh=True, refresh_cookies=False)
+            ensure_fn = getattr(bridge_instance, "ensure_healthy_client", None)
+            if callable(ensure_fn):
+                return await ensure_fn()
+            return await bridge_instance.init_client()
+
+        def _has_emitted() -> bool:
+            fn = getattr(on_chunk, "has_emitted", None)
+            if callable(fn):
+                try:
+                    return bool(fn())
+                except Exception:
+                    return False
+            return False
+
+        transient_attempts = 0
+        force_nonstream = False
+        need_recycle = False
+
+        while True:
+            client = await _get_client(force_recycle=need_recycle)
+            _apply_turn_watchdog(client, bool(extended_thinking))
+            resolved_model = bridge_instance._resolve_model(client, effective_model)
+            stream_fn = getattr(client, "generate_content_stream", None)
+            s_factory = (
+                (lambda: stream_fn(prompt=prompt, model=resolved_model, extended_thinking=extended_thinking))
+                if (not force_nonstream and callable(stream_fn))
                 else None
             )
-            fb_cf = lambda: client.generate_content(
+            c_factory = lambda: client.generate_content(
                 prompt=prompt,
                 model=resolved_model,
                 extended_thinking=extended_thinking,
             )
-            response = await bridge_instance._run_streaming_or_bounded(
-                client,
-                stream_factory=fb_sf,
-                coro_factory=fb_cf,
-                ttft_sec=AUTO_TTFT_TIMEOUT_SEC,
-                total_sec=TOTAL_TURN_TIMEOUT_SEC,
-                stream_chunk_cb=on_chunk,
-            )
+            use_ttft = None if force_nonstream else _model_ttft_timeout(effective_model)
+            defer_for_refusal = bool(is_specific and effective_model == bridge_model)
+            buf_state: Dict[str, Any] = {
+                "unlocked": not defer_for_refusal,
+                "text": "",
+                "thoughts": None,
+                "has_buffered": False,
+            }
+
+            def _guarded_on_chunk(c_text: str, c_thoughts: Optional[str]) -> None:
+                if buf_state["unlocked"]:
+                    on_chunk(c_text, c_thoughts)
+                    return
+                clean_c = _clean_model_response_text(c_text or "")
+                buf_state["text"] = c_text or ""
+                buf_state["thoughts"] = c_thoughts
+                buf_state["has_buffered"] = bool(clean_c or (c_thoughts and str(c_thoughts)))
+                if (
+                    len(clean_c) > 280
+                    or "```" in clean_c
+                    or "[[SESSION_TOOL:" in clean_c
+                ):
+                    buf_state["unlocked"] = True
+                    buf_state["has_buffered"] = False
+                    on_chunk(c_text, c_thoughts)
+
+            try:
+                response = await bridge_instance._run_streaming_or_bounded(
+                    client,
+                    stream_factory=s_factory,
+                    coro_factory=c_factory,
+                    ttft_sec=use_ttft,
+                    total_sec=TOTAL_TURN_TIMEOUT_SEC,
+                    stream_chunk_cb=_guarded_on_chunk,
+                )
+                if (
+                    is_specific
+                    and effective_model == bridge_model
+                    and _is_upstream_canned_refusal(response)
+                ):
+                    raise _UpstreamRefusalError(
+                        f"Model {effective_model} returned upstream canned refusal"
+                    )
+                if not buf_state["unlocked"] and buf_state["has_buffered"]:
+                    buf_state["unlocked"] = True
+                    on_chunk(str(buf_state["text"] or ""), buf_state["thoughts"])
+                if is_specific and effective_model == bridge_model:
+                    bridge_instance.record_model_success(bridge_model)
+                break
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if isinstance(exc, (AuthError, TemporarilyBlockedError)):
+                    raise
+                if _has_emitted():
+                    # Partial deltas already streamed to SSE client and salvage failed -> abort cleanly without splicing
+                    raise
+                if is_transient_network_error(exc) and transient_attempts < OPENAI_TRANSIENT_MAX_RETRIES:
+                    transient_attempts += 1
+                    need_recycle = True
+                    if s_factory is not None:
+                        force_nonstream = True
+                    continue
+                if _is_specific_model(effective_model) and (
+                    isinstance(exc, (TimeoutError, GeminiTimeoutError, _UpstreamRefusalError, ModelInvalidError))
+                    or is_transient_network_error(exc)
+                ):
+                    reason = (
+                        "upstream_refusal"
+                        if isinstance(exc, _UpstreamRefusalError)
+                        else (
+                            "ttft_timeout"
+                            if isinstance(exc, (TimeoutError, GeminiTimeoutError))
+                            else "stream_dropped" if is_transient_network_error(exc) else type(exc).__name__.lower()
+                        )
+                    )
+                    bridge_instance.mark_model_degraded(effective_model, reason=reason)
+                    effective_model = "auto"
+                    transient_attempts = 0
+                    force_nonstream = False
+                    need_recycle = True
+                    continue
+                raise
 
         return {
-            "text": str(getattr(response, "text", None) or ""),
+            "text": _clean_model_response_text(getattr(response, "text", None) or ""),
             "thoughts": getattr(response, "thoughts", None),
             "model": effective_model,
         }
@@ -421,6 +500,7 @@ class OpenAIBridgeServer:
         auth_token: Optional[str] = None,
         strict: bool = False,
         stream_runner: Optional[StreamRunner] = None,
+        sse_keepalive_sec: Optional[float] = None,
     ) -> None:
         self.host = host
         self.port = int(port)
@@ -431,6 +511,8 @@ class OpenAIBridgeServer:
             else auth_token.strip()
         )
         self.strict = strict
+        raw_ka = DEFAULT_SSE_KEEPALIVE_SEC if sse_keepalive_sec is None else float(sse_keepalive_sec)
+        self.sse_keepalive_sec: float = max(0.01, raw_ka) if raw_ka > 0 else 0.0
         self.running = False
         self._server: Optional[asyncio.AbstractServer] = None
         if stream_runner is not None:
@@ -735,23 +817,54 @@ class OpenAIBridgeServer:
             return
 
         # Streaming SSE mode
-        await self._send_sse_headers(writer)
+        try:
+            await self._send_sse_headers(writer)
+        except (ConnectionResetError, BrokenPipeError, OSError):
+            return
+
         queue: asyncio.Queue[Optional[Tuple[str, Optional[str]]]] = asyncio.Queue()
+        emitted_text_len = 0
+        emitted_thought_len = 0
+        emitted_text_prefix = ""
+        queued_state = {"has_emitted": False}
+        last_full_text = ""
+        sent_role = False
 
         def _on_chunk(c_text: str, c_thoughts: Optional[str]) -> None:
+            if c_thoughts and str(c_thoughts):
+                queued_state["has_emitted"] = True
+            if c_text:
+                prose_preview, _ = _take_safe_stream_slice(str(c_text), 0)
+                if prose_preview:
+                    queued_state["has_emitted"] = True
             queue.put_nowait((c_text, c_thoughts))
+
+        _on_chunk.has_emitted = lambda: bool(  # type: ignore[attr-defined]
+            queued_state["has_emitted"] or emitted_text_len > 0 or emitted_thought_len > 0
+        )
 
         runner_task = asyncio.create_task(self._runner(prompt, bridge_model, extended_thinking, _on_chunk))
         runner_task.add_done_callback(lambda _t: queue.put_nowait(None))
 
-        emitted_text_len = 0
-        emitted_thought_len = 0
-        last_full_text = ""
-        sent_role = False
-
         try:
             while True:
-                item = await queue.get()
+                if self.sse_keepalive_sec > 0:
+                    try:
+                        item = await asyncio.wait_for(queue.get(), timeout=self.sse_keepalive_sec)
+                    except asyncio.TimeoutError:
+                        if runner_task.done():
+                            if queue.empty():
+                                break
+                            continue
+                        try:
+                            writer.write(b": keep-alive\n\n")
+                            await writer.drain()
+                        except (ConnectionResetError, BrokenPipeError, OSError):
+                            return
+                        continue
+                else:
+                    item = await queue.get()
+
                 if item is None:
                     break
                 cur_text, cur_thoughts = item
@@ -778,22 +891,26 @@ class OpenAIBridgeServer:
                         )
 
                 if cur_text:
-                    prose_slice, emitted_text_len = _take_safe_stream_slice(cur_text, emitted_text_len)
-                    if prose_slice:
-                        delta_obj = {"content": prose_slice}
-                        if not sent_role:
-                            delta_obj["role"] = "assistant"
-                            sent_role = True
-                        await self._write_sse_json(
-                            writer,
-                            {
-                                "id": completion_id,
-                                "object": "chat.completion.chunk",
-                                "created": created,
-                                "model": model_id,
-                                "choices": [{"index": 0, "delta": delta_obj, "finish_reason": None}],
-                            },
-                        )
+                    if emitted_text_len > 0 and not cur_text.startswith(emitted_text_prefix):
+                        pass
+                    else:
+                        prose_slice, emitted_text_len = _take_safe_stream_slice(cur_text, emitted_text_len)
+                        if prose_slice:
+                            emitted_text_prefix = cur_text[:emitted_text_len]
+                            delta_obj = {"content": prose_slice}
+                            if not sent_role:
+                                delta_obj["role"] = "assistant"
+                                sent_role = True
+                            await self._write_sse_json(
+                                writer,
+                                {
+                                    "id": completion_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": model_id,
+                                    "choices": [{"index": 0, "delta": delta_obj, "finish_reason": None}],
+                                },
+                            )
 
             try:
                 result = await runner_task
@@ -810,6 +927,10 @@ class OpenAIBridgeServer:
             final_text = str(result.get("text") or last_full_text or "")
             final_thoughts = str(result.get("thoughts") or "")
             if len(final_thoughts) > emitted_thought_len:
+                delta_th: Dict[str, Any] = {"reasoning_content": final_thoughts[emitted_thought_len:]}
+                if not sent_role:
+                    delta_th["role"] = "assistant"
+                    sent_role = True
                 await self._write_sse_json(
                     writer,
                     {
@@ -820,16 +941,23 @@ class OpenAIBridgeServer:
                         "choices": [
                             {
                                 "index": 0,
-                                "delta": {"reasoning_content": final_thoughts[emitted_thought_len:]},
+                                "delta": delta_th,
                                 "finish_reason": None,
                             }
                         ],
                     },
                 )
 
-            remainder = final_text[emitted_text_len:]
+            if emitted_text_len > 0 and not final_text.startswith(emitted_text_prefix):
+                remainder = ""
+            else:
+                remainder = final_text[emitted_text_len:]
             clean_rem, tool_calls = extract_tool_calls(remainder)
             if clean_rem:
+                delta_rem: Dict[str, Any] = {"content": clean_rem}
+                if not sent_role:
+                    delta_rem["role"] = "assistant"
+                    sent_role = True
                 await self._write_sse_json(
                     writer,
                     {
@@ -837,7 +965,7 @@ class OpenAIBridgeServer:
                         "object": "chat.completion.chunk",
                         "created": created,
                         "model": model_id,
-                        "choices": [{"index": 0, "delta": {"content": clean_rem}, "finish_reason": None}],
+                        "choices": [{"index": 0, "delta": delta_rem, "finish_reason": None}],
                     },
                 )
 
@@ -851,6 +979,10 @@ class OpenAIBridgeServer:
                     }
                     for idx, tc in enumerate(tool_calls)
                 ]
+                delta_tc: Dict[str, Any] = {"tool_calls": streamed_calls}
+                if not sent_role:
+                    delta_tc["role"] = "assistant"
+                    sent_role = True
                 await self._write_sse_json(
                     writer,
                     {
@@ -858,13 +990,17 @@ class OpenAIBridgeServer:
                         "object": "chat.completion.chunk",
                         "created": created,
                         "model": model_id,
-                        "choices": [{"index": 0, "delta": {"tool_calls": streamed_calls}, "finish_reason": None}],
+                        "choices": [{"index": 0, "delta": delta_tc, "finish_reason": None}],
                     },
                 )
                 finish_reason = "tool_calls"
             else:
                 finish_reason = "stop"
 
+            final_delta: Dict[str, Any] = {}
+            if not sent_role:
+                final_delta["role"] = "assistant"
+                sent_role = True
             await self._write_sse_json(
                 writer,
                 {
@@ -872,11 +1008,13 @@ class OpenAIBridgeServer:
                     "object": "chat.completion.chunk",
                     "created": created,
                     "model": model_id,
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+                    "choices": [{"index": 0, "delta": final_delta, "finish_reason": finish_reason}],
                 },
             )
             writer.write(b"data: [DONE]\n\n")
             await writer.drain()
+        except (ConnectionResetError, BrokenPipeError, OSError):
+            return
         finally:
             if not runner_task.done():
                 runner_task.cancel()

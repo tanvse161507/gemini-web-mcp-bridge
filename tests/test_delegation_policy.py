@@ -282,6 +282,107 @@ class TestDelegationPolicyUnit(unittest.TestCase):
         self.assertLessEqual(len(payload["pill_preview"]["text"]), 1200)
         self.assertEqual(payload["signature"], 'gemini-helium|medium|high|{"/plan": "hybrid"}')
 
+    def test_build_pill_directive_with_risk_context_and_truncation_safety(self) -> None:
+        base_prefs = {
+            "selected_model": "gemini-neon",
+            "thinking_level": "high",
+            "pill_permission": "high",
+            "command_overrides": {"/plan": "hybrid"},
+        }
+        base_dir = dp.build_pill_directive("gemini-neon", "high", "high", {"/plan": "hybrid"})
+        base_mat = dp.get_delegation_matrix_payload(base_prefs)
+
+        # risk_context={"overall_level": "ok"} -> byte-for-byte identical to baseline
+        ok_ctx = {
+            "overall_level": "ok",
+            "should_confirm": False,
+            "pill_risk_summary": "",
+            "snooze_key": "direct_chat|gemini-neon|cp0|ok|none",
+        }
+        self.assertEqual(
+            dp.build_pill_directive("gemini-neon", "high", "high", {"/plan": "hybrid"}, risk_context=ok_ctx),
+            base_dir,
+        )
+        self.assertEqual(
+            dp.get_delegation_matrix_payload(base_prefs, risk_context=ok_ctx),
+            base_mat,
+        )
+
+        # Full RoutingAdvisory with warn/critical -> appends Preflight clause within 1200 chars
+        for tier in dp.VALID_PILL_PERMISSIONS:
+            advisory = {
+                "overall_level": "critical",
+                "should_confirm": True,
+                "pill_risk_summary": "Neon lỗi upstream; Ngữ cảnh AGY 86%",
+                "snooze_key": "direct_chat|gemini-neon|cp0|warn|context_near_limit,model_degraded",
+            }
+            res = dp.build_pill_directive("gemini-neon", "high", tier, {"/plan": "hybrid"}, risk_context=advisory)
+            txt = res["text"]
+            self.assertLessEqual(len(txt), dp.MAX_PILL_DIRECTIVE_CHARS)
+            self.assertIn("Preflight: Neon lỗi upstream; Ngữ cảnh AGY 86%.", txt)
+            for expected in (
+                'model="panel"',
+                "/kg4",
+                'model="gemini-4"',
+                "extended_thinking=True",
+                "chỉ-đọc",
+                "/browser",
+                "/schedule",
+                "/compact",
+                "/teamwork",
+                "Phân bổ slash:",
+            ):
+                self.assertIn(expected, txt)
+
+        # Compact risk_context {degraded_models, host_model, context_health, client_health}
+        compact_warn = {
+            "degraded_models": ["gemini-neon"],
+            "host_model": "gemini-neon",
+            "context_health": {"usage_pct": 85.0, "near_limit": True, "level": "warn", "checkpoint_count": 1},
+            "client_health": {"needs_recycle": False, "cookie_rotation_risk": False},
+        }
+        mat_warn = dp.get_delegation_matrix_payload(base_prefs, risk_context=compact_warn)
+        self.assertIn("Preflight:", mat_warn["pill_preview"]["text"])
+        self.assertLessEqual(len(mat_warn["pill_preview"]["text"]), 1200)
+        self.assertTrue(mat_warn.get("risk_key"))
+
+        compact_ok = {
+            "degraded_models": [],
+            "host_model": "gemini-helium",
+            "context_health": {"usage_pct": 20.0, "near_limit": False, "level": "ok", "checkpoint_count": 0},
+            "client_health": {"needs_recycle": False, "cookie_rotation_risk": False},
+        }
+        self.assertEqual(
+            dp.get_delegation_matrix_payload(
+                {**base_prefs, "selected_model": "gemini-helium"},
+                risk_context=compact_ok,
+            ),
+            dp.get_delegation_matrix_payload({**base_prefs, "selected_model": "gemini-helium"}),
+        )
+
+        # Overlong summary truncates ONLY the Preflight clause, keeping core clauses intact
+        huge_advisory = {
+            "overall_level": "critical",
+            "pill_risk_summary": "Cảnh báo cực dài " + ("x" * 1000),
+            "snooze_key": "direct_chat|gemini-neon|cp0|critical|model_degraded",
+        }
+        bounded = dp.build_pill_directive("gemini-neon", "high", "high", {"/plan": "hybrid"}, risk_context=huge_advisory)
+        self.assertLessEqual(len(bounded["text"]), 1200)
+        self.assertIn("Preflight:", bounded["text"])
+        for expected in (
+            'model="panel"',
+            "/kg4",
+            'model="gemini-4"',
+            "extended_thinking=True",
+            "chỉ-đọc",
+            "/browser",
+            "/schedule",
+            "/compact",
+            "/teamwork",
+            "Phân bổ slash:",
+        ):
+            self.assertIn(expected, bounded["text"])
+
 
 class TestClientPanelPrefsDelegation(unittest.TestCase):
     def setUp(self) -> None:

@@ -184,6 +184,10 @@ const _SLASH_SPEC_BY_CMD = Object.fromEntries(
   SLASH_COMMAND_SPECS_LOCAL.map((s) => [s.command, s])
 );
 
+const PREFLIGHT_ACTION_GUIDANCE =
+  "Nếu tác vụ nặng/dễ đứt stream, báo ngắn và hỏi người dùng đồng ý " +
+  "chuyển model/phiên gọn hoặc chia nhỏ bước trước khi suy luận.";
+
 const CALLOUT_META = {
   NOTE: { cls: "callout-note", label: "Note", icon: ICON_INFO },
   TIP: { cls: "callout-tip", label: "Tip", icon: ICON_TIP },
@@ -215,11 +219,18 @@ const state = {
   },
   delegationMatrix: null,
   lastPillSignature: "",
+  lastPillRiskKey: "",
   slashMatrixExpanded: false,
   savePrefsSeq: 0,
   contextHealth: null,
+  clientHealth: null,
+  routingAdvisory: null,
+  advisorModal: null,
+  snoozedAdvisorKeys: new Set(),
   snoozedCheckpointCount: -1,
   compactModal: null,
+  pendingUserTs: 0,
+  preSendCount: 0,
   pinnedConversationId: "",
   pinSource: "",
   handoverFromCid: "",
@@ -570,6 +581,12 @@ function applyPayload(payload, { fromPinnedFetch = false, accountOnly = false } 
   if (Array.isArray(payload.degraded_models)) {
     state.degradedModels = payload.degraded_models;
   }
+  if (payload.client_health && typeof payload.client_health === "object") {
+    state.clientHealth = payload.client_health;
+  }
+  if (payload.routing_advisory && typeof payload.routing_advisory === "object") {
+    state.routingAdvisory = payload.routing_advisory;
+  }
   if (payload.updated_at) {
     state.lastUpdated = payload.updated_at;
   } else if (payload.status === "connected") {
@@ -582,6 +599,7 @@ function applyPayload(payload, { fromPinnedFetch = false, accountOnly = false } 
     render();
     if (!state.prefs.attach_pill) {
       state.lastPillSignature = "";
+      state.lastPillRiskKey = "";
       if (hadPill && state.hostCaps?.updateModelContext) {
         syncComposerPill(false);
       }
@@ -715,6 +733,12 @@ function applyPayload(payload, { fromPinnedFetch = false, accountOnly = false } 
   } else if (payload.active_conversation === null) {
     state.contextHealth = null;
   }
+  if (payload.client_health && typeof payload.client_health === "object") {
+    state.clientHealth = payload.client_health;
+  }
+  if (payload.routing_advisory && typeof payload.routing_advisory === "object") {
+    state.routingAdvisory = payload.routing_advisory;
+  }
 
   const hasWeekly = typeof state.usageSummary?.weekly?.left_pct === "number";
   if (hasWeekly) {
@@ -727,6 +751,7 @@ function applyPayload(payload, { fromPinnedFetch = false, accountOnly = false } 
 
   if (!state.prefs.attach_pill) {
     state.lastPillSignature = "";
+    state.lastPillRiskKey = "";
     if (hadPill && state.hostCaps?.updateModelContext) {
       syncComposerPill(false);
     }
@@ -816,13 +841,84 @@ function computePillSignatureLocal(prefs = state.prefs) {
   return `${selModel}|${thinking}|${normPerm}|${pySortJsonStringify(cleanOverrides)}`;
 }
 
-function compactModelLabel(value, maxLen = 48) {
-  const text = String(value || "").trim().replace(/\s+/g, " ") || "auto";
-  if (text.length <= maxLen) return text;
-  return text.slice(0, Math.max(1, maxLen - 1)).trimEnd() + "…";
+function cpLen(s) {
+  return Array.from(String(s ?? "")).length;
 }
 
-function buildPillDirectiveLocal(prefs = state.prefs) {
+function cpSlice(s, start = 0, end = undefined) {
+  return Array.from(String(s ?? "")).slice(start, end).join("");
+}
+
+function compactModelLabel(value, maxLen = 48) {
+  const text = String(value || "").trim().replace(/\s+/g, " ") || "auto";
+  if (cpLen(text) <= maxLen) return text;
+  return cpSlice(text, 0, Math.max(1, maxLen - 1)).trimEnd() + "…";
+}
+
+function resolvePillRiskWarningLocal(riskContext, selectedModel, thinkingLevel) {
+  if (!riskContext || typeof riskContext !== "object" || Array.isArray(riskContext)) {
+    return { summary: "", riskKey: "", level: "ok" };
+  }
+  if (Object.keys(riskContext).length === 0) {
+    return { summary: "", riskKey: "", level: "ok" };
+  }
+  if ("overall_level" in riskContext) {
+    const lvl = String(riskContext.overall_level || "ok").trim().toLowerCase();
+    if (lvl !== "warn" && lvl !== "critical") {
+      return { summary: "", riskKey: "", level: "ok" };
+    }
+    let summary = String(riskContext.pill_risk_summary || "").trim().replace(/\s+/g, " ");
+    if (!summary) {
+      const parts = [];
+      for (const r of riskContext.risks || []) {
+        if (r && typeof r === "object" && (r.severity === "high" || r.severity === "medium")) {
+          const piece = String(r.title || r.code || "").trim();
+          if (piece) parts.push(piece);
+        }
+      }
+      summary = parts.join("; ");
+    }
+    if (!summary) {
+      summary = String(riskContext.primary_reason || "").trim().replace(/\s+/g, " ");
+    }
+    if (!summary) summary = "Cảnh báo rủi ro phiên/model";
+    const riskKey = String(riskContext.snooze_key || `${lvl}|${summary}`);
+    return { summary, riskKey, level: lvl };
+  }
+
+  if (typeof evaluateRoutingRiskLocal !== "function") {
+    return { summary: "", riskKey: "", level: "ok" };
+  }
+  let hm = null;
+  if (riskContext.host_mode && typeof riskContext.host_mode === "object") {
+    hm = riskContext.host_mode;
+  } else if (riskContext.host_model && typeof riskContext.host_model === "object") {
+    hm = riskContext.host_model;
+  } else if (typeof riskContext.host_model === "string" && riskContext.host_model.trim()) {
+    const hmStr = riskContext.host_model.trim();
+    hm = { panel_model: hmStr, mapped: true, label: hmStr };
+  }
+  const advisory = evaluateRoutingRiskLocal({
+    action: String(riskContext.action || "direct_chat"),
+    selected_model: selectedModel,
+    thinking_level: thinkingLevel,
+    host_mode: hm,
+    context_health: riskContext.context_health && typeof riskContext.context_health === "object" ? riskContext.context_health : null,
+    client_health: riskContext.client_health && typeof riskContext.client_health === "object" ? riskContext.client_health : null,
+    degraded_models: Array.isArray(riskContext.degraded_models) ? riskContext.degraded_models : null,
+    circuit_breakers: riskContext.circuit_breakers && typeof riskContext.circuit_breakers === "object" ? riskContext.circuit_breakers : null,
+    sync_transcript: riskContext.sync_transcript !== undefined ? Boolean(riskContext.sync_transcript) : true,
+    panel_turn_count: parseInt(riskContext.panel_turn_count || 0, 10) || 0,
+  });
+  if (advisory.overall_level !== "warn" && advisory.overall_level !== "critical") {
+    return { summary: "", riskKey: "", level: "ok" };
+  }
+  const summary = String(advisory.pill_risk_summary || advisory.primary_reason || "").trim();
+  const riskKey = String(advisory.snooze_key || `${advisory.overall_level}|${summary}`);
+  return { summary, riskKey, level: advisory.overall_level };
+}
+
+function buildPillDirectiveLocal(prefs = state.prefs, riskContext = null) {
   const src = prefs && typeof prefs === "object" ? prefs : {};
   const rawModel = String(src.selected_model || "auto").trim() || "auto";
   const selKey = rawModel.toLowerCase();
@@ -891,8 +987,33 @@ function buildPillDirectiveLocal(prefs = state.prefs) {
   }
 
   let text = `${coreRule}\n${cfgNote} ${kg4Note}\n${boundaryNote}\nPhân bổ slash: ${summaryLine}`;
-  if (text.length > MAX_PILL_DIRECTIVE_CHARS) {
-    text = text.slice(0, MAX_PILL_DIRECTIVE_CHARS - 1).trimEnd() + "…";
+  if (cpLen(text) > MAX_PILL_DIRECTIVE_CHARS) {
+    text = cpSlice(text, 0, MAX_PILL_DIRECTIVE_CHARS - 1).trimEnd() + "…";
+  }
+
+  const { summary: riskSummary, level: riskLevel } = resolvePillRiskWarningLocal(
+    riskContext,
+    selKey,
+    thinkObj.id
+  );
+  if ((riskLevel === "warn" || riskLevel === "critical") && riskSummary) {
+    const summaryClean = riskSummary.replace(/\s+/g, " ").trim().replace(/[.\s]+$/, "");
+    const remaining = MAX_PILL_DIRECTIVE_CHARS - cpLen(text) - 1;
+    if (remaining > cpLen("Preflight: …")) {
+      const prefix = "Preflight: ";
+      const mid = `. ${PREFLIGHT_ACTION_GUIDANCE}`;
+      let preflightLine = `${prefix}${summaryClean}${mid}`;
+      if (cpLen(preflightLine) > remaining) {
+        const availSummary = remaining - cpLen(prefix) - cpLen(mid);
+        if (availSummary >= 12) {
+          const shortSum = cpSlice(summaryClean, 0, availSummary - 1).trimEnd() + "…";
+          preflightLine = `${prefix}${shortSum}${mid}`;
+        } else {
+          preflightLine = cpSlice(preflightLine, 0, remaining - 1).trimEnd() + "…";
+        }
+      }
+      text = `${text}\n${preflightLine}`;
+    }
   }
 
   return {
@@ -903,12 +1024,64 @@ function buildPillDirectiveLocal(prefs = state.prefs) {
   };
 }
 
+function getActivePillRiskContext() {
+  const selModelNorm = String(state?.prefs?.selected_model || "auto").trim().toLowerCase();
+  const hasDynamicSignals =
+    (Array.isArray(state?.degradedModels) && state.degradedModels.length > 0) ||
+    selModelNorm === "gemini-neon" ||
+    selModelNorm === "gemini-carbon" ||
+    Boolean(state?.clientHealth?.needs_recycle || state?.clientHealth?.cookie_rotation_risk) ||
+    Boolean(state?.contextHealth?.near_limit || (state?.contextHealth?.level && state?.contextHealth.level !== "ok")) ||
+    Boolean(state?.hostMode);
+  if (hasDynamicSignals) {
+    const panelTurns = Array.isArray(state?.messages)
+      ? state.messages.filter((m) => m?.role === "user").length
+      : 0;
+    return evaluateRoutingRiskLocal({
+      action: "direct_chat",
+      selected_model: state?.prefs?.selected_model || "auto",
+      thinking_level: state?.prefs?.thinking_level || "high",
+      host_mode: state?.hostMode || null,
+      context_health: state?.contextHealth || null,
+      client_health: state?.clientHealth || null,
+      degraded_models: state?.degradedModels || [],
+      sync_transcript: Boolean(state?.syncTranscript),
+      panel_turn_count: panelTurns,
+      prefs: state?.prefs || {},
+    });
+  }
+  if (state?.routingAdvisory && typeof state.routingAdvisory === "object") {
+    return state.routingAdvisory;
+  }
+  return null;
+}
+
 function buildPillText() {
   const sig = computePillSignatureLocal(state.prefs);
-  if (state.delegationMatrix?.pill_preview && state.delegationMatrix.signature === sig) {
+  const riskContext = getActivePillRiskContext();
+  const selModel = String(state.prefs?.selected_model || "auto").trim().toLowerCase() || "auto";
+  const thinkLevel = String(state.prefs?.thinking_level || "high").trim().toLowerCase() || "high";
+  const { riskKey, level } = resolvePillRiskWarningLocal(riskContext, selModel, thinkLevel);
+  const matrixRiskKey = String(state.delegationMatrix?.risk_key || "");
+  const isRiskActive = level === "warn" || level === "critical";
+  if (
+    state.delegationMatrix?.pill_preview &&
+    state.delegationMatrix.signature === sig &&
+    !isRiskActive &&
+    !matrixRiskKey
+  ) {
     return state.delegationMatrix.pill_preview;
   }
-  return buildPillDirectiveLocal(state.prefs);
+  if (
+    state.delegationMatrix?.pill_preview &&
+    state.delegationMatrix.signature === sig &&
+    isRiskActive &&
+    riskKey &&
+    matrixRiskKey === riskKey
+  ) {
+    return state.delegationMatrix.pill_preview;
+  }
+  return buildPillDirectiveLocal(state.prefs, riskContext);
 }
 
 async function syncComposerPill(enable, { force = false } = {}) {
@@ -916,7 +1089,11 @@ async function syncComposerPill(enable, { force = false } = {}) {
   try {
     if (enable) {
       const sig = computePillSignatureLocal(state.prefs);
-      if (!force && state.lastPillSignature === sig) return;
+      const riskContext = getActivePillRiskContext();
+      const selModel = String(state.prefs?.selected_model || "auto").trim().toLowerCase() || "auto";
+      const thinkLevel = String(state.prefs?.thinking_level || "high").trim().toLowerCase() || "high";
+      const { riskKey } = resolvePillRiskWarningLocal(riskContext, selModel, thinkLevel);
+      if (!force && state.lastPillSignature === sig && state.lastPillRiskKey === riskKey) return;
       const { label, description, text } = buildPillText();
       await app.updateModelContext({
         content: [
@@ -933,8 +1110,10 @@ async function syncComposerPill(enable, { force = false } = {}) {
         ],
       });
       state.lastPillSignature = sig;
+      state.lastPillRiskKey = riskKey;
     } else {
       state.lastPillSignature = "";
+      state.lastPillRiskKey = "";
       await app.updateModelContext({ content: [] });
     }
   } catch (err) {
@@ -944,6 +1123,528 @@ async function syncComposerPill(enable, { force = false } = {}) {
 
 function callTool(name, args, timeoutMs = 30000) {
   return app.callServerTool({ name, arguments: args }, { timeout: timeoutMs });
+}
+
+const POLL_MAX_TRANSIENT_ERRS = 24;
+
+const ADVISOR_AUTO_MODEL_ALIASES = new Set([
+  "",
+  "auto",
+  "default",
+  "gemini",
+  "gemini-web",
+  "current",
+  "gemini-4",
+  "gemini 4",
+  "gemini4",
+  "argon",
+  "gemini-argon",
+  "4-argon",
+  "4 argon",
+]);
+
+const ADVISOR_MODEL_SHORT_LABELS = {
+  auto: "Tự động",
+  "gemini-helium": "Helium",
+  "gemini-neon": "Neon",
+  "gemini-carbon": "Carbon",
+};
+
+const ADVISOR_ERROR_REASON_LABELS = {
+  upstream_refusal: "vừa trả về từ chối rập khuôn (upstream_refusal)",
+  ttft_timeout: "vừa bị timeout chờ phản hồi đầu (ttft_timeout)",
+  stream_dropped: "vừa bị đứt đường truyền stream (stream_dropped)",
+  timeout: "vừa bị timeout upstream",
+};
+
+const HEAVY_PROMPT_INDICATOR_RE =
+  /(?:\b(?:audit|entire\s+repo|all\s+files|codebase|multi[- ]?file|full\s+review|scan\s+all)\b|toàn\s+bộ\s+repo|toàn\s+bộ\s+mã\s+nguồn|tất\s+cả\s+file|nhiều\s+file|kiểm\s+tra\s+toàn|rà\s+soát\s+toàn|kiến\s+trúc\s+toàn)/i;
+
+const REASONING_PROMPT_INDICATOR_RE =
+  /(?:\b(?:architect|architecture|refactor|debug|root\s+cause|design|review|audit|plan|analy[sz]e|investigate)\b|kiến\s+trúc|phân\s+tích|tìm\s+nguyên\s+nhân|thiết\s+kế|gỡ\s+lỗi|kế\s+hoạch|suy\s+luận|phản\s+biện)/i;
+
+function normalizeAdvisorModel(modelName) {
+  const low = String(modelName || "").trim().toLowerCase();
+  if (ADVISOR_AUTO_MODEL_ALIASES.has(low)) return "auto";
+  if (low === "neon") return "gemini-neon";
+  if (low === "helium") return "gemini-helium";
+  if (low === "carbon") return "gemini-carbon";
+  return low;
+}
+
+function advisorModelDisplayName(normModel) {
+  return ADVISOR_MODEL_SHORT_LABELS[normModel] || normModel || "Tự động";
+}
+
+function describeCbErrorLocal(lastError, remainingSec) {
+  const errKey = String(lastError || "").trim().toLowerCase();
+  let reasonDesc = ADVISOR_ERROR_REASON_LABELS[errKey];
+  if (!reasonDesc) {
+    reasonDesc = lastError ? `vừa gặp lỗi (${lastError})` : "đang gặp sự cố upstream";
+  }
+  if (remainingSec > 0) {
+    return `${reasonDesc}, còn ~${Math.round(remainingSec)}s hồi phục`;
+  }
+  return reasonDesc;
+}
+
+function collectAttachmentStatsLocal(attachments, promptText) {
+  const atts = Array.isArray(attachments) ? attachments : [];
+  const attCount = atts.length;
+  let attBytes = 0;
+  let attChars = 0;
+  for (const item of atts) {
+    if (!item || typeof item !== "object") continue;
+    const rawBytes = item.bytes ?? item.size_bytes ?? item.size;
+    if (rawBytes != null) {
+      const n = parseInt(rawBytes, 10);
+      if (Number.isFinite(n) && n > 0) attBytes += n;
+    }
+    const rawChars = item.chars ?? item.char_count;
+    if (rawChars != null) {
+      const c = parseInt(rawChars, 10);
+      if (Number.isFinite(c) && c > 0) attChars += c;
+    } else {
+      const inlineTxt = item.content ?? item.text;
+      if (typeof inlineTxt === "string") attChars += cpLen(inlineTxt);
+    }
+  }
+  const promptStr = String(promptText || "");
+  const promptChars = cpLen(promptStr);
+  const totalChars = promptChars + attChars;
+  return {
+    attachment_count: attCount,
+    attachment_bytes: attBytes,
+    attachment_chars: attChars,
+    prompt_chars: promptChars,
+    total_chars: totalChars,
+    heavy_indicator: HEAVY_PROMPT_INDICATOR_RE.test(promptStr),
+    reasoning_indicator: REASONING_PROMPT_INDICATOR_RE.test(promptStr),
+  };
+}
+
+function evaluateRoutingRiskLocal({
+  action = "direct_chat",
+  selected_model = "auto",
+  thinking_level = "high",
+  prompt_text = "",
+  attachments = null,
+  host_mode = null,
+  context_health = null,
+  client_health = null,
+  degraded_models = null,
+  circuit_breakers = null,
+  sync_transcript = true,
+  panel_turn_count = 0,
+  prefs = null,
+} = {}) {
+  const prefsDict = prefs && typeof prefs === "object" ? prefs : {};
+  const validActions = new Set(["direct_chat", "send_agent", "forward_agent", "mcp_ask", "mcp_chat"]);
+  let normAction = String(action || "direct_chat").trim().toLowerCase();
+  if (!validActions.has(normAction)) normAction = "direct_chat";
+
+  let rawModel = String(selected_model || "").trim();
+  if (!rawModel && prefsDict.selected_model) rawModel = String(prefsDict.selected_model).trim();
+  const normModel = normalizeAdvisorModel(rawModel || "auto");
+
+  let rawThinking = String(thinking_level || "").trim().toLowerCase();
+  if (!rawThinking && prefsDict.thinking_level) {
+    rawThinking = String(prefsDict.thinking_level).trim().toLowerCase();
+  }
+  const normThinking = ["low", "medium", "high"].includes(rawThinking) ? rawThinking : "high";
+
+  let pillPerm = String(prefsDict.pill_permission || "medium").trim().toLowerCase();
+  if (!["low", "medium", "high"].includes(pillPerm)) pillPerm = "medium";
+
+  const chClient = client_health && typeof client_health === "object" ? client_health : {};
+  const rawDegraded = degraded_models != null ? degraded_models : chClient.degraded_models;
+  const rawCbs = circuit_breakers != null ? circuit_breakers : chClient.circuit_breakers;
+
+  const cbByModel = {};
+  if (rawCbs && typeof rawCbs === "object") {
+    for (const [k, v] of Object.entries(rawCbs)) {
+      const mk = normalizeAdvisorModel(k);
+      if (mk && v && typeof v === "object") cbByModel[mk] = { ...v };
+    }
+  }
+
+  const degradedSet = new Set();
+  if (Array.isArray(rawDegraded)) {
+    for (const m of rawDegraded) {
+      const nm = normalizeAdvisorModel(m);
+      if (nm && nm !== "auto") degradedSet.add(nm);
+    }
+  }
+  for (const [mk, entry] of Object.entries(cbByModel)) {
+    const st = String(entry.state || "").trim().toLowerCase();
+    if (mk !== "auto" && (st === "open" || st === "half_open")) degradedSet.add(mk);
+  }
+
+  const risks = [];
+  const summaryParts = [];
+
+  // 1. model_degraded
+  const modelCb = cbByModel[normModel] || {};
+  const modelCbState = String(modelCb.state || "closed").trim().toLowerCase();
+  const isLockedModel = normModel === "gemini-carbon";
+  const isModelDegraded =
+    isLockedModel ||
+    (normModel !== "auto" && degradedSet.has(normModel)) ||
+    (normModel !== "auto" && (modelCbState === "open" || modelCbState === "half_open"));
+  if (isModelDegraded) {
+    const mLabel = advisorModelDisplayName(normModel);
+    const lastErr = String(modelCb.last_error || "");
+    const remRaw = Number(modelCb.remaining_sec || 0);
+    const remSec = Number.isFinite(remRaw) ? Math.max(0, remRaw) : 0;
+    let title = "";
+    let reason = "";
+    if (isLockedModel) {
+      title = "Model Carbon đang bị khóa";
+      reason = "gemini-carbon hiện bị khóa trên cầu nối Gemini Web; nên chuyển sang Tự động hoặc Helium.";
+      summaryParts.push("Carbon bị khóa");
+    } else {
+      title = `Model ${mLabel} đang gặp sự cố upstream`;
+      reason = `${normModel} ${describeCbErrorLocal(lastErr, remSec)}.`;
+      summaryParts.push(`${mLabel} lỗi upstream`);
+    }
+    risks.push({
+      code: "model_degraded",
+      severity: "high",
+      title,
+      reason,
+      meta: { model: normModel, cb_state: modelCbState, last_error: lastErr, remaining_sec: Math.round(remSec * 10) / 10, locked: isLockedModel },
+    });
+  }
+
+  // 2. host_model_degraded & 3. host_panel_mismatch
+  const hm = host_mode && typeof host_mode === "object" ? host_mode : null;
+  const hostPanelModel = hm ? normalizeAdvisorModel(hm.panel_model) : "auto";
+  const hostMapped = hm ? Boolean(hm.mapped) : false;
+  const hostRawModel = hm ? String(hm.raw_model || "") : "";
+  const hostLabel = hm ? String(hm.label || advisorModelDisplayName(hostPanelModel)) : "";
+  const mirrorMode = Boolean(
+    (hm && (hm.mirror_mode || hm.mirrorMode)) || prefsDict.mirror_mode || prefsDict.mirrorMode
+  );
+  const hostCb = cbByModel[hostPanelModel] || {};
+  const hostCbState = String(hostCb.state || "closed").trim().toLowerCase();
+  const isHostDegraded = Boolean(
+    hm &&
+      (Boolean(hm.upstream_degraded) ||
+        (hostPanelModel !== "auto" &&
+          (degradedSet.has(hostPanelModel) || hostCbState === "open" || hostCbState === "half_open")))
+  );
+  const hostDegradedSev = normAction === "send_agent" || mirrorMode ? "high" : "medium";
+  if (isHostDegraded && hm) {
+    const hLastErr = String(hostCb.last_error || "");
+    const hRemRaw = Number(hostCb.remaining_sec || 0);
+    const hRem = Number.isFinite(hRemRaw) ? Math.max(0, hRemRaw) : 0;
+    const detail = describeCbErrorLocal(hLastErr, hRem);
+    risks.push({
+      code: "host_model_degraded",
+      severity: hostDegradedSev,
+      title: `Model Host (${hostLabel}) đang gặp sự cố upstream`,
+      reason: `Antigravity Host đang dùng ${hostRawModel || hostLabel} (ánh xạ ${hostPanelModel}) nhưng ${hostPanelModel} ${detail}.`,
+      meta: { host_raw_model: hostRawModel, host_label: hostLabel, panel_model: hostPanelModel, last_error: hLastErr, remaining_sec: Math.round(hRem * 10) / 10, mirror_mode: mirrorMode },
+    });
+    summaryParts.push(`Host ${hostLabel} lỗi`);
+  }
+
+  if (hm && hostMapped && normModel !== "auto" && hostPanelModel !== normModel) {
+    const pairedDegraded = isModelDegraded || isHostDegraded;
+    const mismatchSev = pairedDegraded || Boolean(prefsDict.warn_host_panel_mismatch) ? "medium" : "info";
+    risks.push({
+      code: "host_panel_mismatch",
+      severity: mismatchSev,
+      title: "Model Panel khác với model Host Antigravity",
+      reason: `Panel đang chọn ${advisorModelDisplayName(normModel)} (${normModel}), trong khi Host Antigravity đang chạy ${hostLabel} (${hostPanelModel}).`,
+      meta: { selected_model: normModel, host_panel_model: hostPanelModel, host_label: hostLabel },
+    });
+    if (mismatchSev === "medium") summaryParts.push("Lệch model Host/Panel");
+  }
+
+  // 4. context_near_limit
+  const chCtx = context_health && typeof context_health === "object" ? context_health : null;
+  const hasValidCtx = Boolean(sync_transcript && chCtx);
+  let ctxLevel = "ok";
+  let ctxCpToken = "none";
+  let hasContextRisk = false;
+  let ctxUsagePct = 0;
+  if (hasValidCtx && chCtx) {
+    const rawLevel = String(chCtx.level || "ok").trim().toLowerCase();
+    ctxLevel = ["ok", "warn", "critical"].includes(rawLevel) ? rawLevel : "ok";
+    let cpInt = 0;
+    if (chCtx.checkpoint_count != null) {
+      const parsedCp = parseInt(chCtx.checkpoint_count, 10);
+      if (Number.isFinite(parsedCp)) {
+        cpInt = parsedCp;
+        ctxCpToken = `cp${parsedCp}`;
+      }
+    }
+    const parsedUsage = Number(chCtx.usage_pct || 0);
+    ctxUsagePct = Number.isFinite(parsedUsage) ? parsedUsage : 0;
+    const estTokens = parseInt(chCtx.estimated_tokens || 0, 10) || 0;
+    const ceilTokens = parseInt(chCtx.ceiling_tokens || 0, 10) || 0;
+    const activeSteps = parseInt(chCtx.active_steps || 0, 10) || 0;
+    const thrPct = parseInt(chCtx.threshold_pct ?? prefsDict.compact_threshold_pct ?? 75, 10) || 75;
+    const nearLimit = Boolean(chCtx.near_limit);
+
+    const ctxHigh = ctxLevel === "critical" || nearLimit;
+    const ctxMed = activeSteps >= 80 || ctxUsagePct >= Math.max(60, thrPct - 10);
+    if (ctxHigh || ctxMed) {
+      hasContextRisk = true;
+      const ctxSev = ctxHigh ? "high" : "medium";
+      if (ctxLevel === "ok") ctxLevel = "warn";
+      const pctLabel = Math.round(ctxUsagePct * 10) / 10;
+      risks.push({
+        code: "context_near_limit",
+        severity: ctxSev,
+        title: ctxHigh
+          ? `Ngữ cảnh Antigravity sắp đầy (${pctLabel}%)`
+          : `Ngữ cảnh Antigravity đang tăng cao (${pctLabel}%)`,
+        reason: `Phiên AGY đã dùng ${pctLabel}% ngữ cảnh (${estTokens.toLocaleString("en-US")}/${ceilTokens.toLocaleString("en-US")} tokens, ${activeSteps} bước active, ${cpInt} checkpoint).`,
+        meta: { usage_pct: ctxUsagePct, estimated_tokens: estTokens, ceiling_tokens: ceilTokens, active_steps: activeSteps, checkpoint_count: cpInt, threshold_pct: thrPct, level: ctxLevel, near_limit: nearLimit },
+      });
+      summaryParts.push(`Ngữ cảnh AGY ${pctLabel}%`);
+    }
+  }
+
+  // 5. heavy_payload
+  const payloadStats = collectAttachmentStatsLocal(attachments, prompt_text);
+  const isHeavyPayload = Boolean(
+    payloadStats.attachment_count >= 3 ||
+      payloadStats.total_chars >= 12000 ||
+      payloadStats.attachment_bytes >= 24000 ||
+      (payloadStats.prompt_chars >= 4000 && payloadStats.heavy_indicator)
+  );
+  if (isHeavyPayload) {
+    const reasonsHp = [];
+    if (payloadStats.attachment_count >= 3) reasonsHp.push(`${payloadStats.attachment_count} tệp đính kèm`);
+    if (payloadStats.total_chars >= 12000) reasonsHp.push(`${payloadStats.total_chars.toLocaleString("en-US")} ký tự`);
+    if (payloadStats.attachment_bytes >= 24000) reasonsHp.push(`${payloadStats.attachment_bytes.toLocaleString("en-US")} bytes đính kèm`);
+    if (payloadStats.prompt_chars >= 4000 && payloadStats.heavy_indicator) reasonsHp.push("yêu cầu phân tích/quét nhiều file");
+    risks.push({
+      code: "heavy_payload",
+      severity: "medium",
+      title: "Tải trọng prompt / đính kèm lớn",
+      reason: `Ngữ cảnh gửi đi khá nặng (${reasonsHp.join(", ")}), dễ kéo dài thời gian suy luận hoặc tăng nguy cơ đứt stream.`,
+      meta: payloadStats,
+    });
+    summaryParts.push("Payload nặng");
+  }
+
+  // 6. panel_thread_long
+  const turnCount = Math.max(0, parseInt(panel_turn_count || 0, 10) || 0);
+  const isPanelThreadLong = normAction === "direct_chat" && turnCount >= 10;
+  if (isPanelThreadLong) {
+    risks.push({
+      code: "panel_thread_long",
+      severity: "medium",
+      title: `Luồng chat Web hiện tại đã dài (${turnCount} lượt)`,
+      reason: `Đoạn chat Gemini Web hiện có ${turnCount} tin nhắn/lượt; luồng dài làm tăng độ trễ upstream và nguy cơ lệch ngữ cảnh.`,
+      meta: { panel_turn_count: turnCount },
+    });
+    summaryParts.push(`Luồng Web dài (${turnCount})`);
+  }
+
+  // 7. client_connection_risk
+  const needsRecycle = Boolean(chClient.needs_recycle);
+  const cookieRotationRisk = Boolean(chClient.cookie_rotation_risk);
+  const hasClientConnRisk = needsRecycle || cookieRotationRisk;
+  if (hasClientConnRisk) {
+    const connDetails = [];
+    if (needsRecycle) connDetails.push("kết nối HTTP/2 đã chạy lâu hoặc idle quá ngưỡng");
+    if (cookieRotationRisk) connDetails.push("cookie phiên có thể sắp cần làm mới");
+    risks.push({
+      code: "client_connection_risk",
+      severity: "medium",
+      title: "Kết nối Gemini Web cần làm mới",
+      reason: `Phát hiện ${connDetails.join(" và ")}; hệ thống sẽ tự làm mới sạch kết nối trước/cùng lượt chạy hoặc bạn có thể định tuyến lại.`,
+      meta: { needs_recycle: needsRecycle, cookie_rotation_risk: cookieRotationRisk, client_age_sec: chClient.client_age_sec, client_idle_sec: chClient.client_idle_sec, cookie_age_sec: chClient.cookie_age_sec },
+    });
+    summaryParts.push("Kết nối cần làm mới");
+  }
+
+  // 8. long_running_stream_risk
+  const highThinkingRiskFactors = [];
+  if (normThinking === "high") {
+    if (normModel === "gemini-neon") highThinkingRiskFactors.push("model Neon dễ nghẽn");
+    if (isHeavyPayload) highThinkingRiskFactors.push("payload nặng");
+    if (isPanelThreadLong) highThinkingRiskFactors.push(`luồng Web ${turnCount} lượt`);
+    if (hasClientConnRisk) highThinkingRiskFactors.push("kết nối cần recycle");
+  }
+  const heavyReasoningPrompt = Boolean(
+    isHeavyPayload ||
+      (payloadStats.prompt_chars >= 1200 && payloadStats.reasoning_indicator) ||
+      payloadStats.prompt_chars >= 6000
+  );
+  const lowPermHeavyAgent = normAction === "send_agent" && pillPerm === "low" && heavyReasoningPrompt;
+  const hasLongStreamRisk = highThinkingRiskFactors.length > 0 || lowPermHeavyAgent;
+  let longStreamSev = "medium";
+  if (hasLongStreamRisk) {
+    if (
+      highThinkingRiskFactors.length >= 2 ||
+      (normThinking === "high" &&
+        normModel === "gemini-neon" &&
+        (isModelDegraded || isHeavyPayload || isPanelThreadLong || hasClientConnRisk))
+    ) {
+      longStreamSev = "high";
+    }
+    const lrReasons = [];
+    if (highThinkingRiskFactors.length) {
+      lrReasons.push("Thinking Cao kết hợp với " + highThinkingRiskFactors.join(", "));
+    }
+    if (lowPermHeavyAgent) {
+      lrReasons.push(
+        'giao Agent khi quyền Pill đang ở mức Thấp với tác vụ suy luận nặng (nên đưa phần suy luận sang Panel Gemini Web / model="panel")'
+      );
+    }
+    risks.push({
+      code: "long_running_stream_risk",
+      severity: longStreamSev,
+      title: "Nguy cơ đứt stream hoặc suy luận kéo dài",
+      reason: lrReasons.join("; ") + ".",
+      meta: { thinking_level: normThinking, factors: highThinkingRiskFactors, low_perm_heavy_agent: lowPermHeavyAgent },
+    });
+    summaryParts.push("Nguy cơ đứt stream dài");
+  }
+
+  const hasBlockingRisk = risks.some((r) => r.severity === "high" || r.severity === "medium");
+  const bypassGate = Boolean(prefsDict.skipAdvisorGate || prefsDict.skip_advisor_gate);
+  const shouldConfirm = Boolean(hasBlockingRisk && !bypassGate);
+
+  let overallLevel = "ok";
+  if (hasBlockingRisk) {
+    if (
+      ctxLevel === "critical" ||
+      isModelDegraded ||
+      (isHostDegraded && hostDegradedSev === "high") ||
+      (hasLongStreamRisk && longStreamSev === "high")
+    ) {
+      overallLevel = "critical";
+    } else {
+      overallLevel = "warn";
+    }
+  }
+
+  const options = [];
+  let recommendedOptionId = "";
+  if (shouldConfirm) {
+    const canSwitchModel =
+      normModel !== "auto" && (isModelDegraded || normModel === "gemini-neon" || isLockedModel);
+    if (canSwitchModel) {
+      options.push({
+        id: "switch_model_and_run",
+        label: "Chuyển sang Tự động & chạy ngay",
+        description: "Đổi model sang Tự động (ổn định) rồi thực thi ngay yêu cầu.",
+        kind: "secondary",
+        target_model: "auto",
+        target_thinking: "",
+      });
+    }
+    if (hasContextRisk && hasValidCtx) {
+      options.push({
+        id: "handover_new_session_and_run",
+        label: "Sang phiên mới gọn & chạy tiếp",
+        description: "Bàn giao ngữ cảnh gọn sang phiên 0% bloat rồi chạy tiếp.",
+        kind: "secondary",
+      });
+    }
+    if (normAction === "direct_chat" && (isPanelThreadLong || (isHeavyPayload && turnCount >= 5))) {
+      options.push({
+        id: "new_panel_thread_and_run",
+        label: "Mở đoạn chat Web mới & chạy",
+        description: "Lưu đoạn hiện tại vào Lịch sử và bắt đầu luồng Web sạch.",
+        kind: "secondary",
+      });
+    }
+    if (
+      normAction === "send_agent" &&
+      (isHostDegraded || hasContextRisk || hasLongStreamRisk || isHeavyPayload)
+    ) {
+      options.push({
+        id: "route_to_gemini_web_panel",
+        label: "Chạy suy luận trên Panel Gemini Web",
+        description: "Đưa yêu cầu vào Panel Gemini Web (0 tốn token Antigravity).",
+        kind: "secondary",
+      });
+    }
+    if (
+      normAction === "direct_chat" &&
+      (isModelDegraded || isHeavyPayload || isPanelThreadLong || hasClientConnRisk || hasLongStreamRisk) &&
+      !(isHostDegraded && hostDegradedSev === "high") &&
+      ctxLevel !== "critical"
+    ) {
+      options.push({
+        id: "route_to_agent",
+        label: "Chuyển sang Giao Agent thực thi",
+        description: "Giao Antigravity Agent xử lý và sửa file/chạy lệnh.",
+        kind: "secondary",
+      });
+    }
+    options.push({
+      id: "keep_and_run",
+      label: "Giữ nguyên & chạy tiếp",
+      description: "Tiếp tục với cấu hình hiện tại (tự làm mới kết nối nếu cần).",
+      kind: "ghost",
+    });
+
+    const optIds = new Set(options.map((o) => o.id));
+    if (isModelDegraded && optIds.has("switch_model_and_run")) {
+      recommendedOptionId = "switch_model_and_run";
+    } else if (hasContextRisk && optIds.has("handover_new_session_and_run")) {
+      recommendedOptionId = "handover_new_session_and_run";
+    } else if (normAction === "send_agent" && optIds.has("route_to_gemini_web_panel")) {
+      recommendedOptionId = "route_to_gemini_web_panel";
+    } else if (isPanelThreadLong && optIds.has("new_panel_thread_and_run")) {
+      recommendedOptionId = "new_panel_thread_and_run";
+    } else if (optIds.has("switch_model_and_run")) {
+      recommendedOptionId = "switch_model_and_run";
+    } else {
+      const nonGhost = options.filter((o) => o.kind !== "ghost").map((o) => o.id);
+      recommendedOptionId = nonGhost[0] || "keep_and_run";
+    }
+    for (const opt of options) {
+      if (opt.id === recommendedOptionId && opt.kind !== "ghost") opt.kind = "primary";
+    }
+  }
+
+  const sevRank = { high: 0, medium: 1, info: 2 };
+  let primaryReason = "Hệ thống khỏe mạnh — không phát hiện rủi ro trước suy luận.";
+  if (risks.length) {
+    const sorted = [...risks].sort((a, b) => (sevRank[a.severity] ?? 9) - (sevRank[b.severity] ?? 9));
+    primaryReason = String(sorted[0].reason || sorted[0].title || "");
+  }
+
+  let activeCodes = [...new Set(risks.filter((r) => r.severity === "high" || r.severity === "medium").map((r) => r.code))].sort();
+  if (!activeCodes.length && risks.length) {
+    activeCodes = [...new Set(risks.map((r) => r.code))].sort();
+  }
+  const codesToken = activeCodes.length ? activeCodes.join(",") : "none";
+  const snoozeKey = `${normAction}|${normModel}|${ctxCpToken}|${ctxLevel}|${codesToken}`;
+
+  let pillRiskSummary = "";
+  if (hasBlockingRisk && summaryParts.length) {
+    const dedupParts = [];
+    for (const sp of summaryParts) {
+      if (!dedupParts.includes(sp)) dedupParts.push(sp);
+    }
+    pillRiskSummary = dedupParts.join("; ");
+    if (cpLen(pillRiskSummary) > 140) {
+      pillRiskSummary = cpSlice(pillRiskSummary, 0, 139).trimEnd() + "…";
+    }
+  }
+
+  return {
+    should_confirm: shouldConfirm,
+    overall_level: overallLevel,
+    action: normAction,
+    primary_reason: primaryReason,
+    risks,
+    recommended_option_id: recommendedOptionId,
+    options,
+    snooze_key: snoozeKey,
+    pill_risk_summary: pillRiskSummary,
+  };
 }
 
 function updateBusyIndicator() {
@@ -1120,6 +1821,12 @@ function applyDirectChatPayload(payload) {
   } else if (payload.active_conversation === null) {
     state.contextHealth = null;
   }
+  if (payload.client_health && typeof payload.client_health === "object") {
+    state.clientHealth = payload.client_health;
+  }
+  if (payload.routing_advisory && typeof payload.routing_advisory === "object") {
+    state.routingAdvisory = payload.routing_advisory;
+  }
   if (Array.isArray(payload.chat_history)) {
     state.messages = payload.chat_history;
   } else {
@@ -1177,12 +1884,16 @@ async function savePrefs(partial, updatePillIfActive = true) {
     if (payload?.delegation_matrix && typeof payload.delegation_matrix === "object") {
       state.delegationMatrix = payload.delegation_matrix;
     }
+    if (payload?.routing_advisory && typeof payload.routing_advisory === "object") {
+      state.routingAdvisory = payload.routing_advisory;
+    }
     if (state.prefs.attach_pill) {
       if (updatePillIfActive || !prevPrefs.attach_pill) {
         await syncComposerPill(true);
       }
     } else {
       state.lastPillSignature = "";
+      state.lastPillRiskKey = "";
       if (prevPrefs.attach_pill || Object.prototype.hasOwnProperty.call(partial || {}, "attach_pill")) {
         await syncComposerPill(false);
       }
@@ -1272,7 +1983,16 @@ async function selectTabConversation(cid, pinSource = "manual", silent = false) 
       if ("context_health" in payload) {
         state.contextHealth = payload.context_health || null;
       }
+      if (payload.client_health && typeof payload.client_health === "object") {
+        state.clientHealth = payload.client_health;
+      }
+      if (payload.routing_advisory && typeof payload.routing_advisory === "object") {
+        state.routingAdvisory = payload.routing_advisory;
+      }
       render();
+      if (state.prefs.attach_pill && state.hostCaps?.updateModelContext) {
+        syncComposerPill(true);
+      }
       scrollChatToBottom();
       if (payload.active_job?.job_id && payload.active_job.status === "running" && !state.busyChat) {
         attachToRunningJob(payload.active_job.job_id, payload.active_job.stage, payload.active_job);
@@ -1315,6 +2035,12 @@ async function syncHost() {
     const prevHealthKey = state.contextHealth
       ? `${state.contextHealth.usage_pct}|${state.contextHealth.checkpoint_count}|${state.contextHealth.level}`
       : "";
+    const prevClientKey = state.clientHealth
+      ? `${Boolean(state.clientHealth.needs_recycle)}|${Boolean(state.clientHealth.cookie_rotation_risk)}`
+      : "";
+    const prevAdvisoryKey = state.routingAdvisory
+      ? `${state.routingAdvisory.overall_level || ""}|${state.routingAdvisory.snooze_key || ""}`
+      : "";
     state.sidebar = payload.sidebar || { projects: [], conversations: [] };
     if (Array.isArray(payload.degraded_models)) {
       state.degradedModels = payload.degraded_models;
@@ -1322,8 +2048,20 @@ async function syncHost() {
     if ("context_health" in payload) {
       state.contextHealth = payload.context_health || null;
     }
+    if (payload.client_health && typeof payload.client_health === "object") {
+      state.clientHealth = payload.client_health;
+    }
+    if (payload.routing_advisory && typeof payload.routing_advisory === "object") {
+      state.routingAdvisory = payload.routing_advisory;
+    }
     const nextHealthKey = state.contextHealth
       ? `${state.contextHealth.usage_pct}|${state.contextHealth.checkpoint_count}|${state.contextHealth.level}`
+      : "";
+    const nextClientKey = state.clientHealth
+      ? `${Boolean(state.clientHealth.needs_recycle)}|${Boolean(state.clientHealth.cookie_rotation_risk)}`
+      : "";
+    const nextAdvisoryKey = state.routingAdvisory
+      ? `${state.routingAdvisory.overall_level || ""}|${state.routingAdvisory.snooze_key || ""}`
       : "";
     const hm = payload.host_mode || null;
     const degradedKey = state.degradedModels.join(",");
@@ -1412,11 +2150,16 @@ async function syncHost() {
       modeChanged ||
       prevDegraded !== degradedKey ||
       prevHealthKey !== nextHealthKey ||
+      prevClientKey !== nextClientKey ||
+      prevAdvisoryKey !== nextAdvisoryKey ||
       prevSidebar !== JSON.stringify(state.sidebar)
     ) {
       renderHostModeBar();
       renderComposerToolbar();
       if (state.drawerOpen) renderDrawer();
+      if (state.prefs.attach_pill && state.hostCaps?.updateModelContext) {
+        syncComposerPill(true);
+      }
     }
   } catch {
   } finally {
@@ -1497,24 +2240,194 @@ async function refreshStatus(force = true) {
   }
 }
 
+function sleepWithWake(ms) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer = null;
+    let onVis = null;
+    const onWake = () => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (typeof document !== "undefined" && onVis) {
+        document.removeEventListener?.("visibilitychange", onVis);
+      }
+      if (typeof window !== "undefined") {
+        window.removeEventListener?.("focus", onWake);
+      }
+      resolve();
+    };
+    onVis = () => {
+      if (typeof document === "undefined" || !document.hidden) onWake();
+    };
+    timer = setTimeout(onWake, ms);
+    if (typeof document !== "undefined") {
+      document.addEventListener?.("visibilitychange", onVis);
+    }
+    if (typeof window !== "undefined") {
+      window.addEventListener?.("focus", onWake);
+    }
+  });
+}
+
+async function tryRecoverBackgroundJob() {
+  const convId = state.syncTranscript ? state.pinnedConversationId || "" : "";
+  const syncOn = Boolean(state.syncTranscript);
+
+  const inspectRecoveredPayload = (payload) => {
+    if (!payload || typeof payload !== "object") return null;
+    if (payload.active_job?.job_id && payload.active_job.status === "running") {
+      return { status: "reattached", active_job: payload.active_job, payload };
+    }
+    const hist = Array.isArray(payload.chat_history) ? payload.chat_history : null;
+    if (hist && hist.length > 0) {
+      const lastMsg = hist[hist.length - 1];
+      const hasPendingMatch =
+        state.pendingUserTs > 0 &&
+        hist.some(
+          (m, idx) =>
+            m?.role === "assistant" &&
+            (Number(m.ts || 0) >= state.pendingUserTs ||
+              (idx > 0 &&
+                hist[idx - 1]?.role === "user" &&
+                Number(hist[idx - 1]?.ts || 0) >= state.pendingUserTs))
+        );
+      const hasCountGrowth =
+        hist.length > state.preSendCount && lastMsg?.role === "assistant";
+      if (hasPendingMatch || hasCountGrowth) {
+        state.messages = hist;
+        state.error = "";
+        if (typeof payload.active_thread_id === "string") state.activeThreadId = payload.active_thread_id;
+        if (typeof payload.is_new_empty === "boolean") state.isNewEmptyThread = payload.is_new_empty;
+        if (Array.isArray(payload.chat_threads)) state.chatThreads = payload.chat_threads;
+        if (Array.isArray(payload.degraded_models)) state.degradedModels = payload.degraded_models;
+        if (payload.context_health && typeof payload.context_health === "object") {
+          state.contextHealth = payload.context_health;
+        }
+        if (payload.client_health && typeof payload.client_health === "object") {
+          state.clientHealth = payload.client_health;
+        }
+        if (payload.routing_advisory && typeof payload.routing_advisory === "object") {
+          state.routingAdvisory = payload.routing_advisory;
+        }
+        return { status: "completed", payload };
+      }
+    }
+    return null;
+  };
+
+  let payload = null;
+  try {
+    const res = await callTool(
+      "app_get_status",
+      {
+        force_refresh: false,
+        conversation_id: convId,
+        sync_transcript: syncOn,
+      },
+      20000
+    );
+    payload = parseStructured(res);
+  } catch {
+    payload = null;
+  }
+
+  const fromStatus = inspectRecoveredPayload(payload);
+  if (fromStatus) return fromStatus;
+
+  if (!payload || typeof payload !== "object" || payload.status === "error" || payload.ok === false) {
+    let selPayload = null;
+    try {
+      const selRes = await callTool(
+        "app_select_conversation",
+        {
+          conversation_id: convId,
+          sync_transcript: syncOn,
+        },
+        20000
+      );
+      selPayload = parseStructured(selRes);
+    } catch {
+      selPayload = null;
+    }
+    const fromSelect = inspectRecoveredPayload(selPayload);
+    if (fromSelect) return fromSelect;
+    return { status: "missing", payload: selPayload || payload };
+  }
+  return { status: "missing", payload };
+}
+
 async function pollDirectChatJob(jobId) {
+  let currentJobId = jobId;
   let transientErrs = 0;
   let finalPayload = null;
-  while (state.activeJobId === jobId) {
-    const delayMs = transientErrs > 0 ? 1200 : 900;
-    await new Promise((r) => setTimeout(r, delayMs));
-    if (state.activeJobId !== jobId) break;
+  while (state.activeJobId === currentJobId) {
+    const delayMs =
+      transientErrs > 0
+        ? Math.min(5000, 1000 * Math.pow(1.4, Math.min(transientErrs, 5)))
+        : 900;
+    await sleepWithWake(delayMs);
+    if (state.activeJobId !== currentJobId) break;
     let pollRes;
     try {
-      pollRes = await callTool("app_poll_direct_chat", { job_id: jobId }, 20000);
+      pollRes = await callTool("app_poll_direct_chat", { job_id: currentJobId }, 20000);
       transientErrs = 0;
+      if (state.livePhase === "recovering") {
+        state.livePhase = state.livePartialText ? "streaming" : "thinking";
+      }
     } catch (pollErr) {
       transientErrs += 1;
-      if (transientErrs >= 8) throw pollErr;
+      state.livePhase = "recovering";
+      state.busyStage = `Mất kết nối tạm thời khi theo dõi — đang tự phục hồi (lần ${transientErrs})...`;
+      renderChatList();
+      updateBusyIndicator();
+      if (transientErrs >= POLL_MAX_TRANSIENT_ERRS) {
+        const recovered = await tryRecoverBackgroundJob();
+        if (recovered.status === "reattached") {
+          currentJobId = recovered.active_job.job_id;
+          state.activeJobId = currentJobId;
+          transientErrs = 0;
+          state.livePhase = recovered.active_job.phase || "thinking";
+          state.busyStage = recovered.active_job.stage || "Đang tiếp tục theo dõi tiến trình...";
+          renderChatList();
+          updateBusyIndicator();
+          continue;
+        }
+        if (recovered.status === "completed") {
+          if (state.activeJobId === currentJobId) state.activeJobId = "";
+          return;
+        }
+        throw pollErr;
+      }
       continue;
     }
-    if (state.activeJobId !== jobId) break;
+    if (state.activeJobId !== currentJobId) break;
     const pollPayload = parseStructured(pollRes);
+    if (!pollPayload || typeof pollPayload !== "object" || pollPayload.status === "not_found") {
+      const recovered = await tryRecoverBackgroundJob();
+      if (recovered.status === "reattached") {
+        currentJobId = recovered.active_job.job_id;
+        state.activeJobId = currentJobId;
+        transientErrs = 0;
+        state.livePhase = recovered.active_job.phase || "thinking";
+        state.busyStage = recovered.active_job.stage || "Đang tiếp tục theo dõi tiến trình...";
+        renderChatList();
+        updateBusyIndicator();
+        continue;
+      }
+      if (recovered.status === "completed") {
+        if (state.activeJobId === currentJobId) state.activeJobId = "";
+        return;
+      }
+      finalPayload = pollPayload || {
+        ok: false,
+        error: "Không thể đọc phản hồi trạng thái từ máy chủ MCP.",
+      };
+      break;
+    }
     if (pollPayload?.status === "running") {
       const nextPhase = typeof pollPayload.phase === "string" ? pollPayload.phase : state.livePhase;
       const nextText = typeof pollPayload.partial_text === "string" ? pollPayload.partial_text : state.livePartialText;
@@ -1558,7 +2471,7 @@ async function pollDirectChatJob(jobId) {
     break;
   }
 
-  if (state.activeJobId === jobId) {
+  if (state.activeJobId === currentJobId) {
     state.activeJobId = "";
   }
 
@@ -1585,6 +2498,14 @@ async function attachToRunningJob(jobId, initialStage = "", initialJob = null) {
   state.busyChat = true;
   state.activeJobId = jobId;
   state.busyStage = initialStage || "Đang tiếp tục theo dõi tiến trình...";
+  const lastMsg = state.messages[state.messages.length - 1];
+  if (lastMsg?.role === "user") {
+    state.preSendCount = Math.max(0, state.messages.length - 1);
+    state.pendingUserTs = Number(lastMsg.ts || initialJob?.client_ts || Date.now());
+  } else {
+    state.preSendCount = state.messages.length;
+    state.pendingUserTs = Number(initialJob?.client_ts || Date.now());
+  }
   if (initialJob && typeof initialJob === "object") {
     if (typeof initialJob.phase === "string") state.livePhase = initialJob.phase;
     if (typeof initialJob.partial_text === "string") state.livePartialText = initialJob.partial_text;
@@ -1617,6 +2538,8 @@ async function attachToRunningJob(jobId, initialStage = "", initialJob = null) {
     state.busyStage = "";
     state.busyStartedAt = 0;
     state.activeJobId = "";
+    state.pendingUserTs = 0;
+    state.preSendCount = 0;
     render();
     scrollChatToBottom();
   }
@@ -1703,26 +2626,48 @@ async function revertToUserMessage(userIdx, { restoreToComposer = true } = {}) {
   return { text: savedText, attachments: savedAttachments };
 }
 
-async function submitInlineEdit(userIdx) {
+async function submitInlineEdit(userIdx, overrideOpts = null) {
   const editEl = el("inlineEditInput");
-  const editedText = String(editEl ? editEl.value : state.editingMsgText || "").trim();
+  const editedText = String(
+    overrideOpts?.text != null
+      ? overrideOpts.text
+      : editEl
+        ? editEl.value
+        : state.editingMsgText || ""
+  ).trim();
   if (!editedText) {
     showToast("Nội dung tin nhắn không được để trống", true);
     return;
   }
-  const origAttachments = Array.isArray(state.messages[userIdx]?.attachments)
-    ? state.messages[userIdx].attachments.map((a) => ({
-        kind: a.kind,
-        target: a.target,
-        root: a.root || "",
-        label: a.label || a.target,
-      }))
-    : [];
+  const origAttachments = Array.isArray(overrideOpts?.attachments)
+    ? overrideOpts.attachments
+    : Array.isArray(state.messages[userIdx]?.attachments)
+      ? state.messages[userIdx].attachments.map((a) => ({
+          kind: a.kind,
+          target: a.target,
+          root: a.root || "",
+          label: a.label || a.target,
+        }))
+      : [];
+  if (!overrideOpts?.skipAdvisorGate) {
+    const gated = await maybeGateWithAdvisor({
+      kind: "inline_edit",
+      userIdx,
+      text: editedText,
+      attachments: origAttachments.map((a) => ({ ...a })),
+    });
+    if (gated) return;
+  }
   await revertToUserMessage(userIdx, { restoreToComposer: false });
-  await sendDirectChat({ text: editedText, attachments: origAttachments });
+  await sendDirectChat({
+    text: editedText,
+    attachments: origAttachments,
+    skipAdvisorGate: true,
+    skipCompactGate: Boolean(overrideOpts?.skipCompactGate),
+  });
 }
 
-async function retryFromAssistantMessage(assistantIdx) {
+async function retryFromAssistantMessage(assistantIdx, overrideOpts = null) {
   if (state.busyChat || state.busyRevert) return;
   let uIdx = -1;
   for (let i = Math.min(assistantIdx, state.messages.length - 1); i >= 0; i -= 1) {
@@ -1732,10 +2677,380 @@ async function retryFromAssistantMessage(assistantIdx) {
     }
   }
   if (uIdx < 0) return;
+  const userMsg = state.messages[uIdx];
+  const savedText = String(userMsg?.text || "");
+  const savedAttachments = Array.isArray(userMsg?.attachments)
+    ? userMsg.attachments.map((a) => ({
+        kind: a.kind,
+        target: a.target,
+        root: a.root || "",
+        label: a.label || a.target,
+      }))
+    : [];
+  if (!overrideOpts?.skipAdvisorGate) {
+    const gated = await maybeGateWithAdvisor({
+      kind: "retry",
+      assistantIdx,
+      userIdx: uIdx,
+      text: savedText,
+      attachments: savedAttachments.map((a) => ({ ...a })),
+    });
+    if (gated) return;
+  }
   const restored = await revertToUserMessage(uIdx, { restoreToComposer: false });
   if (restored && restored.text) {
-    await sendDirectChat({ text: restored.text, attachments: restored.attachments });
+    await sendDirectChat({
+      text: restored.text,
+      attachments: restored.attachments,
+      skipAdvisorGate: true,
+      skipCompactGate: Boolean(overrideOpts?.skipCompactGate),
+    });
   }
+}
+
+function mapActionKindToAdvisorAction(kind) {
+  if (kind === "send_agent") return "send_agent";
+  if (kind === "forward_agent") return "forward_agent";
+  return "direct_chat";
+}
+
+function filterAdvisorOptionsForCapabilities(options) {
+  const canMsg = Boolean(state.hostCaps?.message);
+  return (Array.isArray(options) ? options : []).filter(
+    (opt) => opt && (canMsg || opt.id !== "route_to_agent")
+  );
+}
+
+function buildLocalAdvisoryFallback(actionSpec) {
+  const advisorAction = mapActionKindToAdvisorAction(actionSpec?.kind);
+  const promptText =
+    actionSpec?.kind === "forward_agent" ? actionSpec.replyText || "" : actionSpec?.text || "";
+  const atts = Array.isArray(actionSpec?.attachments) ? actionSpec.attachments : [];
+  const panelTurns = Array.isArray(state.messages)
+    ? state.messages.filter((m) => m?.role === "user").length
+    : 0;
+  return evaluateRoutingRiskLocal({
+    action: advisorAction,
+    selected_model: state.prefs.selected_model || "auto",
+    thinking_level: state.prefs.thinking_level || "high",
+    prompt_text: promptText,
+    attachments: atts,
+    host_mode: state.hostMode ? { ...state.hostMode, mirror_mode: state.mirrorMode } : null,
+    context_health: state.contextHealth || null,
+    client_health: state.clientHealth || null,
+    degraded_models: state.degradedModels || [],
+    sync_transcript: Boolean(state.syncTranscript),
+    panel_turn_count: panelTurns,
+    prefs: { ...state.prefs, mirror_mode: state.mirrorMode },
+  });
+}
+
+async function runPreflightCheck(actionSpec) {
+  const advisorAction = mapActionKindToAdvisorAction(actionSpec?.kind);
+  const promptText =
+    actionSpec?.kind === "forward_agent" ? actionSpec.replyText || "" : actionSpec?.text || "";
+  const atts = Array.isArray(actionSpec?.attachments)
+    ? actionSpec.attachments.map((a) => ({
+        kind: a.kind,
+        target: a.target,
+        root: a.root || "",
+      }))
+    : [];
+  const panelTurns = Array.isArray(state.messages)
+    ? state.messages.filter((m) => m?.role === "user").length
+    : 0;
+
+  try {
+    const res = await callTool(
+      "app_preflight_check",
+      {
+        action: advisorAction,
+        message: promptText,
+        model: state.prefs.selected_model || "auto",
+        thinking_level: state.prefs.thinking_level || "high",
+        sync_transcript: Boolean(state.syncTranscript),
+        conversation_id: state.syncTranscript ? state.pinnedConversationId || "" : "",
+        attachments: atts,
+        panel_turn_count: panelTurns,
+      },
+      10000
+    );
+    const p = parseStructured(res);
+    if (p?.ok && p.advisory && typeof p.advisory === "object") {
+      if (p.client_health && typeof p.client_health === "object") {
+        state.clientHealth = p.client_health;
+      }
+      if ("context_health" in p) {
+        state.contextHealth = p.context_health || state.contextHealth;
+      }
+      if ("host_mode" in p && p.host_mode) {
+        state.hostMode = p.host_mode;
+      }
+      if (Array.isArray(p.degraded_models)) {
+        state.degradedModels = p.degraded_models;
+      }
+      return p.advisory;
+    }
+  } catch {}
+  return buildLocalAdvisoryFallback(actionSpec);
+}
+
+function closeRoutingAdvisorModal() {
+  state.advisorModal = null;
+  renderRoutingAdvisorModal();
+}
+
+async function executeAdvisorOption(optionId) {
+  const modal = state.advisorModal;
+  if (!modal) return;
+  const advisory = modal.advisory || {};
+  const actionSpec = modal.actionSpec || {};
+  const opt = (advisory.options || []).find((o) => o.id === optionId) || {};
+  const snoozeChecked = Boolean(modal.snoozeChecked);
+
+  closeRoutingAdvisorModal();
+
+  const runDirectAction = async () => {
+    if (actionSpec.kind === "direct_chat") {
+      if (actionSpec.clearComposer) {
+        const input = el("promptInput");
+        if (input) {
+          input.value = "";
+          autoGrow(input);
+        }
+        state.pendingAttachments = [];
+      }
+      await sendDirectChat({
+        text: actionSpec.text,
+        attachments: actionSpec.attachments || [],
+        skipAdvisorGate: true,
+        skipCompactGate: true,
+      });
+    } else if (actionSpec.kind === "retry") {
+      await retryFromAssistantMessage(actionSpec.assistantIdx, {
+        skipAdvisorGate: true,
+        skipCompactGate: true,
+      });
+    } else if (actionSpec.kind === "inline_edit") {
+      await submitInlineEdit(actionSpec.userIdx, {
+        text: actionSpec.text,
+        attachments: actionSpec.attachments || [],
+        skipAdvisorGate: true,
+        skipCompactGate: true,
+      });
+    } else if (actionSpec.kind === "send_agent") {
+      await sendTaskToAgent({
+        text: actionSpec.text,
+        clearComposer: Boolean(actionSpec.clearComposer),
+        skipAdvisorGate: true,
+        skipCompactGate: true,
+      });
+    } else if (actionSpec.kind === "forward_agent") {
+      await forwardReplyToAgent(actionSpec.replyText, {
+        skipAdvisorGate: true,
+        skipCompactGate: true,
+      });
+    }
+  };
+
+  if (optionId === "switch_model_and_run") {
+    const targetModel = opt.target_model || "auto";
+    const targetThinking = opt.target_thinking || "";
+    const prefUpdates = { selected_model: targetModel };
+    if (targetThinking) prefUpdates.thinking_level = targetThinking;
+    state.mirrorMode = false;
+    await savePrefs(prefUpdates, true);
+    await runDirectAction();
+    return;
+  }
+
+  if (optionId === "handover_new_session_and_run") {
+    const handoverKind =
+      actionSpec.kind === "retry" || actionSpec.kind === "inline_edit"
+        ? "direct_chat"
+        : actionSpec.kind;
+    const handoverSpec = {
+      kind: handoverKind,
+      text: actionSpec.text,
+      attachments: actionSpec.attachments || [],
+      replyText: actionSpec.replyText,
+      clearComposer: Boolean(actionSpec.clearComposer),
+      skipAdvisorGate: true,
+      skipCompactGate: true,
+    };
+    state.compactModal = {
+      mode: "confirm",
+      actionSpec: handoverSpec,
+      health: state.contextHealth,
+      statusText: "",
+    };
+    await executeConfirmedNewSessionHandover();
+    return;
+  }
+
+  if (optionId === "new_panel_thread_and_run") {
+    if (actionSpec.clearComposer) {
+      const input = el("promptInput");
+      if (input) {
+        input.value = "";
+        autoGrow(input);
+      }
+      state.pendingAttachments = [];
+    }
+    await startNewChatThread();
+    await sendDirectChat({
+      text: actionSpec.text,
+      attachments: actionSpec.attachments || [],
+      skipAdvisorGate: true,
+      skipCompactGate: true,
+    });
+    return;
+  }
+
+  if (optionId === "route_to_gemini_web_panel") {
+    if (actionSpec.clearComposer) {
+      const input = el("promptInput");
+      if (input) {
+        input.value = "";
+        autoGrow(input);
+      }
+      state.pendingAttachments = [];
+    }
+    await sendDirectChat({
+      text: actionSpec.text || actionSpec.replyText || "",
+      attachments: actionSpec.attachments || [],
+      skipAdvisorGate: true,
+      skipCompactGate: true,
+    });
+    return;
+  }
+
+  if (optionId === "route_to_agent") {
+    if (!state.hostCaps?.message) return;
+    await sendTaskToAgent({
+      text: actionSpec.text || "",
+      clearComposer: Boolean(actionSpec.clearComposer),
+      skipAdvisorGate: true,
+      skipCompactGate: true,
+    });
+    return;
+  }
+
+  if (optionId === "keep_and_run") {
+    if (snoozeChecked && advisory.snooze_key) {
+      state.snoozedAdvisorKeys.add(String(advisory.snooze_key));
+      const hasCtxRisk =
+        Array.isArray(advisory.risks) &&
+        advisory.risks.some((r) => r && r.code === "context_near_limit");
+      if (hasCtxRisk && state.contextHealth) {
+        state.snoozedCheckpointCount = Number(state.contextHealth.checkpoint_count ?? 0);
+      }
+    }
+    await runDirectAction();
+  }
+}
+
+function renderRoutingAdvisorModal() {
+  const wrap = el("routingAdvisorModal");
+  if (!wrap) return;
+  const modal = state.advisorModal;
+  if (!modal || !modal.advisory) {
+    wrap.className = "compact-modal-backdrop";
+    wrap.innerHTML = "";
+    return;
+  }
+
+  const adv = modal.advisory;
+  const isCrit = adv.overall_level === "critical";
+  const sevBadgeText = isCrit ? "Rủi ro cao" : "Cảnh báo";
+  const visibleRisks = (Array.isArray(adv.risks) ? adv.risks : []).filter(
+    (r) => r && (r.severity === "high" || r.severity === "medium")
+  );
+  const risksToRender = visibleRisks.length ? visibleRisks : adv.risks || [];
+  const options = filterAdvisorOptionsForCapabilities(adv.options);
+
+  wrap.className = "compact-modal-backdrop open";
+  wrap.innerHTML = `
+    <div class="advisor-modal">
+      <div class="advisor-head">
+        <span class="advisor-head-left ${isCrit ? "critical" : ""}">
+          ${ICON_ALERT}
+          <span>Cảnh báo trước khi suy luận</span>
+        </span>
+        <span class="advisor-severity-badge ${isCrit ? "critical" : "warn"}">${escapeHtml(sevBadgeText)}</span>
+      </div>
+      <div class="advisor-risk-list">
+        ${risksToRender
+          .map(
+            (r) => `
+          <div class="advisor-risk-item ${escapeHtml(r.severity || "medium")}">
+            <div class="advisor-risk-title">${escapeHtml(r.title || r.code || "Rủi ro định tuyến")}</div>
+            <div class="advisor-risk-reason">${escapeHtml(r.reason || "")}</div>
+          </div>
+        `
+          )
+          .join("")}
+      </div>
+      <div class="advisor-options">
+        ${options
+          .map(
+            (opt) => `
+          <button type="button" class="advisor-opt-btn ${escapeHtml(opt.kind || "secondary")}" data-advisor-opt="${escapeHtml(opt.id)}">
+            <span class="advisor-opt-label">${escapeHtml(opt.label || opt.id)}</span>
+            ${opt.description ? `<span class="advisor-opt-desc">${escapeHtml(opt.description)}</span>` : ""}
+          </button>
+        `
+          )
+          .join("")}
+      </div>
+      <div class="advisor-foot">
+        <label class="advisor-snooze-label">
+          <input type="checkbox" id="chkAdvisorSnooze" ${modal.snoozeChecked ? "checked" : ""} />
+          <span>Nhớ bỏ qua cảnh báo tương tự (snooze)</span>
+        </label>
+        <button type="button" id="btnCancelAdvisorModal" class="btn-compact-secondary">Hủy</button>
+      </div>
+    </div>
+  `;
+
+  const chkSnooze = el("chkAdvisorSnooze");
+  if (chkSnooze) {
+    chkSnooze.onchange = () => {
+      if (state.advisorModal) state.advisorModal.snoozeChecked = Boolean(chkSnooze.checked);
+    };
+  }
+  const btnCancel = el("btnCancelAdvisorModal");
+  if (btnCancel) {
+    btnCancel.onclick = () => closeRoutingAdvisorModal();
+  }
+  wrap.querySelectorAll("[data-advisor-opt]").forEach((btn) => {
+    btn.onclick = () => executeAdvisorOption(btn.dataset.advisorOpt);
+  });
+}
+
+async function maybeGateWithAdvisor(actionSpec) {
+  if (actionSpec?.skipAdvisorGate) return false;
+  const advisory = await runPreflightCheck(actionSpec);
+  if (!advisory || typeof advisory !== "object") return false;
+  state.routingAdvisory = advisory;
+  renderHostModeBar();
+  if (state.prefs.attach_pill && state.hostCaps?.updateModelContext) {
+    syncComposerPill(true);
+  }
+  const hasBlockingRisk =
+    Array.isArray(advisory.risks) &&
+    advisory.risks.some((r) => r && (r.severity === "high" || r.severity === "medium"));
+  if (!advisory.should_confirm || !hasBlockingRisk) return false;
+  if (advisory.snooze_key && state.snoozedAdvisorKeys.has(String(advisory.snooze_key))) {
+    return false;
+  }
+  state.advisorModal = {
+    advisory,
+    actionSpec,
+    snoozeChecked: false,
+  };
+  renderRoutingAdvisorModal();
+  return true;
 }
 
 function stopCompactPolling() {
@@ -1794,16 +3109,21 @@ async function runQueuedCompactAction(actionSpec) {
     await sendDirectChat({
       text: actionSpec.text,
       attachments: actionSpec.attachments || [],
+      skipAdvisorGate: Boolean(actionSpec.skipAdvisorGate),
       skipCompactGate: true,
     });
   } else if (actionSpec.kind === "send_agent") {
     await sendTaskToAgent({
       text: actionSpec.text,
       clearComposer: actionSpec.clearComposer,
+      skipAdvisorGate: Boolean(actionSpec.skipAdvisorGate),
       skipCompactGate: true,
     });
   } else if (actionSpec.kind === "forward_agent") {
-    await forwardReplyToAgent(actionSpec.replyText, { skipCompactGate: true });
+    await forwardReplyToAgent(actionSpec.replyText, {
+      skipAdvisorGate: Boolean(actionSpec.skipAdvisorGate),
+      skipCompactGate: true,
+    });
   }
 }
 
@@ -2030,6 +3350,7 @@ async function executeConfirmedNewSessionHandover() {
     await sendDirectChat({
       text: isReady ? actionSpec.text : `${handoverMd}\n\n---\n\n${actionSpec.text}`,
       attachments: actionSpec.attachments || [],
+      skipAdvisorGate: Boolean(actionSpec.skipAdvisorGate),
       skipCompactGate: true,
       forceStandaloneOnce: !isReady,
     });
@@ -2145,6 +3466,15 @@ async function sendDirectChat(overridePayload = null) {
   const rawAttachments = isOverride
     ? (Array.isArray(overridePayload.attachments) ? overridePayload.attachments : [])
     : state.pendingAttachments;
+  if (!overridePayload?.skipAdvisorGate) {
+    const gatedAdv = await maybeGateWithAdvisor({
+      kind: "direct_chat",
+      text,
+      attachments: rawAttachments.map((a) => ({ ...a })),
+      clearComposer: !isOverride,
+    });
+    if (gatedAdv) return;
+  }
   if (!overridePayload?.skipCompactGate) {
     const gated = await maybeGateWithCompact({
       kind: "direct_chat",
@@ -2172,6 +3502,8 @@ async function sendDirectChat(overridePayload = null) {
   state.atPickerOpen = false;
   state.editingMsgIdx = -1;
   state.editingMsgText = "";
+  state.preSendCount = state.messages.length;
+  state.pendingUserTs = userTs;
   state.messages.push({
     role: "user",
     text,
@@ -2277,6 +3609,8 @@ async function sendDirectChat(overridePayload = null) {
     state.busyStage = "";
     state.busyStartedAt = 0;
     state.activeJobId = "";
+    state.pendingUserTs = 0;
+    state.preSendCount = 0;
     render();
     scrollChatToBottom();
   }
@@ -2290,6 +3624,14 @@ async function sendTaskToAgent(overrideOpts = null) {
   if (!text) {
     showToast("Nhập yêu cầu trước khi giao Agent", true);
     return;
+  }
+  if (!overrideOpts?.skipAdvisorGate) {
+    const gatedAdv = await maybeGateWithAdvisor({
+      kind: "send_agent",
+      text,
+      clearComposer: !isOverride,
+    });
+    if (gatedAdv) return;
   }
   if (!overrideOpts?.skipCompactGate) {
     const gated = await maybeGateWithCompact({
@@ -2329,6 +3671,13 @@ async function sendTaskToAgent(overrideOpts = null) {
 
 async function forwardReplyToAgent(replyText, overrideOpts = null) {
   if (!state.hostCaps?.message) return;
+  if (!overrideOpts?.skipAdvisorGate) {
+    const gatedAdv = await maybeGateWithAdvisor({
+      kind: "forward_agent",
+      replyText,
+    });
+    if (gatedAdv) return;
+  }
   if (!overrideOpts?.skipCompactGate) {
     const gated = await maybeGateWithCompact({
       kind: "forward_agent",
@@ -4078,45 +5427,97 @@ function renderHostModeBar() {
   if (!bar) return;
   const hm = state.hostMode;
   const ch = state.contextHealth;
-  if (!state.syncTranscript || !state.pinnedConversationId || (!hm && !ch)) {
+  const isPinned = Boolean(state.syncTranscript && state.pinnedConversationId);
+  const degradedList = Array.isArray(state.degradedModels) ? state.degradedModels : [];
+  const hasDegraded = degradedList.length > 0;
+  const needsRecycle = Boolean(state.clientHealth?.needs_recycle);
+  const cookieRisk = Boolean(state.clientHealth?.cookie_rotation_risk);
+  const adv = state.routingAdvisory;
+  const advLevel =
+    adv?.overall_level && adv.overall_level !== "ok"
+      ? adv.overall_level
+      : hasDegraded
+        ? "critical"
+        : needsRecycle || cookieRisk
+          ? "warn"
+          : "ok";
+  const hasRiskBadges = hasDegraded || needsRecycle || cookieRisk || advLevel !== "ok";
+
+  if ((!isPinned || (!hm && !ch)) && !hasRiskBadges) {
     bar.style.display = "none";
+    bar.className = "host-mode-bar";
     bar.innerHTML = "";
     return;
   }
-  const leftHtml = hm
-    ? (() => {
-        const effort = hm.effort_label ? ` · ${hm.effort_label}` : "";
-        const isDegraded =
-          Boolean(hm.upstream_degraded) || state.degradedModels.includes(hm.panel_model);
-        const target = !hm.mapped
-          ? `Tự động · ${effortMeta(hm.panel_thinking).label} (không có model tương đương)`
-          : isDegraded
-            ? `Tự động · ${effortMeta(hm.panel_thinking).label} (${modelMeta(hm.panel_model).short} đang nghẽn upstream)`
-            : `${modelMeta(hm.panel_model).name} · ${effortMeta(hm.panel_thinking).label}`;
-        return `<span class="host-mode-text" title="${escapeHtml(hm.raw_model)}">${ICON_LINK}<span>Antigravity: <strong>${escapeHtml(hm.label)}${escapeHtml(effort)}</strong> → Gemini Web: <strong>${escapeHtml(target)}</strong></span></span>`;
-      })()
-    : `<span class="host-mode-text">${ICON_LINK}<span>Phiên đang ghim</span></span>`;
 
-  const healthHtml = ch
-    ? (() => {
-        const lvl = ch.level === "critical" ? "critical" : ch.level === "warn" ? "warn" : "ok";
-        const pctRound = Math.round(Number(ch.usage_pct || 0));
-        const estK = Math.round(Number(ch.estimated_tokens || 0) / 1000);
-        const ceilK = Math.round(Number(ch.ceiling_tokens || 400000) / 1000);
-        const compactBtn = ch.near_limit
-          ? `<button type="button" id="btnTriggerCompactBar" class="btn-compact-mini" title="Tạo phiên Antigravity mới kèm bản bàn giao ngữ cảnh gọn">Sang phiên mới gọn</button>`
-          : "";
-        return `<span class="ctx-health-group"><span class="ctx-health-pill ${lvl}" title="Ước lượng ngữ cảnh kể từ checkpoint gần nhất: ~${estK}k / ${ceilK}k tokens (${ch.active_steps} bước)">Ngữ cảnh AGY: ${pctRound}%</span>${compactBtn}</span>`;
-      })()
+  const leftHtml =
+    isPinned && hm
+      ? (() => {
+          const effort = hm.effort_label ? ` · ${hm.effort_label}` : "";
+          const isDegraded =
+            Boolean(hm.upstream_degraded) || degradedList.includes(hm.panel_model);
+          const target = !hm.mapped
+            ? `Tự động · ${effortMeta(hm.panel_thinking).label} (không có model tương đương)`
+            : isDegraded
+              ? `Tự động · ${effortMeta(hm.panel_thinking).label} (${modelMeta(hm.panel_model).short} đang nghẽn upstream)`
+              : `${modelMeta(hm.panel_model).name} · ${effortMeta(hm.panel_thinking).label}`;
+          return `<span class="host-mode-text" title="${escapeHtml(hm.raw_model)}">${ICON_LINK}<span>Antigravity: <strong>${escapeHtml(hm.label)}${escapeHtml(effort)}</strong> → Gemini Web: <strong>${escapeHtml(target)}</strong></span></span>`;
+        })()
+      : isPinned
+        ? `<span class="host-mode-text">${ICON_LINK}<span>Phiên đang ghim</span></span>`
+        : `<span class="host-mode-text">${ICON_ALERT}<span>${escapeHtml(state.syncTranscript ? "Chưa ghim phiên" : "Chat độc lập")}</span></span>`;
+
+  const riskBadges = [];
+  if (hasDegraded) {
+    const shortNames = degradedList.map((m) => modelMeta(m).short).join(", ");
+    riskBadges.push(
+      `<span class="risk-pill critical" title="Model đang lỗi upstream: ${escapeHtml(degradedList.join(", "))}">${escapeHtml(shortNames)} nghẽn</span>`
+    );
+  }
+  if (needsRecycle) {
+    riskBadges.push(
+      `<span class="risk-pill warn" title="Kết nối HTTP/2 chạy lâu/idle quá ngưỡng — sẽ tự làm mới sạch">Kết nối cũ</span>`
+    );
+  }
+  if (cookieRisk) {
+    riskBadges.push(
+      `<span class="risk-pill warn" title="Cookie phiên sắp cần làm mới">Cookie sắp xoay</span>`
+    );
+  }
+  if (advLevel !== "ok" && adv?.pill_risk_summary && !hasDegraded && !needsRecycle && !cookieRisk) {
+    riskBadges.push(
+      `<span class="risk-pill ${escapeHtml(advLevel)}" title="${escapeHtml(adv.primary_reason || adv.pill_risk_summary)}">${escapeHtml(adv.pill_risk_summary)}</span>`
+    );
+  }
+  const riskGroupHtml = riskBadges.length
+    ? `<span class="risk-badge-group">${riskBadges.join("")}</span>`
     : "";
+
+  const healthHtml =
+    isPinned && ch
+      ? (() => {
+          const lvl = ch.level === "critical" ? "critical" : ch.level === "warn" ? "warn" : "ok";
+          const pctRound = Math.round(Number(ch.usage_pct || 0));
+          const estK = Math.round(Number(ch.estimated_tokens || 0) / 1000);
+          const ceilK = Math.round(Number(ch.ceiling_tokens || 400000) / 1000);
+          const compactBtn = ch.near_limit
+            ? `<button type="button" id="btnTriggerCompactBar" class="btn-compact-mini" title="Tạo phiên Antigravity mới kèm bản bàn giao ngữ cảnh gọn">Sang phiên mới gọn</button>`
+            : "";
+          return `<span class="ctx-health-group"><span class="ctx-health-pill ${lvl}" title="Ước lượng ngữ cảnh kể từ checkpoint gần nhất: ~${estK}k / ${ceilK}k tokens (${ch.active_steps} bước)">Ngữ cảnh AGY: ${pctRound}%</span>${compactBtn}</span>`;
+        })()
+      : "";
 
   const on = state.mirrorMode;
   bar.style.display = "flex";
+  bar.className =
+    "host-mode-bar" +
+    (advLevel === "critical" ? " risk-critical" : advLevel === "warn" ? " risk-warn" : "");
   bar.innerHTML = `
     ${leftHtml}
     <div class="host-mode-actions">
+      ${riskGroupHtml}
       ${healthHtml}
-      ${hm ? `<button type="button" id="btnMirrorToggle" class="top-btn ${on ? "active" : ""}" title="Tự động đổi model/thinking của Gemini Web theo Antigravity">${on ? "Đồng bộ: BẬT" : "Đồng bộ: TẮT"}</button>` : ""}
+      ${isPinned && hm ? `<button type="button" id="btnMirrorToggle" class="top-btn ${on ? "active" : ""}" title="Tự động đổi model/thinking của Gemini Web theo Antigravity">${on ? "Đồng bộ: BẬT" : "Đồng bộ: TẮT"}</button>` : ""}
     </div>
   `;
   const btnMirror = el("btnMirrorToggle");
@@ -4406,6 +5807,7 @@ function render() {
   renderSettingsPopover();
   renderDrawer();
   renderHistoryDrawer();
+  renderRoutingAdvisorModal();
   renderCompactModal();
 }
 

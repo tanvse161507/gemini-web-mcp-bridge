@@ -159,6 +159,24 @@ class TestUiBundle(unittest.TestCase):
             "/browser",
             "/schedule",
             "/compact",
+            # M4 Pre-Reasoning Advisor, Pill Preflight & Stream Polling Resilience hooks
+            "routingAdvisorModal",
+            "app_preflight_check",
+            "switch_model_and_run",
+            "handover_new_session_and_run",
+            "new_panel_thread_and_run",
+            "route_to_gemini_web_panel",
+            "route_to_agent",
+            "keep_and_run",
+            "chkAdvisorSnooze",
+            "btnCancelAdvisorModal",
+            "skipAdvisorGate",
+            "skipCompactGate",
+            "pendingUserTs",
+            "preSendCount",
+            "lastPillRiskKey",
+            "Preflight:",
+            "recovering",
         ):
             with self.subTest(hook=hook):
                 self.assertIn(hook, self.html)
