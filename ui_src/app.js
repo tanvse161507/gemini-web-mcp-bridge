@@ -6,7 +6,7 @@ import {
 import { Marked } from "marked";
 
 const ICON_SPARK = `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2l2.2 6.8L21 11l-6.8 2.2L12 20l-2.2-6.8L3 11l6.8-2.2L12 2z"/></svg>`;
-const UI_BUNDLE_VERSION = "0.5.0";
+const UI_BUNDLE_VERSION = "0.5.1";
 const ICON_LOCK = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>`;
 const ICON_ALERT = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>`;
 const ICON_FOLDER = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>`;
@@ -319,6 +319,8 @@ const state = {
   lastMirrorKey: "",
   syncingHost: false,
   bridgeVersion: "",
+  initPollTimer: null,
+  initRetryCount: 0,
 };
 
 const app = new App({ name: "Gemini Web", version: UI_BUNDLE_VERSION }, {});
@@ -335,6 +337,14 @@ function escapeHtml(str) {
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&#39;");
+}
+
+function normalizeUiErrorText(errText) {
+  const raw = String(errText ?? "").trim();
+  if (raw === "TimeoutError") {
+    return "TimeoutError: Khởi tạo kết nối Gemini Web vượt quá thời gian chờ — hãy bấm Làm mới hoặc mở ... → MCP Servers → Refresh gemini-web.";
+  }
+  return String(errText ?? "");
 }
 
 function showToast(msg, isError = false) {
@@ -556,8 +566,27 @@ function applyPayload(payload, { fromPinnedFetch = false, accountOnly = false } 
   }
   if (payload.status) state.status = payload.status;
   if (typeof payload.auth_source === "string") state.authSource = payload.auth_source;
-  if (typeof payload.error === "string") state.error = payload.error;
-  else if (payload.status === "connected") state.error = "";
+  if (typeof payload.error === "string") state.error = normalizeUiErrorText(payload.error);
+  else if (payload.status === "connected" || payload.status === "initializing") state.error = "";
+
+  if (payload.status === "connected" || payload.status === "error") {
+    state.initRetryCount = 0;
+    if (state.initPollTimer) {
+      clearTimeout(state.initPollTimer);
+      state.initPollTimer = null;
+    }
+  } else if (
+    payload.status === "initializing" &&
+    !state.busyRefresh &&
+    (state.initRetryCount || 0) < 2 &&
+    !state.initPollTimer
+  ) {
+    state.initRetryCount = (state.initRetryCount || 0) + 1;
+    state.initPollTimer = setTimeout(() => {
+      state.initPollTimer = null;
+      refreshStatus(false);
+    }, 2500);
+  }
 
   if (payload.usage_summary && typeof payload.usage_summary === "object") {
     state.usageSummary = payload.usage_summary;
@@ -1963,7 +1992,7 @@ async function selectTabConversation(cid, pinSource = "manual", silent = false) 
         conversation_id: cid,
         sync_transcript: Boolean(state.syncTranscript),
       },
-      45000
+      60000
     );
     if (reqSeq !== state.selectReqSeq) return;
     const payload = parseStructured(res);
@@ -2064,7 +2093,7 @@ async function syncHost() {
       {
         conversation_id: state.syncTranscript ? state.pinnedConversationId || "" : "",
       },
-      20000
+      25000
     );
     const payload = parseStructured(res);
     if (!payload?.ok) return;
@@ -2270,7 +2299,7 @@ async function refreshStatus(force = true) {
         conversation_id: sentCid,
         sync_transcript: Boolean(state.syncTranscript),
       },
-      45000
+      60000
     );
     if (reqSeq !== state.refreshReqSeq) return;
     const payload = parseStructured(res);
@@ -2293,7 +2322,7 @@ async function refreshStatus(force = true) {
       sentCid !== state.pinnedConversationId;
     if (!switchedMidFlight) {
       state.status = "error";
-      state.error = err?.message || String(err);
+      state.error = normalizeUiErrorText(err?.message || String(err));
     }
     showToast("Không thể làm mới trạng thái", true);
   } finally {
@@ -2553,7 +2582,7 @@ async function pollDirectChatJob(jobId) {
       state.messages.push({
         role: "assistant",
         error: true,
-        text: finalPayload.error || "Không nhận được phản hồi từ Gemini Web.",
+        text: normalizeUiErrorText(finalPayload.error || "Không nhận được phản hồi từ Gemini Web."),
       });
     }
   }
@@ -3612,7 +3641,7 @@ async function sendDirectChat(overridePayload = null) {
     let useLegacySync = false;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
-        startRes = await callTool("app_start_direct_chat", chatArgs, 30000);
+        startRes = await callTool("app_start_direct_chat", chatArgs, 45000);
         break;
       } catch (startErr) {
         const em = String(startErr?.message || startErr || "");
@@ -4251,8 +4280,16 @@ function renderTopBar() {
   if (!topBar) return;
 
   const isConnected = state.status === "connected";
-  const dotCls = isConnected ? "dot-ok" : state.status === "loading" ? "dot-wait" : "dot-err";
-  const dotTitle = isConnected ? "Đã kết nối" : state.error || "Chưa kết nối";
+  const dotCls = isConnected
+    ? "dot-ok"
+    : state.status === "loading" || state.status === "initializing"
+      ? "dot-wait"
+      : "dot-err";
+  const dotTitle = isConnected
+    ? "Đã kết nối"
+    : state.status === "initializing"
+      ? "Đang khởi tạo phiên Gemini Web..."
+      : state.error || "Chưa kết nối";
 
   const ac = state.activeConversation;
   const isPinned = Boolean(state.syncTranscript && ac && ac.id === state.pinnedConversationId);

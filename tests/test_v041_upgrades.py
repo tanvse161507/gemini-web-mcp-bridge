@@ -208,7 +208,7 @@ class TestV041Upgrades(unittest.IsolatedAsyncioTestCase):
 
     async def test_version_sync_and_ui_mismatch_banner(self) -> None:
         pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertEqual(BRIDGE_VERSION, "0.5.0")
+        self.assertEqual(BRIDGE_VERSION, "0.5.1")
         self.assertEqual(pyproject["project"]["version"], BRIDGE_VERSION)
         deps = pyproject["project"]["dependencies"]
         self.assertFalse(any(d.startswith("httpx") for d in deps))

@@ -3,9 +3,11 @@ Module lõi quản lý kết nối và phiên làm việc với Google Gemini We
 """
 
 import asyncio
+import contextvars
 import copy
 from datetime import datetime
 import hashlib
+import importlib
 import json
 import os
 from pathlib import Path
@@ -144,10 +146,110 @@ CLIENT_COOKIE_REFRESH_AGE_SEC: float = 900.0
 CLIENT_PING_TIMEOUT_SEC: float = 5.0
 MIDSTREAM_SALVAGE_POLL_ATTEMPTS: int = 3
 MIDSTREAM_SALVAGE_POLL_DELAY_SEC: float = 1.5
+def _env_float(name: str, default: float, min_val: float = 1.0) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(min_val, float(raw))
+    except ValueError:
+        return default
+
+
 MODEL_DEGRADED_COOLDOWN_SEC: float = 180.0
-CLIENT_INIT_TIMEOUT_SEC: float = 12.0
+CLIENT_INIT_TIMEOUT_SEC: float = _env_float("GEMINI_WEB_INIT_TIMEOUT_SEC", 35.0, min_val=10.0)
+CLIENT_INIT_RPC_TIMEOUT_SEC: float = _env_float("GEMINI_WEB_INIT_RPC_TIMEOUT_SEC", 15.0, min_val=5.0)
+STATUS_LOCK_WAIT_TIMEOUT_SEC: float = _env_float("GEMINI_WEB_STATUS_WAIT_SEC", 8.0, min_val=1.0)
+REMOTE_CHAT_READ_TIMEOUT_SEC: float = _env_float("GEMINI_WEB_READ_CHAT_TIMEOUT_SEC", 25.0, min_val=5.0)
 STATUS_CACHE_TTL_SEC: float = 45.0
 COOKIE_MEM_CACHE_TTL_SEC: float = 60.0
+
+_SKIP_UPSTREAM_SYNC_BROWSER_SCAN: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_SKIP_UPSTREAM_SYNC_BROWSER_SCAN", default=False
+)
+
+
+def _install_upstream_cookie_scan_guard() -> bool:
+    """
+    Chặn quét SQLite trình duyệt đồng bộ lặp lại bên trong `gemini_webapi.utils.get_access_token`
+    khi `gemini2anti` đã đọc cookie ở background thread (`to_thread`). Không sửa file trong `.venv`.
+    """
+    try:
+        _gat = importlib.import_module("gemini_webapi.utils.get_access_token")
+
+        orig = getattr(_gat, "load_browser_cookies", None)
+        if not callable(orig):
+            return False
+        if getattr(orig, "_gemini2anti_guarded", False):
+            return True
+
+        def _guarded_load_browser_cookies(*args: Any, **kwargs: Any) -> Any:
+            if _SKIP_UPSTREAM_SYNC_BROWSER_SCAN.get():
+                return {}
+            return orig(*args, **kwargs)
+
+        _guarded_load_browser_cookies._gemini2anti_guarded = True  # type: ignore[attr-defined]
+        _guarded_load_browser_cookies._orig_loader = orig  # type: ignore[attr-defined]
+        _gat.load_browser_cookies = _guarded_load_browser_cookies
+        return True
+    except Exception:
+        return False
+
+
+_FAST_INIT_RPC_METHODS = (
+    "_init_rpc",
+    "_fetch_user_status",
+    "_fetch_preferences",
+    "_sync_activity",
+    "_fetch_recent_chats",
+    "_fetch_usage_info",
+    "_fetch_quota",
+    "_fetch_extra_quota",
+    "_fetch_abuse_status",
+)
+
+
+def _attach_fast_init_rpc(
+    cand_client: Any,
+    phase_box: Dict[str, str],
+    rpc_timeout_sec: float,
+) -> None:
+    """Song song hóa các RPC hậu-init không phụ thuộc nhau và giới hạn timeout riêng."""
+    if not all(callable(getattr(cand_client, m, None)) for m in _FAST_INIT_RPC_METHODS):
+        return
+
+    async def _fast_init_rpc() -> None:
+        phase_box["phase"] = "init_rpc"
+        await cand_client._fetch_user_status()
+        acc_name = getattr(getattr(cand_client, "account_status", None), "name", "")
+        if acc_name == "UNAUTHENTICATED":
+            return
+
+        async def _quota_chain() -> None:
+            await cand_client._fetch_usage_info()
+            await cand_client._fetch_quota()
+            await cand_client._fetch_extra_quota()
+
+        secondary_tasks = [
+            asyncio.create_task(_quota_chain()),
+            asyncio.create_task(cand_client._fetch_preferences()),
+            asyncio.create_task(cand_client._sync_activity()),
+            asyncio.create_task(cand_client._fetch_recent_chats()),
+            asyncio.create_task(cand_client._fetch_abuse_status()),
+        ]
+        done, pending = await asyncio.wait(
+            secondary_tasks, timeout=max(1.0, float(rpc_timeout_sec))
+        )
+        if pending:
+            for t in pending:
+                t.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            cand_client._degraded_rpc = True
+        for t in done:
+            if not t.cancelled() and t.exception() is not None:
+                cand_client._degraded_rpc = True
+
+    cand_client._init_rpc = _fast_init_rpc
 
 _AUTO_MODEL_ALIASES = frozenset({
     "",
@@ -1515,6 +1617,7 @@ class GeminiWebBridge:
         self._client_cookie_checked_at: float = 0.0
         self._client_turns_count: int = 0
         self._inflight_turns: int = 0
+        self._init_in_progress: int = 0
         self._ensure_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
         from gemini2anti.web_context_budget import WebSessionBudgetTracker
 
@@ -2201,175 +2304,198 @@ class GeminiWebBridge:
         và gắn lại `metadata`/`model` cho các `ChatSession` đang sống.
         """
         need_fresh_disk_cookies = force_refresh if refresh_cookies is None else bool(refresh_cookies)
-        async with self._lock:
-            preserved_sessions: Dict[str, Tuple[List[Any], Any]] = {}
-            if self._client and not force_refresh:
-                acc_name = getattr(getattr(self._client, "account_status", None), "name", "")
-                is_running = bool(getattr(self._client, "_running", False))
-                has_usage = bool(getattr(self._client, "usage_info", None))
-                if is_running and acc_name != "UNAUTHENTICATED" and has_usage:
-                    return self._client
-                for sid, old_sess in self._sessions.items():
-                    old_meta = list(getattr(old_sess, "metadata", None) or [])
-                    old_model = getattr(old_sess, "model", None)
-                    preserved_sessions[sid] = (old_meta, old_model)
-                try:
-                    await asyncio.wait_for(self._client.close(), timeout=3.0)
-                except Exception:
-                    pass
-                self._client = None
-            elif self._client and force_refresh:
-                for sid, old_sess in self._sessions.items():
-                    old_meta = list(getattr(old_sess, "metadata", None) or [])
-                    old_model = getattr(old_sess, "model", None)
-                    preserved_sessions[sid] = (old_meta, old_model)
-                try:
-                    await asyncio.wait_for(self._client.close(), timeout=3.0)
-                except Exception:
-                    pass
-                self._client = None
-            elif self._sessions:
-                for sid, old_sess in self._sessions.items():
-                    old_meta = list(getattr(old_sess, "metadata", None) or [])
-                    old_model = getattr(old_sess, "model", None)
-                    preserved_sessions[sid] = (old_meta, old_model)
-
-            used_mem_cookie_cache = bool(
-                not need_fresh_disk_cookies
-                and self._cookie_mem_cache is not None
-                and (time.monotonic() - self._cookie_mem_cache[0]) < COOKIE_MEM_CACHE_TTL_SEC
-            )
-            if used_mem_cookie_cache and self._cookie_mem_cache is not None:
-                _, raw_cookies, cookie_source = self._cookie_mem_cache
-            else:
-                raw_cookies, cookie_source = await asyncio.to_thread(get_browser_cookie_list)
-                if raw_cookies:
-                    self._cookie_mem_cache = (time.monotonic(), raw_cookies, cookie_source)
-            psid = psidts = psidcc = None
-            source = ""
-            filtered_cookies: list = []
-            if raw_cookies:
-                filtered_cookies = filter_google_auth_cookies(raw_cookies)
-                creds = extract_psid_credentials_from_cookie_list(filtered_cookies)
-                if creds.get("__Secure-1PSID"):
-                    psid = creds.get("__Secure-1PSID")
-                    psidts = creds.get("__Secure-1PSIDTS")
-                    psidcc = creds.get("__Secure-1PSIDCC")
-                    source = cookie_source
-            if not psid:
-                psid, psidts, psidcc, source = await asyncio.to_thread(get_gemini_credentials)
-            if not psid:
-                raise ValueError(
-                    "Không tìm thấy Cookie đăng nhập Gemini! "
-                    "Hãy đăng nhập https://gemini.google.com trên Microsoft Edge/Chrome/Firefox "
-                    "hoặc cấu hình GEMINI_SECURE_1PSID trong file .env."
-                )
-
-            self._account_hash = hashlib.sha256(psid.encode("utf-8")).hexdigest()[:12]
-            self._auth_source = source
-            proxy = get_proxy()
-
-            def _make_client(clear_cache: bool = False) -> GeminiClient:
-                c_inst = GeminiClient(
-                    secure_1psid=psid,
-                    secure_1psidts=psidts,
-                    secure_1psidcc=psidcc,
-                    proxy=proxy,
-                )
-                if isinstance(getattr(c_inst, "_lock", None), asyncio.Lock):
-                    c_inst._lock = _ReentrantAsyncLock()
-                if filtered_cookies:
-                    jar = Cookies()
-                    for c in filtered_cookies:
-                        name = c.get("name")
-                        value = c.get("value")
-                        if not name or not value:
-                            continue
-                        jar.set(
-                            name,
-                            value,
-                            domain=c.get("domain") or ".google.com",
-                            path=c.get("path") or "/",
-                            secure=bool(c.get("secure", False)),
-                        )
-                    c_inst.cookies = jar
-                    if clear_cache:
-                        try:
-                            from gemini_webapi.utils.rotate_1psidts import clear_cookies_cache
-                            clear_cookies_cache(c_inst.cookies)
-                        except Exception:
-                            pass
-                return c_inst
-
-            # Tuần tự hóa khởi tạo / xoay cookie theo từng tài khoản
-            last_err = None
-            client = None
-            async with self._get_account_lock(self._account_hash):
-                for attempt in range(3):
-                    cand_client = None
+        self._init_in_progress += 1
+        try:
+            async with self._lock:
+                preserved_sessions: Dict[str, Tuple[List[Any], Any]] = {}
+                if self._client and not force_refresh:
+                    acc_name = getattr(getattr(self._client, "account_status", None), "name", "")
+                    is_running = bool(getattr(self._client, "_running", False))
+                    has_usage = bool(
+                        getattr(self._client, "usage_info", None)
+                        or getattr(self._client, "_degraded_rpc", False)
+                    )
+                    if is_running and acc_name != "UNAUTHENTICATED" and has_usage:
+                        return self._client
+                    for sid, old_sess in self._sessions.items():
+                        old_meta = list(getattr(old_sess, "metadata", None) or [])
+                        old_model = getattr(old_sess, "model", None)
+                        preserved_sessions[sid] = (old_meta, old_model)
                     try:
-                        cand_client = _make_client(clear_cache=bool(force_refresh or attempt > 0))
-                        await asyncio.wait_for(
-                            cand_client.init(timeout=int(CLIENT_GENERATION_TIMEOUT_SEC)),
-                            timeout=CLIENT_INIT_TIMEOUT_SEC,
-                        )
-                        if hasattr(cand_client, "watchdog_timeout"):
-                            cand_client.watchdog_timeout = WEB_STREAM_WATCHDOG_SEC
-                        acc_name = getattr(getattr(cand_client, "account_status", None), "name", "")
-                        c_src = str(getattr(cand_client, "_cookie_source", "") or "")
-                        if acc_name == "UNAUTHENTICATED" or c_src == "Guest":
+                        await asyncio.wait_for(self._client.close(), timeout=3.0)
+                    except Exception:
+                        pass
+                    self._client = None
+                elif self._client and force_refresh:
+                    for sid, old_sess in self._sessions.items():
+                        old_meta = list(getattr(old_sess, "metadata", None) or [])
+                        old_model = getattr(old_sess, "model", None)
+                        preserved_sessions[sid] = (old_meta, old_model)
+                    try:
+                        await asyncio.wait_for(self._client.close(), timeout=3.0)
+                    except Exception:
+                        pass
+                    self._client = None
+                elif self._sessions:
+                    for sid, old_sess in self._sessions.items():
+                        old_meta = list(getattr(old_sess, "metadata", None) or [])
+                        old_model = getattr(old_sess, "model", None)
+                        preserved_sessions[sid] = (old_meta, old_model)
+
+                used_mem_cookie_cache = bool(
+                    not need_fresh_disk_cookies
+                    and self._cookie_mem_cache is not None
+                    and (time.monotonic() - self._cookie_mem_cache[0]) < COOKIE_MEM_CACHE_TTL_SEC
+                )
+                if used_mem_cookie_cache and self._cookie_mem_cache is not None:
+                    _, raw_cookies, cookie_source = self._cookie_mem_cache
+                else:
+                    raw_cookies, cookie_source = await asyncio.to_thread(get_browser_cookie_list)
+                    if raw_cookies:
+                        self._cookie_mem_cache = (time.monotonic(), raw_cookies, cookie_source)
+                psid = psidts = psidcc = None
+                source = ""
+                filtered_cookies: list = []
+                if raw_cookies:
+                    filtered_cookies = filter_google_auth_cookies(raw_cookies)
+                    creds = extract_psid_credentials_from_cookie_list(filtered_cookies)
+                    if creds.get("__Secure-1PSID"):
+                        psid = creds.get("__Secure-1PSID")
+                        psidts = creds.get("__Secure-1PSIDTS")
+                        psidcc = creds.get("__Secure-1PSIDCC")
+                        source = cookie_source
+                if not psid:
+                    psid, psidts, psidcc, source = await asyncio.to_thread(get_gemini_credentials)
+                if not psid:
+                    raise ValueError(
+                        "Không tìm thấy Cookie đăng nhập Gemini! "
+                        "Hãy đăng nhập https://gemini.google.com trên Microsoft Edge/Chrome/Firefox "
+                        "hoặc cấu hình GEMINI_SECURE_1PSID trong file .env."
+                    )
+
+                self._account_hash = hashlib.sha256(psid.encode("utf-8")).hexdigest()[:12]
+                self._auth_source = source
+                proxy = get_proxy()
+                _install_upstream_cookie_scan_guard()
+
+                def _make_client(clear_cache: bool = False) -> GeminiClient:
+                    c_inst = GeminiClient(
+                        secure_1psid=psid,
+                        secure_1psidts=psidts,
+                        secure_1psidcc=psidcc,
+                        proxy=proxy,
+                    )
+                    if isinstance(getattr(c_inst, "_lock", None), asyncio.Lock):
+                        c_inst._lock = _ReentrantAsyncLock()
+                    if filtered_cookies:
+                        jar = Cookies()
+                        for c in filtered_cookies:
+                            name = c.get("name")
+                            value = c.get("value")
+                            if not name or not value:
+                                continue
+                            jar.set(
+                                name,
+                                value,
+                                domain=c.get("domain") or ".google.com",
+                                path=c.get("path") or "/",
+                                secure=bool(c.get("secure", False)),
+                            )
+                        c_inst.cookies = jar
+                        if clear_cache:
                             try:
                                 from gemini_webapi.utils.rotate_1psidts import clear_cookies_cache
-                                clear_cookies_cache(cand_client.cookies)
+                                clear_cookies_cache(c_inst.cookies)
                             except Exception:
                                 pass
-                            raise RuntimeError(
-                                "Phiên đăng nhập Google Gemini Web trên trình duyệt đã hết hạn hoặc chưa xác thực. "
-                                "Hãy mở https://gemini.google.com/app trên Firefox, nhấn F5 tải lại trang rồi bấm Làm mới."
+                    return c_inst
+
+                # Tuần tự hóa khởi tạo / xoay cookie theo từng tài khoản
+                last_err = None
+                client = None
+                async with self._get_account_lock(self._account_hash):
+                    for attempt in range(3):
+                        cand_client = None
+                        phase_box = {"phase": "cookie_token"}
+                        try:
+                            cand_client = _make_client(clear_cache=bool(force_refresh or attempt > 0))
+                            _attach_fast_init_rpc(
+                                cand_client, phase_box, float(CLIENT_INIT_RPC_TIMEOUT_SEC)
                             )
-                        client = cand_client
-                        self._client = client
-                        last_err = None
-                        break
-                    except Exception as e:
-                        last_err = e
-                        if cand_client is not None:
+                            skip_scan = bool(psid and attempt < 2)
+                            tok = _SKIP_UPSTREAM_SYNC_BROWSER_SCAN.set(skip_scan)
                             try:
-                                await asyncio.wait_for(cand_client.close(), timeout=3.0)
-                            except Exception:
-                                pass
-                        if attempt < 2:
-                            await asyncio.sleep(1.0 * (attempt + 1))
+                                await asyncio.wait_for(
+                                    cand_client.init(timeout=int(CLIENT_GENERATION_TIMEOUT_SEC)),
+                                    timeout=float(CLIENT_INIT_TIMEOUT_SEC),
+                                )
+                            except (asyncio.TimeoutError, TimeoutError, GeminiTimeoutError) as te:
+                                raise GeminiTimeoutError(
+                                    f"TimeoutError: Khởi tạo phiên Gemini Web vượt quá "
+                                    f"{float(CLIENT_INIT_TIMEOUT_SEC):.0f}s (pha: {phase_box['phase']}). "
+                                    "Hãy kiểm tra kết nối mạng hoặc bấm Làm mới."
+                                ) from te
+                            finally:
+                                _SKIP_UPSTREAM_SYNC_BROWSER_SCAN.reset(tok)
+                            if hasattr(cand_client, "watchdog_timeout"):
+                                cand_client.watchdog_timeout = WEB_STREAM_WATCHDOG_SEC
+                            acc_name = getattr(getattr(cand_client, "account_status", None), "name", "")
+                            c_src = str(getattr(cand_client, "_cookie_source", "") or "")
+                            if acc_name == "UNAUTHENTICATED" or c_src == "Guest":
+                                try:
+                                    from gemini_webapi.utils.rotate_1psidts import clear_cookies_cache
+                                    clear_cookies_cache(cand_client.cookies)
+                                except Exception:
+                                    pass
+                                raise RuntimeError(
+                                    "Phiên đăng nhập Google Gemini Web trên trình duyệt đã hết hạn hoặc chưa xác thực. "
+                                    "Hãy mở https://gemini.google.com/app trên Firefox, nhấn F5 tải lại trang rồi bấm Làm mới."
+                                )
+                            client = cand_client
+                            self._client = client
+                            last_err = None
+                            break
+                        except Exception as e:
+                            last_err = e
+                            if cand_client is not None:
+                                try:
+                                    await asyncio.wait_for(cand_client.close(), timeout=3.0)
+                                except Exception:
+                                    pass
+                            if attempt < 2:
+                                await asyncio.sleep(1.0 * (attempt + 1))
 
-            if last_err is not None or client is None:
-                raise last_err or RuntimeError("Không thể khởi tạo GeminiClient")
+                if last_err is not None or client is None:
+                    raise last_err or RuntimeError("Không thể khởi tạo GeminiClient")
 
-            now_init = time.monotonic()
-            self._client_created_at = now_init
-            self._client_last_used_at = now_init
-            self._client_turns_count = 0
-            if not used_mem_cookie_cache or self._client_cookie_checked_at <= 0.0:
-                self._client_cookie_checked_at = now_init
+                now_init = time.monotonic()
+                self._client_created_at = now_init
+                self._client_last_used_at = now_init
+                self._client_turns_count = 0
+                if not used_mem_cookie_cache or self._client_cookie_checked_at <= 0.0:
+                    self._client_cookie_checked_at = now_init
 
-            try:
-                models = client.list_models()
-                if models:
-                    self._available_models = [m.model_name for m in models]
-            except Exception:
-                pass
+                try:
+                    models = client.list_models()
+                    if models:
+                        self._available_models = [m.model_name for m in models]
+                except Exception:
+                    pass
 
-            if preserved_sessions:
-                rebound: Dict[str, Any] = {}
-                for sid, (old_meta, old_model) in preserved_sessions.items():
-                    if old_model is None and self._session_model_tags.get(sid):
-                        old_model = self._resolve_model(client, self._session_model_tags[sid])
-                    rebound[sid] = client.start_chat(metadata=old_meta, model=old_model)
-                self._sessions = rebound
+                if preserved_sessions:
+                    rebound: Dict[str, Any] = {}
+                    for sid, (old_meta, old_model) in preserved_sessions.items():
+                        if old_model is None and self._session_model_tags.get(sid):
+                            old_model = self._resolve_model(client, self._session_model_tags[sid])
+                        rebound[sid] = client.start_chat(metadata=old_meta, model=old_model)
+                    self._sessions = rebound
 
-            if getattr(self._client, "usage_info", None):
-                self._snapshot_status_from_client(self._client)
+                if getattr(self._client, "usage_info", None) or getattr(self._client, "_degraded_rpc", False):
+                    self._snapshot_status_from_client(self._client)
 
-            return self._client
+                return self._client
+        finally:
+            self._init_in_progress = max(0, self._init_in_progress - 1)
 
     def _snapshot_status_from_client(self, client: Any) -> Dict[str, Any]:
         quotas_info: Dict[str, Any] = {}
@@ -2432,6 +2558,7 @@ class GeminiWebBridge:
             "usage_summary": usage_summary,
             "degraded_models": self.list_degraded_models(),
             "circuit_breakers": self.get_circuit_breaker_summary(),
+            "degraded_rpc": bool(getattr(client, "_degraded_rpc", False)),
         }
         if ui:
             result["usage_info"] = ui
@@ -2440,9 +2567,15 @@ class GeminiWebBridge:
         self._status_cache_acct = self._account_hash
         return result
 
-    async def get_status(self, force_refresh: bool = False) -> Dict[str, Any]:
+    async def get_status(
+        self,
+        force_refresh: bool = False,
+        wait_timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
         """
         Lấy thông tin trạng thái tài khoản, quota (cache TTL ngắn), circuit breaker và model khả dụng.
+        Khi `wait_timeout` được truyền và `init_client` đang chạy chậm, trả nhanh trạng thái
+        `initializing` (hoặc cache cũ) để không chặn UI.
         """
         if (
             not force_refresh
@@ -2457,8 +2590,98 @@ class GeminiWebBridge:
             cached["circuit_breakers"] = self.get_circuit_breaker_summary()
             return cached
 
-        client = await self.init_client(force_refresh=force_refresh, refresh_cookies=force_refresh)
-        if not getattr(client, "usage_info", None) and not force_refresh:
+        if not force_refresh and (self._lock.locked() or self._init_in_progress > 0):
+            if self._status_cache is not None:
+                cached = dict(self._status_cache)
+                cached["initializing"] = True
+                cached["degraded_models"] = self.list_degraded_models()
+                cached["circuit_breakers"] = self.get_circuit_breaker_summary()
+                return cached
+            if wait_timeout is not None and wait_timeout > 0:
+                init_task = asyncio.create_task(
+                    self.init_client(force_refresh=False, refresh_cookies=False)
+                )
+
+                def _consume_bg_err(t: asyncio.Task) -> None:
+                    if not t.cancelled():
+                        try:
+                            t.exception()
+                        except BaseException:
+                            pass
+
+                init_task.add_done_callback(_consume_bg_err)
+                try:
+                    client = await asyncio.wait_for(
+                        asyncio.shield(init_task), timeout=float(wait_timeout)
+                    )
+                    return self._snapshot_status_from_client(client)
+                except (asyncio.TimeoutError, TimeoutError):
+                    if not init_task.done():
+                        return {
+                            "status": "initializing",
+                            "initializing": True,
+                            "auth_source": self._auth_source,
+                            "abuse_status": "clean",
+                            "quotas": {},
+                            "available_models": list(self._available_models),
+                            "default_model": get_default_model(),
+                            "usage_summary": {
+                                "tier_label": "Google Gemini Web (Đang khởi tạo...)",
+                                "current_5h": {},
+                                "weekly": {},
+                                "ai_credits_remaining": None,
+                            },
+                            "degraded_models": self.list_degraded_models(),
+                            "circuit_breakers": self.get_circuit_breaker_summary(),
+                        }
+                    client = init_task.result()
+                    return self._snapshot_status_from_client(client)
+
+        if wait_timeout is not None and wait_timeout > 0 and not force_refresh:
+            init_task = asyncio.create_task(
+                self.init_client(force_refresh=False, refresh_cookies=False)
+            )
+
+            def _consume_bg_err2(t: asyncio.Task) -> None:
+                if not t.cancelled():
+                    try:
+                        t.exception()
+                    except BaseException:
+                        pass
+
+            init_task.add_done_callback(_consume_bg_err2)
+            try:
+                client = await asyncio.wait_for(
+                    asyncio.shield(init_task), timeout=float(wait_timeout)
+                )
+            except (asyncio.TimeoutError, TimeoutError):
+                if not init_task.done():
+                    return {
+                        "status": "initializing",
+                        "initializing": True,
+                        "auth_source": self._auth_source,
+                        "abuse_status": "clean",
+                        "quotas": {},
+                        "available_models": list(self._available_models),
+                        "default_model": get_default_model(),
+                        "usage_summary": {
+                            "tier_label": "Google Gemini Web (Đang khởi tạo...)",
+                            "current_5h": {},
+                            "weekly": {},
+                            "ai_credits_remaining": None,
+                        },
+                        "degraded_models": self.list_degraded_models(),
+                        "circuit_breakers": self.get_circuit_breaker_summary(),
+                    }
+                client = init_task.result()
+        else:
+            client = await self.init_client(force_refresh=force_refresh, refresh_cookies=force_refresh)
+
+        if (
+            not getattr(client, "usage_info", None)
+            and not getattr(client, "_degraded_rpc", False)
+            and not force_refresh
+        ):
             client = await self.init_client(force_refresh=True, refresh_cookies=True)
         return self._snapshot_status_from_client(client)
 
@@ -3168,14 +3391,28 @@ class GeminiWebBridge:
         clean_cid = (cid or "").strip()
         if not clean_cid.startswith("c_"):
             return {"ok": False, "cid": clean_cid, "error": "Mã cuộc trò chuyện Gemini Web không hợp lệ."}
-        client = await self.ensure_healthy_client()
+        try:
+            client = await self.ensure_healthy_client()
+        except (asyncio.TimeoutError, TimeoutError, GeminiTimeoutError):
+            return {
+                "ok": False,
+                "cid": clean_cid,
+                "retryable": True,
+                "error": (
+                    f"TimeoutError: Kết nối lại Gemini Web vượt quá thời gian chờ "
+                    f"({float(CLIENT_INIT_TIMEOUT_SEC):.0f}s). Vui lòng thử lại."
+                ),
+            }
         read_fn = getattr(client, "read_chat", None)
         if not callable(read_fn):
             return {"ok": False, "cid": clean_cid, "error": "Phiên bản gemini_webapi chưa hỗ trợ read_chat."}
         self._inflight_turns += 1
         self._client_last_used_at = time.monotonic()
         try:
-            hist = await asyncio.wait_for(read_fn(clean_cid, limit=max(1, min(int(limit), 30))), timeout=20.0)
+            hist = await asyncio.wait_for(
+                read_fn(clean_cid, limit=max(1, min(int(limit), 30))),
+                timeout=float(REMOTE_CHAT_READ_TIMEOUT_SEC),
+            )
             if hist is None:
                 return {"ok": False, "cid": clean_cid, "error": "Không đọc được nội dung cuộc trò chuyện (có thể đã bị xóa)."}
             raw_turns = list(getattr(hist, "turns", None) or [])
@@ -3191,6 +3428,16 @@ class GeminiWebBridge:
                     }
                 )
             return {"ok": True, "cid": clean_cid, "turns": turns_chrono}
+        except (asyncio.TimeoutError, TimeoutError, GeminiTimeoutError):
+            return {
+                "ok": False,
+                "cid": clean_cid,
+                "retryable": True,
+                "error": (
+                    f"TimeoutError: Đọc lịch sử hội thoại Gemini Web vượt quá thời gian chờ "
+                    f"({float(REMOTE_CHAT_READ_TIMEOUT_SEC):.0f}s). Vui lòng thử lại."
+                ),
+            }
         finally:
             self._inflight_turns = max(0, self._inflight_turns - 1)
             self._client_last_used_at = time.monotonic()

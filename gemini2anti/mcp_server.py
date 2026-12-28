@@ -29,6 +29,8 @@ except (ImportError, ModuleNotFoundError):
 from gemini2anti import __version__ as BRIDGE_VERSION
 from gemini2anti.client import (
     bridge,
+    GeminiTimeoutError,
+    STATUS_LOCK_WAIT_TIMEOUT_SEC,
     is_transient_network_error,
     load_panel_prefs,
     save_panel_prefs,
@@ -136,9 +138,21 @@ class _AbortedByResetError(RuntimeError):
     """Internal marker so aborted-by-reset results are formatted cleanly without caching."""
 
 
-def _format_exc(exc: BaseException) -> str:
-    """Đảm bảo các exception có message rỗng (như `TimeoutError()`) luôn hiển thị rõ tên lớp."""
-    return str(exc).strip() or type(exc).__name__
+def _format_exc(exc: BaseException, phase: str = "") -> str:
+    """Đảm bảo exception rỗng (như `TimeoutError()`) luôn hiển thị kèm tên pha và hướng dẫn."""
+    msg = str(exc).strip()
+    if msg:
+        return msg
+    name = type(exc).__name__
+    clean_phase = " ".join((phase or "").split())[:80]
+    if isinstance(exc, (TimeoutError, GeminiTimeoutError)):
+        suffix = f" (pha: {clean_phase})" if clean_phase else ""
+        return (
+            f"TimeoutError: Thao tác kết nối Gemini Web vượt quá thời gian chờ{suffix}. "
+            "Vui lòng thử lại hoặc bấm Làm mới."
+        )
+    suffix = f" ({clean_phase})" if clean_phase else ""
+    return f"{name}: Lỗi không có thông điệp chi tiết{suffix}."
 
 
 def _get_panel_web_health(
@@ -665,6 +679,10 @@ def _safe_status_payload_from_ctx_state(
     }
     if isinstance(status.get("circuit_breakers"), dict):
         payload["circuit_breakers"] = status["circuit_breakers"]
+    if "initializing" in status:
+        payload["initializing"] = bool(status.get("initializing"))
+    if "degraded_rpc" in status:
+        payload["degraded_rpc"] = bool(status.get("degraded_rpc"))
     if ctx_state.get("error"):
         payload["error"] = ctx_state["error"]
     return payload
@@ -718,7 +736,13 @@ async def _build_panel_payload(
     context_health = ctx_state.get("context_health")
     host_mode = ctx_state.get("host_mode")
     try:
-        status = await bridge.get_status(force_refresh=force_refresh)
+        if _accepts_kwarg(bridge.get_status, "wait_timeout"):
+            status = await bridge.get_status(
+                force_refresh=force_refresh,
+                wait_timeout=None if force_refresh else STATUS_LOCK_WAIT_TIMEOUT_SEC,
+            )
+        else:
+            status = await bridge.get_status(force_refresh=force_refresh)
         ch = _get_bridge_client_health_safe()
         payload = _safe_status_payload_from_ctx_state(
             status,
@@ -744,7 +768,7 @@ async def _build_panel_payload(
         )
         return summary, payload
     except Exception as e:
-        err_txt = _format_exc(e)
+        err_txt = _format_exc(e, phase="tải trạng thái Panel")
         logger.error(f"Lỗi khi tải trạng thái Gemini Web panel: {err_txt}")
         ch = _get_bridge_client_health_safe()
         chat_hist = ctx_state.get("chat_history") or []
@@ -2449,7 +2473,7 @@ async def _execute_direct_chat_core(
     except asyncio.CancelledError:
         return _cancelled_result()
     except Exception as e:
-        err_txt = _format_exc(e)
+        err_txt = _format_exc(e, phase=str(live_box.get("stage") or "direct_chat"))
         logger.error(f"Lỗi app_direct_chat: {err_txt}")
         return mcp_types.CallToolResult(
             content=[mcp_types.TextContent(type="text", text=f"Lỗi Gemini Web: {err_txt}")],
@@ -2589,10 +2613,12 @@ async def app_start_direct_chat(
                 is_error=True,
             )
         except Exception as e:
+            err_txt = _format_exc(e, phase=str(job.get("stage") or "app_start_direct_chat"))
+            logger.error(f"Lỗi background job {job_id}: {err_txt}")
             job["status"] = "error"
             job["result"] = mcp_types.CallToolResult(
-                content=[mcp_types.TextContent(type="text", text=f"Lỗi Gemini Web: {e}")],
-                structured_content={"ok": False, "error": str(e)},
+                content=[mcp_types.TextContent(type="text", text=f"Lỗi Gemini Web: {err_txt}")],
+                structured_content={"ok": False, "error": err_txt},
                 is_error=True,
             )
         finally:
@@ -3504,7 +3530,7 @@ async def gemini_web_ask(
             coro_factory=_ask_impl,
         )
     except Exception as e:
-        err_txt = _format_exc(e)
+        err_txt = _format_exc(e, phase="gemini_web_ask")
         logger.error(f"Lỗi khi gọi gemini_web_ask: {err_txt}")
         return f"Lỗi kết nối Gemini Web: {err_txt}"
 
@@ -3702,7 +3728,7 @@ async def gemini_web_chat(
     except _AbortedByResetError as e:
         return f"Lỗi phiên chat Gemini Web: {_format_exc(e)}"
     except Exception as e:
-        err_txt = _format_exc(e)
+        err_txt = _format_exc(e, phase="gemini_web_chat")
         logger.error(f"Lỗi khi gọi gemini_web_chat: {err_txt}")
         return f"Lỗi phiên chat Gemini Web: {err_txt}"
 
@@ -3722,7 +3748,7 @@ async def gemini_web_deep_research(topic: str) -> str:
         res = await bridge.deep_research(topic=topic)
         return res.get("result", "")
     except Exception as e:
-        err_txt = _format_exc(e)
+        err_txt = _format_exc(e, phase="deep_research")
         logger.error(f"Lỗi khi chạy deep_research: {err_txt}")
         return f"Lỗi Deep Research: {err_txt}"
 
@@ -3745,7 +3771,7 @@ async def gemini_web_account_info() -> str:
             indent=2,
         )
     except Exception as e:
-        return f"Lỗi kiểm tra thông tin tài khoản: {_format_exc(e)}"
+        return f"Lỗi kiểm tra thông tin tài khoản: {_format_exc(e, phase='account_info')}"
 
 
 @mcp.tool()
