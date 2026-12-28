@@ -2282,6 +2282,80 @@
       cursor: pointer;
       user-select: none;
     }
+
+    /* Quota optimization: Patch readiness, Patch-First toggle & Session Telemetry */
+    .patch-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 10.5px;
+      font-weight: 600;
+      white-space: nowrap;
+      border: 1px solid var(--border);
+      background: var(--bg-surface);
+      color: var(--fg-muted);
+    }
+    .patch-badge.ready {
+      border-color: rgba(34, 197, 94, 0.45);
+      background: var(--ok-soft);
+      color: var(--ok);
+    }
+    .patch-badge.outline {
+      border-color: rgba(245, 158, 11, 0.45);
+      background: var(--warn-soft);
+      color: var(--warn);
+    }
+    .btn-patch-toggle.active {
+      border-color: rgba(34, 197, 94, 0.55);
+      background: var(--ok-soft);
+      color: var(--ok);
+      font-weight: 650;
+    }
+    .btn-compact-mini.subtle {
+      background: var(--bg-elevated);
+      color: var(--fg-muted);
+      border-color: var(--border-strong);
+    }
+    .telemetry-card {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 8px 9px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--bg-surface);
+      font-size: 11px;
+    }
+    .telemetry-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 4px 10px;
+    }
+    .telemetry-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      color: var(--fg-muted);
+    }
+    .telemetry-row strong {
+      color: var(--fg);
+      font-family: var(--mono);
+      font-size: 10.5px;
+    }
+    .telemetry-sep {
+      border-top: 1px dashed var(--border);
+      padding-top: 5px;
+      margin-top: 2px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      color: var(--ok);
+      font-weight: 600;
+    }
   </style>
 </head>
 <body>
@@ -2304,6 +2378,7 @@
           <select id="composerModelSelect" class="toolbar-select" title="Chọn Model Gemini Web"></select>
           <select id="composerEffortSelect" class="toolbar-select" title="Cấp độ tư duy"></select>
           <button type="button" id="btnAttachContext" class="toolbar-icon-btn" title="Add Context (Files, Folder, Mentions, Actions, Browser, Drive)">+ Ngữ cảnh</button>
+          <button type="button" id="btnTogglePatchMode" class="toolbar-icon-btn btn-patch-toggle" title="Ép Gemini Web xuất Unified Diff / code áp trực tiếp + lệnh kiểm thử (tiết kiệm quota Antigravity)">Patch</button>
           <button type="button" id="btnResetChat" class="toolbar-icon-btn" title="Xóa đoạn chat đang mở khỏi lịch sử"></button>
           <span class="toolbar-spacer"></span>
           <button type="button" id="btnSendAgent" class="toolbar-icon-btn" title="Giao cho Agent Antigravity thực hiện"></button>

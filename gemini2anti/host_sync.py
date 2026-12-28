@@ -9,6 +9,7 @@
 Không ghi/sửa bất kỳ file nào của Antigravity.
 """
 
+from collections import deque
 import json
 import math
 import os
@@ -25,9 +26,42 @@ FULL_TRANSCRIPT_CEILING_TOKENS = 400_000
 COMPACT_TRANSCRIPT_CEILING_TOKENS = 175_000
 _CONTEXT_HEALTH_CACHE: Dict[Tuple[str, str], Tuple[int, int, bytes, Dict[str, Any]]] = {}
 _MAX_CONTEXT_HEALTH_CACHE = 64
+_SESSION_TELEMETRY_CACHE: Dict[Tuple[str, str], Tuple[int, int, Dict[str, Any]]] = {}
+_MAX_SESSION_TELEMETRY_CACHE = 64
 _ANNOTATION_VIEW_CACHE: Dict[str, Tuple[int, Optional[Dict[str, Any]]]] = {}
 _MAX_ANNOTATION_VIEW_CACHE = 256
 _STEP_IDX_RE = re.compile(r'"step_index"\s*:\s*(\d+)')
+
+_HEAVY_ALWAYS_FAMILIES = frozenset({"neon", "opus", "carbon", "orchestrator"})
+_HEAVY_HIGH_EFFORT_FAMILIES = frozenset({"pro", "argon", "sonnet", "gpt", "claude"})
+_HEAVY_EFFORTS = frozenset({"high", "xhigh", "extra"})
+
+_WEB_MCP_REASONING_TOOLS = frozenset({
+    "gemini_web_ask",
+    "gemini_web_chat",
+    "gemini_web_deep_research",
+})
+_WEB_MCP_PANEL_TOOLS = frozenset({"gemini_web_panel"})
+_READ_TOOL_NAMES = frozenset({
+    "read_file",
+    "find_by_name",
+    "grep_search",
+    "list_dir",
+    "view_file",
+    "view_file_outline",
+    "view_code_item",
+})
+_WRITE_TOOL_NAMES = frozenset({
+    "write_file",
+    "edit_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "write_to_file",
+})
+_COMMAND_TOOL_NAMES = frozenset({
+    "run_command",
+    "command_status",
+})
 
 _FAMILY_LABELS = {
     "neon": "Gemini Neon",
@@ -86,6 +120,11 @@ def parse_model_id(raw_model: str) -> Dict[str, Any]:
     else:
         panel_thinking = "high"
 
+    is_heavy_host = (
+        family in _HEAVY_ALWAYS_FAMILIES
+        or (family in _HEAVY_HIGH_EFFORT_FAMILIES and effort in _HEAVY_EFFORTS)
+    )
+
     label = _FAMILY_LABELS.get(family) or raw or "Không rõ"
     return {
         "raw_model": raw,
@@ -96,6 +135,7 @@ def parse_model_id(raw_model: str) -> Dict[str, Any]:
         "panel_model": panel_model,
         "panel_thinking": panel_thinking,
         "mapped": mapped,
+        "is_heavy_host": is_heavy_host,
     }
 
 
@@ -545,4 +585,189 @@ def read_context_health(conversation_id: str, threshold_pct: int = 75) -> Option
         "last_source": raw["last_source"],
         "last_type": raw["last_type"],
         "slash_literal_step": raw["slash_literal_step"],
+    }
+
+
+def _match_tool_suffix(tool_name: str, targets: frozenset) -> bool:
+    low = (tool_name or "").strip().lower()
+    if not low:
+        return False
+    if low in targets:
+        return True
+    for t in targets:
+        if low.endswith("_" + t) or low.endswith("." + t):
+            return True
+    return False
+
+
+def _safe_nonneg_int(val: Any) -> int:
+    try:
+        n = int(val or 0)
+        return n if n > 0 else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def read_session_telemetry(
+    conversation_id: str,
+    panel_chats: Optional[List[Dict[str, Any]]] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Đọc thống kê telemetry chỉ-đọc từ `transcript.jsonl` của đúng phiên `conversation_id`,
+    tách biệt tuyệt đối `panel_metrics` (Gemini Web, 0 token Antigravity) khỏi `transcript_metrics`.
+    """
+    if not conversation_id or not transcript_reader.is_user_conversation(conversation_id):
+        return None
+    tp = transcript_reader._transcript_path(conversation_id, full=False)
+    if tp is None or not tp.is_file():
+        return None
+
+    try:
+        st = tp.stat()
+    except OSError:
+        return None
+
+    cache_key = (conversation_id, str(tp))
+    cached = _SESSION_TELEMETRY_CACHE.get(cache_key)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        t_metrics = dict(cached[2])
+        if isinstance(t_metrics.get("models_used"), dict):
+            t_metrics["models_used"] = dict(t_metrics["models_used"])
+    else:
+        planner_steps = 0
+        heavy_steps = 0
+        fresh_input_tokens = 0
+        cache_read_tokens = 0
+        output_tokens = 0
+        web_mcp_reasoning_calls = 0
+        web_mcp_panel_calls = 0
+        read_calls = 0
+        write_calls = 0
+        command_calls = 0
+        latest_model = ""
+        latest_model_is_heavy = False
+        models_used: Dict[str, int] = {}
+        recent_web_window: deque = deque(maxlen=10)
+
+        try:
+            with tp.open("r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if not line or not line.strip():
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    if obj.get("source") != "MODEL" or obj.get("type") != "PLANNER_RESPONSE":
+                        continue
+
+                    planner_steps += 1
+                    fresh_input_tokens += _safe_nonneg_int(obj.get("input_tokens"))
+                    cache_read_tokens += _safe_nonneg_int(obj.get("cache_read_tokens"))
+                    output_tokens += _safe_nonneg_int(obj.get("output_tokens"))
+
+                    raw_model = obj.get("model")
+                    if isinstance(raw_model, str) and raw_model.strip():
+                        m_str = raw_model.strip()
+                        latest_model = m_str
+                        models_used[m_str] = models_used.get(m_str, 0) + 1
+                        is_h = bool(parse_model_id(m_str).get("is_heavy_host"))
+                        latest_model_is_heavy = is_h
+                        if is_h:
+                            heavy_steps += 1
+
+                    step_web_calls = 0
+                    tool_calls = obj.get("tool_calls")
+                    if isinstance(tool_calls, list):
+                        for tc in tool_calls:
+                            if not isinstance(tc, dict):
+                                continue
+                            t_name = str(tc.get("name") or "").strip()
+                            eff_name = t_name
+                            if t_name == "call_mcp_tool":
+                                args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                                sub_name = transcript_reader._decode_arg_str(args.get("ToolName"))
+                                if sub_name:
+                                    eff_name = sub_name
+
+                            if _match_tool_suffix(eff_name, _WEB_MCP_REASONING_TOOLS):
+                                web_mcp_reasoning_calls += 1
+                                step_web_calls += 1
+                            elif _match_tool_suffix(eff_name, _WEB_MCP_PANEL_TOOLS):
+                                web_mcp_panel_calls += 1
+                            elif _match_tool_suffix(t_name, _READ_TOOL_NAMES):
+                                read_calls += 1
+                            elif _match_tool_suffix(t_name, _WRITE_TOOL_NAMES):
+                                write_calls += 1
+                            elif _match_tool_suffix(t_name, _COMMAND_TOOL_NAMES):
+                                command_calls += 1
+
+                    recent_web_window.append(step_web_calls)
+        except OSError:
+            return None
+
+        recent_window_web_mcp_calls = sum(recent_web_window)
+        t_metrics = {
+            "planner_steps": planner_steps,
+            "heavy_steps": heavy_steps,
+            "latest_model": latest_model,
+            "latest_model_is_heavy": latest_model_is_heavy,
+            "models_used": models_used,
+            "fresh_input_tokens": fresh_input_tokens,
+            "cache_read_tokens": cache_read_tokens,
+            "output_tokens": output_tokens,
+            "web_mcp_reasoning_calls": web_mcp_reasoning_calls,
+            "web_mcp_panel_calls": web_mcp_panel_calls,
+            "read_calls": read_calls,
+            "write_calls": write_calls,
+            "command_calls": command_calls,
+            "recent_window_web_mcp_calls": recent_window_web_mcp_calls,
+        }
+        cache_copy = dict(t_metrics)
+        cache_copy["models_used"] = dict(models_used)
+        if len(_SESSION_TELEMETRY_CACHE) >= _MAX_SESSION_TELEMETRY_CACHE:
+            _SESSION_TELEMETRY_CACHE.pop(next(iter(_SESSION_TELEMETRY_CACHE)), None)
+        _SESSION_TELEMETRY_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, cache_copy)
+
+    panel_user_turns = 0
+    panel_assistant_turns = 0
+    panel_total_chars = 0
+    if isinstance(panel_chats, list):
+        for msg in panel_chats:
+            if not isinstance(msg, dict):
+                continue
+            role = str(msg.get("role") or "").strip().lower()
+            if role == "user":
+                panel_user_turns += 1
+            elif role == "assistant":
+                panel_assistant_turns += 1
+            panel_total_chars += len(str(msg.get("text") or ""))
+
+    panel_metrics = {
+        "panel_user_turns": panel_user_turns,
+        "panel_assistant_turns": panel_assistant_turns,
+        "panel_total_chars": panel_total_chars,
+        "estimated_web_tokens_offloaded": int(math.ceil(panel_total_chars / 4.0)),
+        "antigravity_tokens_cost": 0,
+    }
+
+    diagnostics = {
+        "web_delegation_gap": bool(
+            t_metrics["planner_steps"] >= 5 and t_metrics["recent_window_web_mcp_calls"] == 0
+        ),
+        "heavy_host_burn": bool(
+            t_metrics["latest_model_is_heavy"] and t_metrics["planner_steps"] >= 1
+        ),
+        "read_loop_heavy": bool(
+            t_metrics["read_calls"] >= 15 and t_metrics["web_mcp_reasoning_calls"] == 0
+        ),
+    }
+
+    return {
+        "conversation_id": conversation_id,
+        "transcript_metrics": t_metrics,
+        "panel_metrics": panel_metrics,
+        "diagnostics": diagnostics,
     }

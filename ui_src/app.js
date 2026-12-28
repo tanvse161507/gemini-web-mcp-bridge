@@ -223,6 +223,7 @@ const state = {
     sync_transcript: true,
     auto_compact_guard: true,
     compact_threshold_pct: 75,
+    patch_first_mode: false,
   },
   delegationMatrix: null,
   lastPillSignature: "",
@@ -231,6 +232,7 @@ const state = {
   savePrefsSeq: 0,
   contextHealth: null,
   webContextHealth: null,
+  sessionTelemetry: null,
   clientHealth: null,
   routingAdvisory: null,
   advisorModal: null,
@@ -633,6 +635,9 @@ function applyPayload(payload, { fromPinnedFetch = false, accountOnly = false } 
   if (payload.client_health && typeof payload.client_health === "object") {
     state.clientHealth = payload.client_health;
   }
+  if ("session_telemetry" in payload) {
+    state.sessionTelemetry = payload.session_telemetry || null;
+  }
   if (payload.routing_advisory && typeof payload.routing_advisory === "object") {
     state.routingAdvisory = payload.routing_advisory;
   }
@@ -787,6 +792,9 @@ function applyPayload(payload, { fromPinnedFetch = false, accountOnly = false } 
   }
   if (payload.client_health && typeof payload.client_health === "object") {
     state.clientHealth = payload.client_health;
+  }
+  if ("session_telemetry" in payload) {
+    state.sessionTelemetry = payload.session_telemetry || null;
   }
   if (payload.routing_advisory && typeof payload.routing_advisory === "object") {
     state.routingAdvisory = payload.routing_advisory;
@@ -1216,6 +1224,117 @@ const HEAVY_PROMPT_INDICATOR_RE =
 const REASONING_PROMPT_INDICATOR_RE =
   /(?:\b(?:architect|architecture|refactor|debug|root\s+cause|design|review|audit|plan|analy[sz]e|investigate)\b|kiến\s+trúc|phân\s+tích|tìm\s+nguyên\s+nhân|thiết\s+kế|gỡ\s+lỗi|kế\s+hoạch|suy\s+luận|phản\s+biện)/i;
 
+const HEAVY_ALWAYS_FAMILIES_LOCAL = new Set(["neon", "opus", "carbon", "orchestrator"]);
+const HEAVY_HIGH_EFFORT_FAMILIES_LOCAL = new Set(["pro", "argon", "sonnet", "gpt", "claude"]);
+const HEAVY_EFFORTS_LOCAL = new Set(["high", "xhigh", "extra"]);
+const EFFORT_SUFFIX_RE_LOCAL = /[-_ ](xhigh|extra|high|medium|low)$/i;
+const NON_CODE_FENCE_LANGS_LOCAL = new Set(["mermaid", "text", "txt", "markdown", "md"]);
+const FENCED_BLOCK_RE_LOCAL = /```([A-Za-z0-9_+-]*)[ \t]*\r?\n([\s\S]*?)```/g;
+const DIFF_HEADERS_RE_LOCAL = /^---\s+\S+[\s\S]*?^\+\+\+\s+\S+/m;
+const DIFF_HUNK_RE_LOCAL = /^@@\s+-\d+/m;
+const URL_RE_LOCAL = /https?:\/\/\S+/g;
+const TARGET_FILE_RE_LOCAL =
+  /(?<![A-Za-z0-9_/@])([A-Za-z0-9_.\-/\\]+\.(?:py|js|mjs|cjs|ts|tsx|jsx|html|css|json|md|yml|yaml|toml|sh|bat|ps1|sql|go|rs|java|kt|dart|c|cpp|h))\b/g;
+const VERIFY_CMD_RE_LOCAL =
+  /(?:\bunittest\b|\bpytest\b|\bnpm\s+run\b|\bnode\s+\S+|\bgit\s+diff\b|\bgit\s+status\b|\bcargo\s+test\b|\bgo\s+test\b|\bVerification\b|Kiểm\s+chứng)/i;
+
+function analyzeReplyPatchReadinessLocal(replyText) {
+  const text = String(replyText || "");
+  const stripped = text.trim();
+  let hasDiffFence = false;
+  let codeBlockCount = 0;
+  FENCED_BLOCK_RE_LOCAL.lastIndex = 0;
+  let m;
+  while ((m = FENCED_BLOCK_RE_LOCAL.exec(text)) !== null) {
+    const lang = String(m[1] || "").trim().toLowerCase();
+    const body = String(m[2] || "").trim();
+    if (lang === "diff") {
+      hasDiffFence = true;
+      codeBlockCount += 1;
+    } else if (NON_CODE_FENCE_LANGS_LOCAL.has(lang)) {
+      continue;
+    } else if (lang) {
+      codeBlockCount += 1;
+    } else {
+      const nonEmpty = body.split(/\r?\n/).filter((ln) => ln.trim());
+      if (nonEmpty.length >= 2) codeBlockCount += 1;
+    }
+  }
+  const hasUnifiedDiff = Boolean(
+    hasDiffFence || DIFF_HEADERS_RE_LOCAL.test(text) || DIFF_HUNK_RE_LOCAL.test(text)
+  );
+  const hasCodeBlocks = codeBlockCount > 0;
+  const noUrls = text.replace(URL_RE_LOCAL, " ");
+  const targetFiles = [];
+  const seenFiles = new Set();
+  TARGET_FILE_RE_LOCAL.lastIndex = 0;
+  let fm;
+  while ((fm = TARGET_FILE_RE_LOCAL.exec(noUrls)) !== null) {
+    const fp = String(fm[1] || "").trim();
+    const key = fp.toLowerCase();
+    if (fp && !seenFiles.has(key)) {
+      seenFiles.add(key);
+      targetFiles.push(fp);
+      if (targetFiles.length >= 12) break;
+    }
+  }
+  const hasTargetFiles = targetFiles.length > 0;
+  const hasVerifyCommands = VERIFY_CMD_RE_LOCAL.test(text);
+  let readiness = "short";
+  if (hasUnifiedDiff || (hasCodeBlocks && hasTargetFiles)) {
+    readiness = "patch_ready";
+  } else if (hasCodeBlocks) {
+    readiness = "partial";
+  } else if (cpLen(stripped) >= 120) {
+    readiness = "outline_only";
+  }
+  return {
+    has_unified_diff: hasUnifiedDiff,
+    code_block_count: codeBlockCount,
+    has_code_blocks: hasCodeBlocks,
+    target_files: targetFiles,
+    has_target_files: hasTargetFiles,
+    has_verify_commands: hasVerifyCommands,
+    readiness,
+  };
+}
+
+function isHeavyHostModeLocal(hm) {
+  if (!hm || typeof hm !== "object") return false;
+  if ("is_heavy_host" in hm) return Boolean(hm.is_heavy_host);
+  let family = String(hm.family || "").trim().toLowerCase();
+  let effort = String(hm.effort || "").trim().toLowerCase();
+  const raw = String(hm.raw_model || hm.panel_model || "").trim().toLowerCase();
+  if (!family && raw) {
+    for (const cand of [
+      "neon",
+      "carbon",
+      "helium",
+      "hydrogen",
+      "argon",
+      "flash",
+      "pro",
+      "sonnet",
+      "opus",
+      "claude",
+      "gpt",
+      "orchestrator",
+    ]) {
+      if (raw.includes(cand)) {
+        family = cand;
+        break;
+      }
+    }
+  }
+  if (!effort && raw) {
+    const em = EFFORT_SUFFIX_RE_LOCAL.exec(raw);
+    if (em) effort = em[1].toLowerCase();
+  }
+  if (HEAVY_ALWAYS_FAMILIES_LOCAL.has(family)) return true;
+  if (HEAVY_HIGH_EFFORT_FAMILIES_LOCAL.has(family) && HEAVY_EFFORTS_LOCAL.has(effort)) return true;
+  return false;
+}
+
 function normalizeAdvisorModel(modelName) {
   const low = String(modelName || "").trim().toLowerCase();
   if (ADVISOR_AUTO_MODEL_ALIASES.has(low)) return "auto";
@@ -1291,6 +1410,7 @@ function evaluateRoutingRiskLocal({
   panel_turn_count = 0,
   prefs = null,
   web_context_health = null,
+  session_telemetry = null,
 } = {}) {
   const prefsDict = prefs && typeof prefs === "object" ? prefs : {};
   const validActions = new Set(["direct_chat", "send_agent", "forward_agent", "mcp_ask", "mcp_chat"]);
@@ -1593,6 +1713,71 @@ function evaluateRoutingRiskLocal({
     summaryParts.push("Nguy cơ đứt stream dài");
   }
 
+  let hasOutlineNotPatchReady = false;
+  if (normAction === "forward_agent") {
+    const patchInfo = analyzeReplyPatchReadinessLocal(prompt_text);
+    if (patchInfo.readiness === "outline_only") {
+      hasOutlineNotPatchReady = true;
+      risks.push({
+        code: "outline_not_patch_ready",
+        severity: "medium",
+        title: "Phản hồi Web mới là dàn ý, chưa có patch/diff áp trực tiếp",
+        reason:
+          "Giao dàn ý thẳng cho Agent sẽ khiến Antigravity phải tự đọc nhiều file và tự sinh code (đốt quota mạnh). Nên yêu cầu Gemini Web xuất Unified Diff / code hoàn chỉnh trước.",
+        meta: patchInfo,
+      });
+      summaryParts.push("Chưa có Patch/Diff");
+    }
+  }
+
+  let hasHeavyHostBurn = false;
+  if (
+    (normAction === "send_agent" || normAction === "forward_agent") &&
+    hm &&
+    isHeavyHostModeLocal(hm) &&
+    !isHostDegraded &&
+    prefsDict.warn_heavy_host_burn !== false
+  ) {
+    hasHeavyHostBurn = true;
+    risks.push({
+      code: "heavy_host_quota_burn",
+      severity: "medium",
+      title: `Host Antigravity đang chạy model nặng (${hostLabel})`,
+      reason:
+        "Giao Agent lúc này sẽ đốt mạnh quota Antigravity. Khuyên đổi model ở góc dưới trái Antigravity sang Helium (Thấp/TB) hoặc Flash để làm Hands.",
+      meta: {
+        host_raw_model: hostRawModel,
+        host_label: hostLabel,
+        panel_model: hostPanelModel,
+      },
+    });
+    summaryParts.push(`Host nặng (${hostLabel})`);
+  }
+
+  let hasWebDelegationGap = false;
+  if (
+    normAction === "send_agent" &&
+    pillPerm === "high" &&
+    session_telemetry &&
+    typeof session_telemetry === "object" &&
+    Boolean(session_telemetry.diagnostics?.web_delegation_gap)
+  ) {
+    hasWebDelegationGap = true;
+    risks.push({
+      code: "web_delegation_gap",
+      severity: "medium",
+      title: "Vòng gần nhất chưa ủy quyền cho Gemini Web (web_mcp_calls=0)",
+      reason:
+        "Pill đang ở cấp Cao (Web chủ trì) nhưng các bước gần đây của Agent không gọi gemini_web_ask/chat — nên chạy suy luận trên Panel Gemini Web trước.",
+      meta: {
+        planner_steps: session_telemetry.transcript_metrics?.planner_steps || 0,
+        recent_window_web_mcp_calls:
+          session_telemetry.transcript_metrics?.recent_window_web_mcp_calls || 0,
+      },
+    });
+    summaryParts.push("web_mcp_calls=0");
+  }
+
   const hasBlockingRisk = risks.some((r) => r.severity === "high" || r.severity === "medium");
   const bypassGate = Boolean(prefsDict.skipAdvisorGate || prefsDict.skip_advisor_gate);
   const shouldConfirm = Boolean(hasBlockingRisk && !bypassGate);
@@ -1642,9 +1827,23 @@ function evaluateRoutingRiskLocal({
         kind: "secondary",
       });
     }
+    if (normAction === "forward_agent" && (hasOutlineNotPatchReady || hasHeavyHostBurn)) {
+      options.push({
+        id: "request_web_patch_first",
+        label: "Yêu cầu Gemini Web xuất Patch/Diff trước",
+        description:
+          "Dùng quota Gemini Web chuyển nội dung này thành Unified Diff / code áp trực tiếp + lệnh kiểm chứng (0 tốn token Antigravity).",
+        kind: "secondary",
+      });
+    }
     if (
       normAction === "send_agent" &&
-      (isHostDegraded || hasContextRisk || hasLongStreamRisk || isHeavyPayload)
+      (isHostDegraded ||
+        hasContextRisk ||
+        hasLongStreamRisk ||
+        isHeavyPayload ||
+        hasHeavyHostBurn ||
+        hasWebDelegationGap)
     ) {
       options.push({
         id: "route_to_gemini_web_panel",
@@ -1678,6 +1877,8 @@ function evaluateRoutingRiskLocal({
       recommendedOptionId = "switch_model_and_run";
     } else if (hasContextRisk && optIds.has("handover_new_session_and_run")) {
       recommendedOptionId = "handover_new_session_and_run";
+    } else if (normAction === "forward_agent" && optIds.has("request_web_patch_first")) {
+      recommendedOptionId = "request_web_patch_first";
     } else if (normAction === "send_agent" && optIds.has("route_to_gemini_web_panel")) {
       recommendedOptionId = "route_to_gemini_web_panel";
     } else if (isPanelThreadLong && optIds.has("new_panel_thread_and_run")) {
@@ -1912,6 +2113,9 @@ function applyDirectChatPayload(payload) {
   if (payload.client_health && typeof payload.client_health === "object") {
     state.clientHealth = payload.client_health;
   }
+  if ("session_telemetry" in payload) {
+    state.sessionTelemetry = payload.session_telemetry || null;
+  }
   if (payload.routing_advisory && typeof payload.routing_advisory === "object") {
     state.routingAdvisory = payload.routing_advisory;
   }
@@ -1949,6 +2153,7 @@ async function savePrefs(partial, updatePillIfActive = true) {
         sync_transcript: Boolean(state.syncTranscript),
         auto_compact_guard: Boolean(next.auto_compact_guard),
         compact_threshold_pct: Number(next.compact_threshold_pct || 75),
+        patch_first_mode: Boolean(next.patch_first_mode),
       },
       20000
     );
@@ -2150,6 +2355,9 @@ async function syncHost() {
     }
     if ("web_context_health" in payload) {
       state.webContextHealth = payload.web_context_health || null;
+    }
+    if ("session_telemetry" in payload) {
+      state.sessionTelemetry = payload.session_telemetry || null;
     }
     if (payload.client_health && typeof payload.client_health === "object") {
       state.clientHealth = payload.client_health;
@@ -2851,6 +3059,7 @@ function buildLocalAdvisoryFallback(actionSpec) {
     host_mode: state.hostMode ? { ...state.hostMode, mirror_mode: state.mirrorMode } : null,
     context_health: state.contextHealth || null,
     web_context_health: state.webContextHealth || null,
+    session_telemetry: state.sessionTelemetry || null,
     client_health: state.clientHealth || null,
     degraded_models: state.degradedModels || [],
     sync_transcript: Boolean(state.syncTranscript),
@@ -2899,6 +3108,9 @@ async function runPreflightCheck(actionSpec) {
       }
       if ("web_context_health" in p && p.web_context_health) {
         state.webContextHealth = p.web_context_health;
+      }
+      if ("session_telemetry" in p && p.session_telemetry) {
+        state.sessionTelemetry = p.session_telemetry;
       }
       if ("host_mode" in p && p.host_mode) {
         state.hostMode = p.host_mode;
@@ -3021,6 +3233,11 @@ async function executeAdvisorOption(optionId) {
       skipAdvisorGate: true,
       skipCompactGate: true,
     });
+    return;
+  }
+
+  if (optionId === "request_web_patch_first") {
+    await requestWebPatchConversion(actionSpec.replyText || actionSpec.text || "");
     return;
   }
 
@@ -3276,7 +3493,7 @@ function buildHandoverPromptMessage(handoverMd, shortId, actionSpec) {
     return `${base}\n\n---\n\n${buildPermissionAwareDirective("")}\n\nYêu cầu:\n${actionSpec.text}`;
   }
   if (actionSpec?.kind === "forward_agent") {
-    return `${base}\n\n---\n\nDưới đây là kết quả/code do Google Gemini Web thiết kế sẵn. Hãy áp dụng trực tiếp vào workspace (kiểm tra file đích rồi ghi/chỉnh sửa):\n\n${actionSpec.replyText}`;
+    return `${base}\n\n---\n\nDưới đây là kết quả/code do Google Gemini Web thiết kế sẵn. Hãy áp dụng trực tiếp vào workspace (chỉ đọc/sửa đúng các file mục tiêu, hạn chế quét lặp file ngoài phạm vi, chạy lệnh kiểm chứng tối thiểu và kiểm tra git status / git diff trước khi báo xong):\n\n${actionSpec.replyText}`;
   }
   if (actionSpec?.kind === "direct_chat") {
     const snippet = String(actionSpec.text || "").trim().slice(0, 140);
@@ -3654,6 +3871,7 @@ async function sendDirectChat(overridePayload = null) {
     attachments: attachmentsPayload,
     request_id: requestId,
     client_ts: userTs,
+    output_contract: String(overridePayload?.output_contract || ""),
   };
 
   try {
@@ -3793,6 +4011,24 @@ async function sendTaskToAgent(overrideOpts = null) {
   }
 }
 
+async function requestWebPatchConversion(sourceText) {
+  const src = String(sourceText || "").trim();
+  if (!src) return;
+  const snippet = src.length > 6000 ? src.slice(0, 6000) + "\n...[đã rút gọn]" : src;
+  const prompt =
+    "Hãy chuyển nội dung thiết kế/dàn ý dưới đây thành bản patch áp trực tiếp cho Antigravity (Hands): " +
+    "liệt kê rõ file đích, xuất khối ```diff (unified diff) hoặc code hoàn chỉnh không lược bỏ theo từng file, " +
+    "và 1–3 lệnh kiểm chứng tối thiểu.\n\n" +
+    snippet;
+  await sendDirectChat({
+    text: prompt,
+    attachments: [],
+    output_contract: "patch",
+    skipAdvisorGate: true,
+    skipCompactGate: true,
+  });
+}
+
 async function forwardReplyToAgent(replyText, overrideOpts = null) {
   if (!state.hostCaps?.message) return;
   if (!overrideOpts?.skipAdvisorGate) {
@@ -3815,7 +4051,7 @@ async function forwardReplyToAgent(replyText, overrideOpts = null) {
       content: [
         {
           type: "text",
-          text: `Dưới đây là kết quả/code do Google Gemini Web thiết kế sẵn. Hãy áp dụng trực tiếp vào workspace (kiểm tra file đích rồi ghi/chỉnh sửa):\n\n${replyText}`,
+          text: `Dưới đây là kết quả/code do Google Gemini Web thiết kế sẵn. Hãy áp dụng trực tiếp vào workspace (chỉ đọc/sửa đúng các file mục tiêu, hạn chế quét lặp file ngoài phạm vi, chạy lệnh kiểm chứng tối thiểu và kiểm tra git status / git diff trước khi báo xong):\n\n${replyText}`,
         },
       ],
     });
@@ -4781,6 +5017,16 @@ function renderChatList() {
           effortMeta(msg.thinking).label,
           msg.elapsed ? `${msg.elapsed}s` : "",
         ].filter(Boolean);
+        const pr =
+          msg.patch_readiness && typeof msg.patch_readiness === "object"
+            ? msg.patch_readiness
+            : analyzeReplyPatchReadinessLocal(msg.text);
+        const patchBadgeHtml =
+          pr.readiness === "patch_ready"
+            ? `<span class="patch-badge ready" title="Có diff/code áp trực tiếp">Patch sẵn sàng</span>`
+            : pr.readiness === "outline_only"
+              ? `<span class="patch-badge outline" title="Mới là dàn ý — nên yêu cầu xuất Patch/Diff trước khi giao Agent">Dàn ý</span><button type="button" class="icon-btn icon-btn-outline" data-convert-patch="${idx}" title="Yêu cầu Gemini Web chuyển dàn ý này thành Unified Diff / code áp trực tiếp (0 tốn token AGY)" ${state.busyChat ? "disabled" : ""}><span>Xuất Patch</span></button>`
+              : "";
 
         return `
           <div class="msg msg-assistant">
@@ -4791,6 +5037,7 @@ function renderChatList() {
             <div class="msg-footer">
               <button type="button" class="icon-btn" data-copy="${idx}" title="Sao chép phản hồi">${ICON_COPY}<span>Copy</span></button>
               <button type="button" class="icon-btn" data-retry="${idx}" title="Thử lại câu hỏi này với model/thinking hiện tại" ${state.busyChat || state.busyRevert ? "disabled" : ""}>${ICON_REFRESH}<span>Thử lại</span></button>
+              ${patchBadgeHtml}
               ${canMessage ? `<button type="button" class="icon-btn icon-btn-outline" data-forward="${idx}" title="Chuyển kết quả cho Agent ghi file">${ICON_SEND_FILE}<span>Gửi Agent ghi file</span></button>` : ""}
               <span class="msg-meta">${escapeHtml(metaParts.join(" · "))}</span>
             </div>
@@ -4907,6 +5154,13 @@ function renderChatList() {
     btn.onclick = () => {
       const msg = state.messages[Number(btn.dataset.forward)];
       if (msg) forwardReplyToAgent(msg.text);
+    };
+  });
+
+  chatList.querySelectorAll("[data-convert-patch]").forEach((btn) => {
+    btn.onclick = () => {
+      const msg = state.messages[Number(btn.dataset.convertPatch)];
+      if (msg) requestWebPatchConversion(msg.text);
     };
   });
 
@@ -5053,6 +5307,14 @@ function renderComposerToolbar() {
   if (btnAt) {
     btnAt.disabled = false;
     btnAt.innerHTML = `${ICON_PLUS}<span>Ngữ cảnh</span>`;
+  }
+
+  const btnPatch = el("btnTogglePatchMode");
+  if (btnPatch) {
+    const patchOn = Boolean(state.prefs.patch_first_mode);
+    btnPatch.className = `toolbar-icon-btn btn-patch-toggle${patchOn ? " active" : ""}`;
+    btnPatch.setAttribute("aria-pressed", patchOn ? "true" : "false");
+    btnPatch.textContent = patchOn ? "Patch: BẬT" : "Patch";
   }
 }
 
@@ -5615,12 +5877,42 @@ function renderSettingsPopover() {
     <div class="threshold-row">
       <span>Ngưỡng cảnh báo ngữ cảnh</span>
       <select id="selectCompactThreshold" class="toolbar-select">
+        <option value="45" ${guardThr === 45 ? "selected" : ""}>45%</option>
+        <option value="50" ${guardThr === 50 ? "selected" : ""}>50%</option>
         <option value="60" ${guardThr === 60 ? "selected" : ""}>60%</option>
         <option value="70" ${guardThr === 70 ? "selected" : ""}>70%</option>
         <option value="75" ${guardThr === 75 ? "selected" : ""}>75% (Khuyên dùng)</option>
         <option value="85" ${guardThr === 85 ? "selected" : ""}>85%</option>
       </select>
     </div>
+    <button type="button" id="btnTogglePatchFirstPref" class="setting-row ${state.prefs.patch_first_mode ? "on" : ""}">
+      <span>Chế độ Patch-First: xuất Unified Diff áp trực tiếp</span>
+      <span class="setting-state">${state.prefs.patch_first_mode ? "BẬT" : "TẮT"}</span>
+    </button>
+    ${(() => {
+      const st = state.sessionTelemetry;
+      if (!st || typeof st !== "object") return "";
+      const tm = st.transcript_metrics || {};
+      const pm = st.panel_metrics || {};
+      const fmtNum = (n) => Number(n || 0).toLocaleString("en-US");
+      return `
+        <div id="sessionTelemetryCard" class="telemetry-card">
+          <div class="pop-title" style="margin:0;padding:0;border:none"><span>Telemetry phiên (chỉ-đọc)</span></div>
+          <div class="telemetry-grid">
+            <div class="telemetry-row"><span>Fresh In</span><strong>${fmtNum(tm.fresh_input_tokens)}</strong></div>
+            <div class="telemetry-row"><span>Cache Read</span><strong>${fmtNum(tm.cache_read_tokens)}</strong></div>
+            <div class="telemetry-row"><span>Output</span><strong>${fmtNum(tm.output_tokens)}</strong></div>
+            <div class="telemetry-row"><span>Bước AGY</span><strong>${fmtNum(tm.planner_steps)}</strong></div>
+            <div class="telemetry-row"><span>Read/Edit/Cmd</span><strong>${fmtNum(tm.read_calls)}/${fmtNum(tm.write_calls)}/${fmtNum(tm.command_calls)}</strong></div>
+            <div class="telemetry-row"><span>web_mcp</span><strong>${fmtNum(tm.web_mcp_reasoning_calls)}</strong></div>
+          </div>
+          <div class="telemetry-sep">
+            <span>Panel Web: ${fmtNum(pm.panel_user_turns)} lượt (~${fmtNum(pm.estimated_web_tokens_offloaded)} tok)</span>
+            <span>0 token AGY</span>
+          </div>
+        </div>
+      `;
+    })()}
     ${pillPanelHtml}
   `;
 
@@ -5638,6 +5930,19 @@ function renderSettingsPopover() {
     renderHostModeBar();
     showToast(`Đã đặt ngưỡng cảnh báo ngữ cảnh: ${val}%`);
   };
+  const btnPatchPref = el("btnTogglePatchFirstPref");
+  if (btnPatchPref) {
+    btnPatchPref.onclick = async () => {
+      const nextOn = !state.prefs.patch_first_mode;
+      await savePrefs({ patch_first_mode: nextOn }, false);
+      showToast(
+        nextOn
+          ? "Đã bật Patch-First (xuất Unified Diff áp trực tiếp)"
+          : "Đã tắt chế độ Patch-First"
+      );
+      renderSettingsPopover();
+    };
+  }
   el("btnToggleSyncPref").onclick = async () => {
     state.syncTranscript = !state.syncTranscript;
     await saveViewPin();
@@ -6076,6 +6381,20 @@ function renderHostModeBar() {
       `<span class="risk-pill warn" title="Cookie phiên sắp cần làm mới">Cookie sắp xoay</span>`
     );
   }
+  if (isPinned && hm && isHeavyHostModeLocal(hm) && state.prefs.attach_pill) {
+    riskBadges.push(
+      `<span class="risk-pill warn" title="Host Antigravity đang chạy model nặng (${escapeHtml(hm.raw_model || hm.label)}) — đổi model ở góc dưới trái Antigravity xuống Helium/Flash để giảm 60-85% quota">Host nặng · Hạ model AGY</span>`
+    );
+  }
+  if (
+    isPinned &&
+    state.sessionTelemetry?.diagnostics?.web_delegation_gap &&
+    state.prefs.pill_permission === "high"
+  ) {
+    riskBadges.push(
+      `<span class="risk-pill warn" title="Các bước gần nhất của Agent chưa gọi gemini_web_ask/chat (web_mcp_calls=0)">web_mcp=0</span>`
+    );
+  }
   if (advLevel !== "ok" && adv?.pill_risk_summary && !hasDegraded && !needsRecycle && !cookieRisk) {
     let summaryText = String(adv.pill_risk_summary);
     if (isPinned && ch) {
@@ -6116,9 +6435,11 @@ function renderHostModeBar() {
           const pctRound = Math.round(Number(ch.usage_pct || 0));
           const estK = Math.round(Number(ch.estimated_tokens || 0) / 1000);
           const ceilK = Math.round(Number(ch.ceiling_tokens || 400000) / 1000);
-          const compactBtn = ch.near_limit
-            ? `<button type="button" id="btnTriggerCompactBar" class="btn-compact-mini" title="Tạo phiên Antigravity mới kèm bản bàn giao ngữ cảnh gọn">Sang phiên mới gọn</button>`
-            : "";
+          const pctNum = Number(ch.usage_pct || 0);
+          const compactBtn =
+            ch.near_limit || pctNum >= 40
+              ? `<button type="button" id="btnTriggerCompactBar" class="btn-compact-mini${ch.near_limit ? "" : " subtle"}" title="Tạo phiên Antigravity mới kèm bản bàn giao ngữ cảnh gọn">Sang phiên mới gọn</button>`
+              : "";
           return `<span class="ctx-health-group"><span class="ctx-health-pill ${lvl}" title="Ước lượng ngữ cảnh kể từ checkpoint gần nhất: ~${estK}k / ${ceilK}k tokens (${ch.active_steps} bước)">Ngữ cảnh AGY: ${pctRound}%</span>${webPillHtml}${compactBtn}</span>`;
         })()
       : webPillHtml
@@ -6453,6 +6774,19 @@ function bindEvents() {
     if (state.atPickerOpen) loadContextCatalog("summary");
     renderAtPicker();
   };
+
+  const btnPatchToolbar = el("btnTogglePatchMode");
+  if (btnPatchToolbar) {
+    btnPatchToolbar.onclick = async () => {
+      const nextOn = !state.prefs.patch_first_mode;
+      await savePrefs({ patch_first_mode: nextOn }, false);
+      showToast(
+        nextOn
+          ? "Đã bật Patch-First (xuất Unified Diff áp trực tiếp)"
+          : "Đã tắt chế độ Patch-First"
+      );
+    };
+  }
 
   const localFi = el("ctxLocalFileInput");
   if (localFi) {

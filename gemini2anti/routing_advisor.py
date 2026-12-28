@@ -59,6 +59,130 @@ _REASONING_PROMPT_INDICATOR_RE = re.compile(
     re.IGNORECASE,
 )
 
+_HEAVY_ALWAYS_FAMILIES: Set[str] = {"neon", "opus", "carbon", "orchestrator"}
+_HEAVY_HIGH_EFFORT_FAMILIES: Set[str] = {"pro", "argon", "sonnet", "gpt", "claude"}
+_HEAVY_EFFORTS: Set[str] = {"high", "xhigh", "extra"}
+_EFFORT_SUFFIX_RE = re.compile(r"[-_ ](xhigh|extra|high|medium|low)$", re.IGNORECASE)
+
+_NON_CODE_FENCE_LANGS: Set[str] = {"mermaid", "text", "txt", "markdown", "md"}
+_FENCED_BLOCK_RE = re.compile(r"```([A-Za-z0-9_+-]*)[ \t]*\r?\n([\s\S]*?)```")
+_DIFF_HEADERS_RE = re.compile(r"^---\s+\S+[\s\S]*?^\+\+\+\s+\S+", re.MULTILINE)
+_DIFF_HUNK_RE = re.compile(r"^@@\s+-\d+", re.MULTILINE)
+_URL_RE = re.compile(r"https?://\S+")
+_TARGET_FILE_RE = re.compile(
+    r"(?<![A-Za-z0-9_/@])([A-Za-z0-9_.\-/\\]+\."
+    r"(?:py|js|mjs|cjs|ts|tsx|jsx|html|css|json|md|yml|yaml|toml|sh|bat|ps1|sql|go|rs|java|kt|dart|c|cpp|h))\b"
+)
+_VERIFY_CMD_RE = re.compile(
+    r"(?:\bunittest\b|\bpytest\b|\bnpm\s+run\b|\bnode\s+\S+|\bgit\s+diff\b|\bgit\s+status\b|"
+    r"\bcargo\s+test\b|\bgo\s+test\b|\bVerification\b|Kiểm\s+chứng)",
+    re.IGNORECASE,
+)
+
+
+def analyze_reply_patch_readiness(reply_text: str) -> Dict[str, Any]:
+    """
+    Đánh giá nhanh (pure regex, 0 I/O) xem phản hồi của Gemini Web đã đủ
+    dạng patch/diff áp trực tiếp chưa hay mới là dàn ý kiến trúc.
+    """
+    text = str(reply_text or "")
+    stripped = text.strip()
+
+    has_diff_fence = False
+    code_block_count = 0
+    for m in _FENCED_BLOCK_RE.finditer(text):
+        lang = (m.group(1) or "").strip().lower()
+        body = (m.group(2) or "").strip()
+        if lang == "diff":
+            has_diff_fence = True
+            code_block_count += 1
+        elif lang in _NON_CODE_FENCE_LANGS:
+            continue
+        elif lang:
+            code_block_count += 1
+        else:
+            non_empty_lines = [ln for ln in body.splitlines() if ln.strip()]
+            if len(non_empty_lines) >= 2:
+                code_block_count += 1
+
+    has_unified_diff = bool(
+        has_diff_fence
+        or _DIFF_HEADERS_RE.search(text)
+        or _DIFF_HUNK_RE.search(text)
+    )
+    has_code_blocks = code_block_count > 0
+
+    no_urls = _URL_RE.sub(" ", text)
+    target_files: List[str] = []
+    seen_files: Set[str] = set()
+    for fm in _TARGET_FILE_RE.finditer(no_urls):
+        fp = fm.group(1).strip()
+        key = fp.lower()
+        if key not in seen_files:
+            seen_files.add(key)
+            target_files.append(fp)
+            if len(target_files) >= 12:
+                break
+
+    has_target_files = len(target_files) > 0
+    has_verify_commands = bool(_VERIFY_CMD_RE.search(text))
+
+    if has_unified_diff or (has_code_blocks and has_target_files):
+        readiness = "patch_ready"
+    elif has_code_blocks:
+        readiness = "partial"
+    elif len(stripped) >= 120:
+        readiness = "outline_only"
+    else:
+        readiness = "short"
+
+    return {
+        "has_unified_diff": has_unified_diff,
+        "code_block_count": code_block_count,
+        "has_code_blocks": has_code_blocks,
+        "target_files": target_files,
+        "has_target_files": has_target_files,
+        "has_verify_commands": has_verify_commands,
+        "readiness": readiness,
+    }
+
+
+def _is_heavy_host_mode(hm: Optional[Dict[str, Any]]) -> bool:
+    if not isinstance(hm, dict):
+        return False
+    if "is_heavy_host" in hm:
+        return bool(hm.get("is_heavy_host"))
+    family = str(hm.get("family") or "").strip().lower()
+    effort = str(hm.get("effort") or "").strip().lower()
+    raw = str(hm.get("raw_model") or hm.get("panel_model") or "").strip().lower()
+    if not family and raw:
+        for cand in (
+            "neon",
+            "carbon",
+            "helium",
+            "hydrogen",
+            "argon",
+            "flash",
+            "pro",
+            "sonnet",
+            "opus",
+            "claude",
+            "gpt",
+            "orchestrator",
+        ):
+            if cand in raw:
+                family = cand
+                break
+    if not effort and raw:
+        em = _EFFORT_SUFFIX_RE.search(raw)
+        if em:
+            effort = em.group(1).lower()
+    if family in _HEAVY_ALWAYS_FAMILIES:
+        return True
+    if family in _HEAVY_HIGH_EFFORT_FAMILIES and effort in _HEAVY_EFFORTS:
+        return True
+    return False
+
 _ERROR_REASON_LABELS: Dict[str, str] = {
     "upstream_refusal": "vừa trả về từ chối rập khuôn (upstream_refusal)",
     "ttft_timeout": "vừa bị timeout chờ phản hồi đầu (ttft_timeout)",
@@ -162,9 +286,10 @@ def evaluate_routing_risk(
     panel_turn_count: int = 0,
     prefs: Optional[Dict[str, Any]] = None,
     web_context_health: Optional[Dict[str, Any]] = None,
+    session_telemetry: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
-    Đánh giá toàn diện 8 tín hiệu rủi ro trước khi bước vào suy luận và đề xuất
+    Đánh giá toàn diện các tín hiệu rủi ro trước khi bước vào suy luận và đề xuất
     các lựa chọn chuyển đổi 1 chạm phù hợp.
     """
     prefs_dict = prefs if isinstance(prefs, dict) else {}
@@ -611,6 +736,80 @@ def evaluate_routing_risk(
         )
         summary_parts.append("Nguy cơ đứt stream dài")
 
+    # 9. outline_not_patch_ready (ONLY for forward_agent)
+    has_outline_not_patch_ready = False
+    if norm_action == "forward_agent":
+        patch_info = analyze_reply_patch_readiness(prompt_text)
+        if patch_info["readiness"] == "outline_only":
+            has_outline_not_patch_ready = True
+            risks.append(
+                {
+                    "code": "outline_not_patch_ready",
+                    "severity": "medium",
+                    "title": "Phản hồi Web mới là dàn ý, chưa có patch/diff áp trực tiếp",
+                    "reason": (
+                        "Giao dàn ý thẳng cho Agent sẽ khiến Antigravity phải tự đọc nhiều file "
+                        "và tự sinh code (đốt quota mạnh). Nên yêu cầu Gemini Web xuất Unified Diff / code hoàn chỉnh trước."
+                    ),
+                    "meta": patch_info,
+                }
+            )
+            summary_parts.append("Chưa có Patch/Diff")
+
+    # 10. heavy_host_quota_burn (ONLY for send_agent / forward_agent)
+    has_heavy_host_burn = False
+    if (
+        norm_action in ("send_agent", "forward_agent")
+        and hm is not None
+        and _is_heavy_host_mode(hm)
+        and not is_host_degraded
+        and prefs_dict.get("warn_heavy_host_burn", True) is not False
+    ):
+        has_heavy_host_burn = True
+        risks.append(
+            {
+                "code": "heavy_host_quota_burn",
+                "severity": "medium",
+                "title": f"Host Antigravity đang chạy model nặng ({host_label})",
+                "reason": (
+                    "Giao Agent lúc này sẽ đốt mạnh quota Antigravity. "
+                    "Khuyên đổi model ở góc dưới trái Antigravity sang Helium (Thấp/TB) hoặc Flash để làm Hands."
+                ),
+                "meta": {
+                    "host_raw_model": host_raw_model,
+                    "host_label": host_label,
+                    "panel_model": host_panel_model,
+                },
+            }
+        )
+        summary_parts.append(f"Host nặng ({host_label})")
+
+    # 11. web_delegation_gap (ONLY for send_agent when pill_permission == "high")
+    has_web_delegation_gap = False
+    if (
+        norm_action == "send_agent"
+        and pill_perm == "high"
+        and isinstance(session_telemetry, dict)
+        and bool((session_telemetry.get("diagnostics") or {}).get("web_delegation_gap"))
+    ):
+        has_web_delegation_gap = True
+        risks.append(
+            {
+                "code": "web_delegation_gap",
+                "severity": "medium",
+                "title": "Vòng gần nhất chưa ủy quyền cho Gemini Web (web_mcp_calls=0)",
+                "reason": (
+                    "Pill đang ở cấp Cao (Web chủ trì) nhưng các bước gần đây của Agent "
+                    "không gọi gemini_web_ask/chat — nên chạy suy luận trên Panel Gemini Web trước."
+                ),
+                "meta": {
+                    "planner_steps": (session_telemetry.get("transcript_metrics") or {}).get("planner_steps", 0),
+                    "recent_window_web_mcp_calls": (session_telemetry.get("transcript_metrics") or {}).get("recent_window_web_mcp_calls", 0),
+                },
+            }
+        )
+        summary_parts.append("web_mcp_calls=0")
+
     # overall_level & should_confirm
     has_blocking_risk = any(r["severity"] in ("high", "medium") for r in risks)
     bypass_gate = bool(prefs_dict.get("skipAdvisorGate") or prefs_dict.get("skip_advisor_gate"))
@@ -675,8 +874,28 @@ def evaluate_routing_risk(
                 }
             )
 
+        if norm_action == "forward_agent" and (
+            has_outline_not_patch_ready or has_heavy_host_burn
+        ):
+            options.append(
+                {
+                    "id": "request_web_patch_first",
+                    "label": "Yêu cầu Gemini Web xuất Patch/Diff trước",
+                    "description": (
+                        "Dùng quota Gemini Web chuyển nội dung này thành Unified Diff / code áp trực tiếp "
+                        "+ lệnh kiểm chứng (0 tốn token Antigravity)."
+                    ),
+                    "kind": "secondary",
+                }
+            )
+
         if norm_action == "send_agent" and (
-            is_host_degraded or has_context_risk or has_long_stream_risk or is_heavy_payload
+            is_host_degraded
+            or has_context_risk
+            or has_long_stream_risk
+            or is_heavy_payload
+            or has_heavy_host_burn
+            or has_web_delegation_gap
         ):
             options.append(
                 {
@@ -717,6 +936,8 @@ def evaluate_routing_risk(
             recommended_option_id = "switch_model_and_run"
         elif has_context_risk and "handover_new_session_and_run" in option_ids:
             recommended_option_id = "handover_new_session_and_run"
+        elif norm_action == "forward_agent" and "request_web_patch_first" in option_ids:
+            recommended_option_id = "request_web_patch_first"
         elif norm_action == "send_agent" and "route_to_gemini_web_panel" in option_ids:
             recommended_option_id = "route_to_gemini_web_panel"
         elif is_panel_thread_long and "new_panel_thread_and_run" in option_ids:

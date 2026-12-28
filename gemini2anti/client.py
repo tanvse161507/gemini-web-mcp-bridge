@@ -473,6 +473,7 @@ DEFAULT_PANEL_PREFS: Dict[str, Any] = {
     "sync_transcript": True,
     "auto_compact_guard": True,
     "compact_threshold_pct": 75,
+    "patch_first_mode": False,
 }
 
 
@@ -535,6 +536,8 @@ def load_panel_prefs() -> Dict[str, Any]:
             prefs["sync_transcript"] = data["sync_transcript"]
         if isinstance(data.get("auto_compact_guard"), bool):
             prefs["auto_compact_guard"] = data["auto_compact_guard"]
+        if isinstance(data.get("patch_first_mode"), bool):
+            prefs["patch_first_mode"] = data["patch_first_mode"]
         raw_thr = data.get("compact_threshold_pct")
         if isinstance(raw_thr, int) and not isinstance(raw_thr, bool) and 40 <= raw_thr <= 95:
             prefs["compact_threshold_pct"] = raw_thr
@@ -560,6 +563,8 @@ def save_panel_prefs(updates: Dict[str, Any]) -> Dict[str, Any]:
             prefs["sync_transcript"] = updates["sync_transcript"]
         if isinstance(updates.get("auto_compact_guard"), bool):
             prefs["auto_compact_guard"] = updates["auto_compact_guard"]
+        if isinstance(updates.get("patch_first_mode"), bool):
+            prefs["patch_first_mode"] = updates["patch_first_mode"]
         raw_thr = updates.get("compact_threshold_pct")
         if isinstance(raw_thr, int) and not isinstance(raw_thr, bool):
             prefs["compact_threshold_pct"] = max(40, min(95, raw_thr))

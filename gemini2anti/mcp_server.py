@@ -53,7 +53,7 @@ from gemini2anti.delegation_policy import (
     get_delegation_matrix_payload,
     sanitize_command_overrides,
 )
-from gemini2anti.routing_advisor import evaluate_routing_risk
+from gemini2anti.routing_advisor import analyze_reply_patch_readiness, evaluate_routing_risk
 from gemini2anti.transcript_reader import (
     list_recent_conversations,
     resolve_conversation_id_strict,
@@ -133,6 +133,15 @@ MCP_PROGRESS_HEARTBEAT_SEC: float = 10.0
 MCP_RESULT_CACHE_TTL_SEC: float = 300.0
 MCP_RESULT_CACHE_MAX_ENTRIES: int = 64
 _MCP_EXEC_CACHE: Dict[str, Dict[str, Any]] = {}
+
+PATCH_FIRST_CONTRACT_APPENDIX = (
+    "[HỢP ĐỒNG ĐẦU RA — PATCH ÁP TRỰC TIẾP (TIẾT KIỆM QUOTA ANTIGRAVITY)]\n"
+    "Trả lời ở dạng áp được ngay cho Agent Antigravity (Hands), KHÔNG viết dàn ý chung chung:\n"
+    "1. File đích: liệt kê đúng đường dẫn tương đối trong workspace.\n"
+    "2. Unified Diff / Code hoàn chỉnh: xuất khối ```diff (`--- a/...`, `+++ b/...`, `@@ ... @@`) "
+    "hoặc khối code thay thế đầy đủ theo từng file (không lược bỏ bằng `...`).\n"
+    "3. Kiểm chứng: nêu 1–3 lệnh test/build tối thiểu và nhắc kiểm tra `git status` / `git diff` sau khi áp."
+)
 
 
 class _AbortedByResetError(RuntimeError):
@@ -234,6 +243,7 @@ def _evaluate_baseline_advisory(
     sync_transcript: bool = True,
     panel_turn_count: int = 0,
     web_context_health: Optional[Dict[str, Any]] = None,
+    session_telemetry: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     ch = client_health if isinstance(client_health, dict) else _get_bridge_client_health_safe()
     deg = (
@@ -271,6 +281,7 @@ def _evaluate_baseline_advisory(
         panel_turn_count=panel_turn_count,
         prefs=prefs,
         web_context_health=web_context_health,
+        session_telemetry=session_telemetry,
     )
 
 @asynccontextmanager
@@ -625,6 +636,11 @@ def _safe_status_payload_from_ctx_state(
     chat_hist = ctx_state.get("chat_history") or []
     conv_key = str(ctx_state.get("conv_key") or "")
     web_context_health = _get_panel_web_health(conv_key, chat_hist)
+    session_telemetry = (
+        host_sync.read_session_telemetry(ac["id"], panel_chats=chat_hist)
+        if isinstance(ac, dict) and ac.get("id")
+        else None
+    )
     panel_turn_count = sum(
         1 for m in chat_hist if isinstance(m, dict) and m.get("role") == "user"
     )
@@ -640,6 +656,7 @@ def _safe_status_payload_from_ctx_state(
         sync_transcript=sync_on,
         panel_turn_count=panel_turn_count,
         web_context_health=web_context_health,
+        session_telemetry=session_telemetry,
     )
     v_info = viewed_info if isinstance(viewed_info, dict) else {}
     v_cid = str(v_info.get("cid") or host_conversation_id or "")
@@ -673,6 +690,7 @@ def _safe_status_payload_from_ctx_state(
         "degraded_models": degraded,
         "context_health": context_health,
         "web_context_health": web_context_health,
+        "session_telemetry": session_telemetry,
         "client_health": ch,
         "routing_advisory": routing_advisory,
         "active_job": _get_active_job_for_conv(conv_key),
@@ -775,6 +793,11 @@ async def _build_panel_payload(
         chat_hist = ctx_state.get("chat_history") or []
         conv_key = str(ctx_state.get("conv_key") or "")
         web_context_health = _get_panel_web_health(conv_key, chat_hist)
+        session_telemetry = (
+            host_sync.read_session_telemetry(ac["id"], panel_chats=chat_hist)
+            if isinstance(ac, dict) and ac.get("id")
+            else None
+        )
         panel_turn_count = sum(
             1 for m in chat_hist if isinstance(m, dict) and m.get("role") == "user"
         )
@@ -787,6 +810,7 @@ async def _build_panel_payload(
             sync_transcript=sync_on,
             panel_turn_count=panel_turn_count,
             web_context_health=web_context_health,
+            session_telemetry=session_telemetry,
         )
         payload = {
             "bridge_version": BRIDGE_VERSION,
@@ -814,6 +838,7 @@ async def _build_panel_payload(
             "host_conversation_id": host_conversation_id,
             "context_health": context_health,
             "web_context_health": web_context_health,
+            "session_telemetry": session_telemetry,
             "client_health": ch,
             "routing_advisory": routing_advisory,
             "degraded_models": ch.get("degraded_models") or bridge.list_degraded_models(),
@@ -924,6 +949,11 @@ async def app_select_conversation(
     chat_hist = ctx_state["chat_history"] or []
     conv_key = str(ctx_state.get("conv_key") or "")
     web_context_health = _get_panel_web_health(conv_key, chat_hist)
+    session_telemetry = (
+        await asyncio.to_thread(host_sync.read_session_telemetry, ac["id"], chat_hist)
+        if isinstance(ac, dict) and ac.get("id")
+        else None
+    )
     panel_turn_count = sum(
         1 for m in chat_hist if isinstance(m, dict) and m.get("role") == "user"
     )
@@ -937,6 +967,7 @@ async def app_select_conversation(
         sync_transcript=bool(sync_transcript),
         panel_turn_count=panel_turn_count,
         web_context_health=web_context_health,
+        session_telemetry=session_telemetry,
     )
     payload: Dict[str, Any] = {
         "bridge_version": BRIDGE_VERSION,
@@ -954,6 +985,7 @@ async def app_select_conversation(
         "degraded_models": degraded,
         "context_health": context_health,
         "web_context_health": web_context_health,
+        "session_telemetry": session_telemetry,
         "client_health": ch,
         "routing_advisory": routing_advisory,
         "viewed_conversation_id": viewed_cid,
@@ -977,6 +1009,7 @@ async def app_sync_host(conversation_id: str = "") -> mcp_types.CallToolResult:
     prefs = load_panel_prefs()
     host_mode = None
     context_health = None
+    session_telemetry = None
     pinned_id = ""
     if cid and cid.lower() not in ("auto", "unpinned", "none", "off"):
         res = await asyncio.to_thread(resolve_conversation_id_strict, cid)
@@ -987,6 +1020,10 @@ async def app_sync_host(conversation_id: str = "") -> mcp_types.CallToolResult:
                 host_sync.read_context_health,
                 pinned_id,
                 int(prefs.get("compact_threshold_pct", 75)),
+            )
+            panel_hist = await async_load_panel_chat_history(pinned_id)
+            session_telemetry = await asyncio.to_thread(
+                host_sync.read_session_telemetry, pinned_id, panel_hist
             )
     ch = _get_bridge_client_health_safe()
     degraded = bridge.list_degraded_models()
@@ -1005,6 +1042,7 @@ async def app_sync_host(conversation_id: str = "") -> mcp_types.CallToolResult:
         degraded_models=degraded,
         sync_transcript=bool(pinned_id),
         web_context_health=web_context_health,
+        session_telemetry=session_telemetry,
     )
     sidebar = await asyncio.to_thread(host_sync.build_sidebar)
     viewed_info = await asyncio.to_thread(host_sync.detect_viewed_conversation_info)
@@ -1017,6 +1055,7 @@ async def app_sync_host(conversation_id: str = "") -> mcp_types.CallToolResult:
             "host_mode": host_mode,
             "context_health": context_health,
             "web_context_health": web_context_health,
+            "session_telemetry": session_telemetry,
             "client_health": ch,
             "routing_advisory": routing_advisory,
             "sidebar": sidebar,
@@ -1096,6 +1135,7 @@ async def app_preflight_check(
 
     host_mode: Optional[Dict[str, Any]] = None
     context_health: Optional[Dict[str, Any]] = None
+    session_telemetry: Optional[Dict[str, Any]] = None
     stat_attachments: Optional[List[Dict[str, Any]]] = (
         [dict(a) for a in attachments if isinstance(a, dict)]
         if isinstance(attachments, list)
@@ -1117,6 +1157,10 @@ async def app_preflight_check(
                 host_sync.read_context_health,
                 pinned_id,
                 int(prefs.get("compact_threshold_pct", 75)),
+            )
+            panel_hist_pf = await async_load_panel_chat_history(pinned_id)
+            session_telemetry = await asyncio.to_thread(
+                host_sync.read_session_telemetry, pinned_id, panel_hist_pf
             )
             if attachments and isinstance(attachments, list):
                 ws_roots = await _resolve_workspaces_for_cid(pinned_id)
@@ -1150,6 +1194,7 @@ async def app_preflight_check(
         panel_turn_count=panel_turn_count,
         prefs=prefs,
         web_context_health=web_context_health,
+        session_telemetry=session_telemetry,
     )
     summary_txt = str(advisory.get("primary_reason") or "Preflight checked")
     return mcp_types.CallToolResult(
@@ -1161,6 +1206,7 @@ async def app_preflight_check(
             "client_health": client_health,
             "context_health": context_health,
             "web_context_health": web_context_health,
+            "session_telemetry": session_telemetry,
             "host_mode": host_mode,
             "degraded_models": degraded_models,
         },
@@ -1195,6 +1241,80 @@ async def app_check_context_health(conversation_id: str = "") -> mcp_types.CallT
         content=[mcp_types.TextContent(type="text", text="Context health checked")],
         structured_content={"ok": True, "context_health": health, "prefs": prefs},
     )
+
+
+@mcp.tool(name="app_session_telemetry", meta=APP_ONLY_META)
+async def app_session_telemetry(conversation_id: str = "") -> mcp_types.CallToolResult:
+    """App-only: đọc thống kê token/tool của Antigravity (transcript.jsonl) tách biệt với lượt chat Gemini Web (panel_chats.json)."""
+    cid = (conversation_id or "").strip()
+    if not cid or cid.lower() in ("auto", "unpinned", "none", "off"):
+        err = "Chưa ghim phiên Antigravity để đọc telemetry."
+        return mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text=err)],
+            structured_content={"ok": False, "error": err, "session_telemetry": None},
+            is_error=True,
+        )
+    res = await asyncio.to_thread(resolve_conversation_id_strict, cid)
+    if res["status"] != "pinned" or not res["conversation_id"]:
+        err = res.get("error") or "Phiên hội thoại không tồn tại hoặc mơ hồ."
+        return mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text=err)],
+            structured_content={"ok": False, "error": err, "session_telemetry": None},
+            is_error=True,
+        )
+    pinned_id = res["conversation_id"]
+    panel_hist = await async_load_panel_chat_history(pinned_id)
+    telemetry = await asyncio.to_thread(host_sync.read_session_telemetry, pinned_id, panel_hist)
+    return mcp_types.CallToolResult(
+        content=[mcp_types.TextContent(type="text", text="Session telemetry loaded")],
+        structured_content={"ok": True, "session_telemetry": telemetry},
+    )
+
+
+def _collect_git_handover_snapshot(ws_roots: List[str], timeout_sec: float = 2.0) -> str:
+    """Đọc nhanh `git status --short` và `git diff --stat` (chỉ-đọc, ẩn secret, <= 850 ký tự)."""
+    repo_dir: Optional[Path] = None
+    for raw in ws_roots or []:
+        try:
+            p = Path(raw).resolve(strict=False)
+        except OSError:
+            continue
+        if not p.is_dir():
+            continue
+        for cand in (p, *p.parents):
+            if (cand / ".git").exists():
+                repo_dir = cand
+                break
+            if cand == cand.parent:
+                break
+        if repo_dir is not None:
+            break
+    if repo_dir is None:
+        return ""
+
+    blocks: List[str] = []
+    for args in (("git", "status", "--short"), ("git", "diff", "--stat")):
+        try:
+            proc = subprocess.run(
+                list(args),
+                cwd=str(repo_dir),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_sec,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                blocks.append(proc.stdout.strip())
+        except Exception:
+            continue
+    if not blocks:
+        return ""
+    combined = redact_secrets("\n".join(blocks)).strip()
+    if len(combined) > 850:
+        combined = combined[:835].rstrip() + "\n...[đã rút gọn]"
+    return combined
 
 
 def _extract_latest_checkpoint_summary(conversation_id: str, max_chars: int = 2200) -> str:
@@ -1232,7 +1352,7 @@ async def _build_session_handover_payload(conv_id: str) -> Dict[str, Any]:
     title = active_conv.get("title") or short_id
     ws_roots = await _resolve_workspaces_for_cid(pinned_id)
 
-    def _gather_sync() -> Tuple[List[str], str, List[Dict[str, Any]]]:
+    def _gather_sync() -> Tuple[List[str], str, List[Dict[str, Any]], str]:
         reader = SafeSessionReader(pinned_id, workspace_roots=ws_roots)
         art_names: List[str] = []
         if reader.valid:
@@ -1243,10 +1363,12 @@ async def _build_session_handover_payload(conv_id: str) -> Dict[str, Any]:
                     art_names.append(name)
         cp_summary = _extract_latest_checkpoint_summary(pinned_id, max_chars=2200)
         turns, _ = read_conversation_turns(pinned_id, -1, 8, 3000, False, suppress_web_echo=True)
-        return art_names, cp_summary, turns
+        git_snap = _collect_git_handover_snapshot(ws_roots)
+        return art_names, cp_summary, turns, git_snap
 
-    artifact_names, cp_summary, recent_turns = await asyncio.to_thread(_gather_sync)
+    artifact_names, cp_summary, recent_turns, git_snapshot = await asyncio.to_thread(_gather_sync)
     panel_hist = await async_load_panel_chat_history(pinned_id)
+    telemetry = await asyncio.to_thread(host_sync.read_session_telemetry, pinned_id, panel_hist)
     panel_block = _format_prior_panel_history(panel_hist, max_messages=6, max_chars=1200)
     shared_digest_block = await asyncio.to_thread(format_shared_digest_block, pinned_id, 1200)
 
@@ -1260,6 +1382,17 @@ async def _build_session_handover_payload(conv_id: str) -> Dict[str, Any]:
     if artifact_names:
         art_line = ", ".join(f"`{n}`" for n in artifact_names[:8])
         sections.append(f"**Artifacts chính (tối đa 8):** {art_line}")
+    if git_snapshot:
+        sections.append(f"**Trạng thái Git hiện tại (chỉ-đọc):**\n```text\n{git_snapshot}\n```")
+    if telemetry and (telemetry.get("transcript_metrics") or {}).get("planner_steps", 0) > 0:
+        tm = telemetry["transcript_metrics"]
+        pm = telemetry.get("panel_metrics") or {}
+        sections.append(
+            f"**Telemetry phiên cũ:** AGY {tm['planner_steps']} bước | "
+            f"Fresh In {tm['fresh_input_tokens']:,} | Cache Read {tm['cache_read_tokens']:,} | "
+            f"Output {tm['output_tokens']:,} | web_mcp={tm['web_mcp_reasoning_calls']} | "
+            f"Panel {pm.get('panel_user_turns', 0)} lượt (0 token AGY)."
+        )
     if cp_summary:
         sections.append(f"**Tóm tắt Checkpoint gần nhất:**\n{cp_summary}")
     if shared_digest_block:
@@ -1810,8 +1943,9 @@ async def app_save_prefs(
     sync_transcript: Optional[bool] = None,
     auto_compact_guard: Optional[bool] = None,
     compact_threshold_pct: Optional[int] = None,
+    patch_first_mode: Optional[bool] = None,
 ) -> mcp_types.CallToolResult:
-    """App-only: lưu từng phần tùy chọn model, thinking effort, pill/phân quyền slash và auto-compact guard (không ghi đè field bỏ trống)."""
+    """App-only: lưu từng phần tùy chọn model, thinking effort, pill/phân quyền slash, patch-first và auto-compact guard (không ghi đè field bỏ trống)."""
     updates: Dict[str, Any] = {}
     if selected_model is not None:
         updates["selected_model"] = selected_model
@@ -1851,6 +1985,8 @@ async def app_save_prefs(
         updates["sync_transcript"] = bool(sync_transcript)
     if auto_compact_guard is not None:
         updates["auto_compact_guard"] = bool(auto_compact_guard)
+    if patch_first_mode is not None:
+        updates["patch_first_mode"] = bool(patch_first_mode)
     if compact_threshold_pct is not None:
         updates["compact_threshold_pct"] = int(compact_threshold_pct)
     prefs = save_panel_prefs(updates)
@@ -2176,6 +2312,7 @@ async def _execute_direct_chat_core(
     conversation_id: str = "",
     attachments: Optional[List[Dict[str, Any]]] = None,
     client_ts: int = 0,
+    output_contract: str = "",
     progress_cb: Optional[Callable[[str], None]] = None,
     live_state_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
     cancel_event: Optional[asyncio.Event] = None,
@@ -2202,6 +2339,10 @@ async def _execute_direct_chat_core(
     prefs = load_panel_prefs()
     sel_model = (model or prefs.get("selected_model") or "auto").strip()
     sel_thinking = (thinking_level or prefs.get("thinking_level") or "high").strip()
+    contract_norm = str(output_contract or "").strip().lower()
+    use_patch_contract = (contract_norm == "patch") or (
+        contract_norm != "normal" and bool(prefs.get("patch_first_mode"))
+    )
 
     conv_key, eff_session_id, active_conv, err_res = _validate_direct_chat_session(
         sync_transcript=sync_transcript,
@@ -2345,6 +2486,8 @@ async def _execute_direct_chat_core(
             parts.append(rehydrated_panel_block)
         if attach_text:
             parts.append(attach_text)
+        if use_patch_contract:
+            parts.append(PATCH_FIRST_CONTRACT_APPENDIX)
         parts.append(f"Câu hỏi / yêu cầu hiện tại của người dùng:\n{message}")
         prompt_to_send = "\n\n".join(parts)
     else:
@@ -2370,6 +2513,8 @@ async def _execute_direct_chat_core(
             std_parts.append(rehydrated_panel_block)
         if attach_text:
             std_parts.append(attach_text)
+        if use_patch_contract:
+            std_parts.append(PATCH_FIRST_CONTRACT_APPENDIX)
         if std_parts:
             std_parts.append(f"Câu hỏi / yêu cầu hiện tại của người dùng:\n{message}")
             prompt_to_send = "\n\n".join(std_parts)
@@ -2523,6 +2668,7 @@ async def _execute_direct_chat_core(
         cp_after = bridge.get_session_checkpoint(eff_session_id)
 
         reply_text = res.get("text", "")
+        patch_readiness = analyze_reply_patch_readiness(reply_text)
         thoughts = res.get("thoughts")
         citations = res.get("citations") or []
         inspected_items = res.get("inspected_items") or []
@@ -2553,6 +2699,7 @@ async def _execute_direct_chat_core(
             "synced_turns": synced_turns,
             "conv_short_id": active_conv["short_id"] if active_conv else "",
             "images": images,
+            "patch_readiness": patch_readiness,
             "ts": int(time.time() * 1000),
             "_cp_after": cp_after,
         }
@@ -2594,6 +2741,7 @@ async def _execute_direct_chat_core(
             "chat_threads": tstate["threads"],
             "web_context_health": web_context_health,
             "epoch_rolled_over": bool(res.get("epoch_rolled_over")),
+            "patch_readiness": patch_readiness,
         }
         if fallback_from:
             payload["fallback_from"] = fallback_from
@@ -2622,6 +2770,7 @@ async def app_direct_chat(
     conversation_id: str = "",
     attachments: Optional[List[Dict[str, Any]]] = None,
     client_ts: int = 0,
+    output_contract: str = "",
 ) -> mcp_types.CallToolResult:
     """App-only: gửi tin nhắn trực tiếp từ Panel tới Gemini Web, chỉ đọc đúng ngữ cảnh của `conversation_id` được ghim."""
     return await _execute_direct_chat_core(
@@ -2632,6 +2781,7 @@ async def app_direct_chat(
         conversation_id=conversation_id,
         attachments=attachments,
         client_ts=client_ts,
+        output_contract=output_contract,
     )
 
 
@@ -2645,6 +2795,7 @@ async def app_start_direct_chat(
     attachments: Optional[List[Dict[str, str]]] = None,
     request_id: str = "",
     client_ts: int = 0,
+    output_contract: str = "",
 ) -> mcp_types.CallToolResult:
     """App-only: khởi chạy câu hỏi Gemini Web ở nền (có hỗ trợ idempotency qua `request_id`) và trả `job_id` ngay lập tức."""
     _prune_chat_jobs()
@@ -2719,6 +2870,7 @@ async def app_start_direct_chat(
                 conversation_id=conversation_id,
                 attachments=attachments,
                 client_ts=client_ts,
+                output_contract=output_contract,
                 progress_cb=_on_progress,
                 live_state_cb=_on_live_state,
                 cancel_event=cancel_event,

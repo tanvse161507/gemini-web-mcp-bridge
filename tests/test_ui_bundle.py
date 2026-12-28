@@ -190,6 +190,16 @@ class TestUiBundle(unittest.TestCase):
             "Drive",
             "Log in",
             "btnToggleCtxMode",
+            # Quota-reduction optimization hooks
+            "btnTogglePatchMode",
+            "patch_first_mode",
+            "sessionTelemetryCard",
+            "request_web_patch_first",
+            "outline_not_patch_ready",
+            "heavy_host_quota_burn",
+            "web_delegation_gap",
+            "data-convert-patch",
+            "btnTogglePatchFirstPref",
         ):
             with self.subTest(hook=hook):
                 self.assertIn(hook, self.html)
