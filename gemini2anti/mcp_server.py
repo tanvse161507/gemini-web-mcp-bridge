@@ -54,6 +54,13 @@ from gemini2anti.delegation_policy import (
     sanitize_command_overrides,
 )
 from gemini2anti.routing_advisor import analyze_reply_patch_readiness, evaluate_routing_risk
+from gemini2anti.stream_checkpoint import (
+    checkpoint_store,
+    compute_input_hash,
+    evaluate_neon_stream_preflight,
+    build_resume_prompt,
+    stitch_resumed_output,
+)
 from gemini2anti.transcript_reader import (
     list_recent_conversations,
     resolve_conversation_id_strict,
@@ -2313,6 +2320,8 @@ async def _execute_direct_chat_core(
     attachments: Optional[List[Dict[str, Any]]] = None,
     client_ts: int = 0,
     output_contract: str = "",
+    resume_checkpoint_id: str = "",
+    fallback_to_auto: bool = False,
     progress_cb: Optional[Callable[[str], None]] = None,
     live_state_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
     cancel_event: Optional[asyncio.Event] = None,
@@ -2350,6 +2359,69 @@ async def _execute_direct_chat_core(
     )
     if err_res is not None:
         return err_res
+
+    resumed_cp: Optional[Dict[str, Any]] = None
+    resumed_fallback_from = ""
+    effective_message = message
+    resume_id_clean = str(resume_checkpoint_id or "").strip()
+    if resume_id_clean:
+        resumed_cp = checkpoint_store.get_checkpoint(resume_id_clean, conv_key=conv_key)
+        if resumed_cp is None:
+            err_msg = "Không tìm thấy checkpoint hợp lệ cho phiên hiện tại."
+            return mcp_types.CallToolResult(
+                content=[mcp_types.TextContent(type="text", text=err_msg)],
+                structured_content={"ok": False, "error": err_msg},
+                is_error=True,
+            )
+        if not effective_message.strip():
+            effective_message = str(resumed_cp.get("original_message") or "")
+        if not contract_norm and resumed_cp.get("output_contract"):
+            contract_norm = str(resumed_cp.get("output_contract") or "").strip().lower()
+            use_patch_contract = (contract_norm == "patch") or (
+                contract_norm != "normal" and bool(prefs.get("patch_first_mode"))
+            )
+        if fallback_to_auto or str(resumed_cp.get("model") or "").strip().lower() in ("neon", "gemini-neon"):
+            resumed_fallback_from = str(resumed_cp.get("model") or sel_model)
+            sel_model = "auto"
+        effective_message = build_resume_prompt(
+            str(resumed_cp.get("original_message") or effective_message),
+            str(resumed_cp.get("partial_output") or ""),
+            int(resumed_cp.get("cursor_offset") or 0),
+            str(resumed_cp["checkpoint_id"]),
+            resumed_cp.get("completed_chunks"),
+        )
+
+    input_hash = (
+        str(resumed_cp.get("input_hash") or "")
+        if resumed_cp is not None
+        else compute_input_hash(conv_key, sel_model, message, contract_norm)
+    )
+    degraded_now = (
+        bridge.list_degraded_models()
+        if callable(getattr(bridge, "list_degraded_models", None))
+        else []
+    )
+    cbs_now = (
+        bridge.get_circuit_breaker_summary()
+        if callable(getattr(bridge, "get_circuit_breaker_summary", None))
+        else {}
+    )
+    ctx_health_guard = (
+        await asyncio.to_thread(
+            host_sync.read_context_health,
+            active_conv["id"],
+            int(prefs.get("compact_threshold_pct", 75)),
+        )
+        if active_conv
+        else None
+    )
+    neon_guard = evaluate_neon_stream_preflight(
+        selected_model=sel_model,
+        context_health=ctx_health_guard,
+        degraded_models=degraded_now,
+        circuit_breakers=cbs_now,
+        prompt_text=effective_message,
+    )
 
     recent = await asyncio.to_thread(list_recent_conversations, 12)
     prior_history_raw = await async_load_panel_chat_history(conv_key)
@@ -2393,7 +2465,7 @@ async def _execute_direct_chat_core(
 
     synced_turns = 0
     latest_step: Optional[int] = None
-    prompt_to_send = message
+    prompt_to_send = effective_message
     reader: Optional[SafeSessionReader] = None
     attached_items: List[Dict[str, Any]] = []
     binary_files: List[str] = []
@@ -2402,6 +2474,7 @@ async def _execute_direct_chat_core(
     live_box: Dict[str, Any] = {
         "current_round_thoughts": "",
         "current_partial_text": "",
+        "best_partial_text": "",
         "live_inspected": [],
         "thinking_acc_sec": 0.0,
         "round_think_start": None,
@@ -2488,7 +2561,7 @@ async def _execute_direct_chat_core(
             parts.append(attach_text)
         if use_patch_contract:
             parts.append(PATCH_FIRST_CONTRACT_APPENDIX)
-        parts.append(f"Câu hỏi / yêu cầu hiện tại của người dùng:\n{message}")
+        parts.append(f"Câu hỏi / yêu cầu hiện tại của người dùng:\n{effective_message}")
         prompt_to_send = "\n\n".join(parts)
     else:
         attach_text = ""
@@ -2516,7 +2589,7 @@ async def _execute_direct_chat_core(
         if use_patch_contract:
             std_parts.append(PATCH_FIRST_CONTRACT_APPENDIX)
         if std_parts:
-            std_parts.append(f"Câu hỏi / yêu cầu hiện tại của người dùng:\n{message}")
+            std_parts.append(f"Câu hỏi / yêu cầu hiện tại của người dùng:\n{effective_message}")
             prompt_to_send = "\n\n".join(std_parts)
 
     if cancel_event is not None and cancel_event.is_set():
@@ -2577,6 +2650,8 @@ async def _execute_direct_chat_core(
                     live_box["thinking_acc_sec"] += max(0.0, time.time() - float(r_start))
                 live_box["round_text_started"] = True
             live_box["current_partial_text"] = clean_partial
+            if len(clean_partial) > len(str(live_box.get("best_partial_text") or "")):
+                live_box["best_partial_text"] = clean_partial
             phase = "streaming" if clean_partial.strip() else "thinking"
             stage_txt = (
                 f"Đang nhận phản hồi từ Gemini Web ({len(clean_partial)} ký tự)..."
@@ -2668,17 +2743,34 @@ async def _execute_direct_chat_core(
         cp_after = bridge.get_session_checkpoint(eff_session_id)
 
         reply_text = res.get("text", "")
+        if resumed_cp is not None:
+            reply_text = stitch_resumed_output(
+                str(resumed_cp.get("partial_output") or ""),
+                reply_text,
+            )
+            checkpoint_store.mark_resumed(
+                str(resumed_cp["checkpoint_id"]),
+                reply_text,
+                fallback_model=sel_model,
+                conv_key=conv_key,
+            )
         patch_readiness = analyze_reply_patch_readiness(reply_text)
         thoughts = res.get("thoughts")
         citations = res.get("citations") or []
         inspected_items = res.get("inspected_items") or []
         images = res.get("images") or []
         fallback_from = res.get("fallback_from")
+        if resumed_fallback_from and not fallback_from:
+            fallback_from = resumed_fallback_from
         effective_model = (res.get("model") or sel_model) if fallback_from else sel_model
 
         user_entry: Dict[str, Any] = {
             "role": "user",
-            "text": message,
+            "text": (
+                f"Tiếp tục từ checkpoint #{resumed_cp['checkpoint_id']}"
+                if (resumed_cp is not None and not message.strip())
+                else message
+            ),
             "ts": user_ts,
             "_cp_before": cp_before,
         }
@@ -2705,6 +2797,10 @@ async def _execute_direct_chat_core(
         }
         if fallback_from:
             assistant_entry["fallback_from"] = fallback_from
+        if resumed_cp is not None:
+            assistant_entry["resumed_from_checkpoint"] = str(resumed_cp["checkpoint_id"])
+            assistant_entry["cursor_offset_before"] = int(resumed_cp.get("cursor_offset") or 0)
+            assistant_entry["input_hash"] = input_hash
         saved_chats = await async_append_panel_chat_exchange(conv_key, user_entry, assistant_entry)
         tstate = await async_list_panel_chat_threads(conv_key)
         if active_conv:
@@ -2745,6 +2841,10 @@ async def _execute_direct_chat_core(
         }
         if fallback_from:
             payload["fallback_from"] = fallback_from
+        if resumed_cp is not None:
+            payload["resumed_from_checkpoint"] = str(resumed_cp["checkpoint_id"])
+            payload["cursor_offset_before"] = int(resumed_cp.get("cursor_offset") or 0)
+            payload["input_hash"] = input_hash
         return mcp_types.CallToolResult(
             content=[mcp_types.TextContent(type="text", text=reply_text)],
             structured_content=payload,
@@ -2754,9 +2854,50 @@ async def _execute_direct_chat_core(
     except Exception as e:
         err_txt = _format_exc(e, phase=str(live_box.get("stage") or "direct_chat"))
         logger.error(f"Lỗi app_direct_chat: {err_txt}")
+        best_partial = str(live_box.get("best_partial_text") or "")
+        should_checkpoint = bool(
+            best_partial
+            or sel_model == "gemini-neon"
+            or is_transient_network_error(e)
+            or resumed_cp is not None
+        )
+        err_sc: Dict[str, Any] = {"ok": False, "error": err_txt}
+        if should_checkpoint:
+            salvaged = (
+                stitch_resumed_output(str(resumed_cp.get("partial_output") or ""), best_partial)
+                if resumed_cp is not None
+                else best_partial
+            )
+            saved_cp = checkpoint_store.save_interrupted(
+                conv_key=conv_key,
+                input_hash=input_hash,
+                model=str(resumed_cp.get("model") or sel_model) if resumed_cp is not None else sel_model,
+                original_message=(
+                    str(resumed_cp.get("original_message") or message)
+                    if resumed_cp is not None
+                    else message
+                ),
+                partial_output=salvaged,
+                error=err_txt,
+                output_contract=contract_norm,
+                preflight_flags=neon_guard["preflight_flags"],
+                completed_chunks=(resumed_cp.get("completed_chunks") if resumed_cp is not None else None),
+                checkpoint_id=(str(resumed_cp["checkpoint_id"]) if resumed_cp is not None else ""),
+            )
+            err_sc.update(
+                {
+                    "checkpoint_id": saved_cp["checkpoint_id"],
+                    "input_hash": saved_cp["input_hash"],
+                    "partial_output": saved_cp["partial_output"],
+                    "cursor_offset": saved_cp["cursor_offset"],
+                    "can_resume": True,
+                    "recommended_fallback": "auto",
+                    "preflight_flags": neon_guard["preflight_flags"],
+                }
+            )
         return mcp_types.CallToolResult(
             content=[mcp_types.TextContent(type="text", text=f"Lỗi Gemini Web: {err_txt}")],
-            structured_content={"ok": False, "error": err_txt},
+            structured_content=err_sc,
             is_error=True,
         )
 
@@ -2771,6 +2912,8 @@ async def app_direct_chat(
     attachments: Optional[List[Dict[str, Any]]] = None,
     client_ts: int = 0,
     output_contract: str = "",
+    resume_checkpoint_id: str = "",
+    fallback_to_auto: bool = False,
 ) -> mcp_types.CallToolResult:
     """App-only: gửi tin nhắn trực tiếp từ Panel tới Gemini Web, chỉ đọc đúng ngữ cảnh của `conversation_id` được ghim."""
     return await _execute_direct_chat_core(
@@ -2782,6 +2925,46 @@ async def app_direct_chat(
         attachments=attachments,
         client_ts=client_ts,
         output_contract=output_contract,
+        resume_checkpoint_id=resume_checkpoint_id,
+        fallback_to_auto=fallback_to_auto,
+    )
+
+
+@mcp.tool(name="app_stream_checkpoints", meta=APP_ONLY_META)
+async def app_stream_checkpoints(
+    conversation_id: str = "",
+    sync_transcript: bool = True,
+) -> mcp_types.CallToolResult:
+    """App-only: liệt kê các checkpoint stream của đúng phiên hiện tại (không lộ chéo phiên)."""
+    conv_key, _, _, err_res = _validate_direct_chat_session(
+        sync_transcript=sync_transcript,
+        conversation_id=conversation_id,
+    )
+    if err_res is not None:
+        return err_res
+    cps = checkpoint_store.list_checkpoints(conv_key)
+    return mcp_types.CallToolResult(
+        content=[mcp_types.TextContent(type="text", text=f"Loaded {len(cps)} checkpoints")],
+        structured_content={"ok": True, "checkpoints": cps},
+    )
+
+
+@mcp.tool(name="app_resume_stream_checkpoint", meta=APP_ONLY_META)
+async def app_resume_stream_checkpoint(
+    checkpoint_id: str,
+    conversation_id: str = "",
+    sync_transcript: bool = True,
+    fallback_to_auto: bool = True,
+    thinking_level: str = "",
+) -> mcp_types.CallToolResult:
+    """App-only: nối tiếp luồng stream bị đứt từ `checkpoint_id` (mặc định hạ về `auto` để tránh lặp timeout)."""
+    return await _execute_direct_chat_core(
+        message="",
+        thinking_level=thinking_level,
+        sync_transcript=sync_transcript,
+        conversation_id=conversation_id,
+        resume_checkpoint_id=checkpoint_id,
+        fallback_to_auto=fallback_to_auto,
     )
 
 
@@ -2796,6 +2979,8 @@ async def app_start_direct_chat(
     request_id: str = "",
     client_ts: int = 0,
     output_contract: str = "",
+    resume_checkpoint_id: str = "",
+    fallback_to_auto: bool = False,
 ) -> mcp_types.CallToolResult:
     """App-only: khởi chạy câu hỏi Gemini Web ở nền (có hỗ trợ idempotency qua `request_id`) và trả `job_id` ngay lập tức."""
     _prune_chat_jobs()
@@ -2871,6 +3056,8 @@ async def app_start_direct_chat(
                 attachments=attachments,
                 client_ts=client_ts,
                 output_contract=output_contract,
+                resume_checkpoint_id=resume_checkpoint_id,
+                fallback_to_auto=fallback_to_auto,
                 progress_cb=_on_progress,
                 live_state_cb=_on_live_state,
                 cancel_event=cancel_event,

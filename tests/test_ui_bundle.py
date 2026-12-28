@@ -200,6 +200,11 @@ class TestUiBundle(unittest.TestCase):
             "web_delegation_gap",
             "data-convert-patch",
             "btnTogglePatchFirstPref",
+            # P0-P3 Neon stream checkpoint/resume hooks
+            "data-resume-cp",
+            "resume_checkpoint_id",
+            "checkpoint-salvage-box",
+            "resumed_from_checkpoint",
         ):
             with self.subTest(hook=hook):
                 self.assertIn(hook, self.html)

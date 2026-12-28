@@ -678,9 +678,17 @@ def evaluate_routing_risk(
 
     # 8. long_running_stream_risk
     high_thinking_risk_factors: List[str] = []
+    neon_high_context = bool(
+        norm_model == "gemini-neon" and has_valid_ctx and ctx_usage_pct >= 45.0
+    )
+    neon_ctx_label = (
+        f"ngữ cảnh AGY {round(ctx_usage_pct, 1):g}% (>=45%, Neon dễ nghẽn stream)"
+    )
     if norm_thinking == "high":
         if norm_model == "gemini-neon":
             high_thinking_risk_factors.append("model Neon dễ nghẽn")
+        if neon_high_context:
+            high_thinking_risk_factors.append(neon_ctx_label)
         if is_heavy_payload:
             high_thinking_risk_factors.append("payload nặng")
         if is_panel_thread_long:
@@ -701,13 +709,21 @@ def evaluate_routing_risk(
         and heavy_reasoning_prompt
     )
 
-    has_long_stream_risk = bool(high_thinking_risk_factors) or low_perm_heavy_agent
+    has_long_stream_risk = bool(high_thinking_risk_factors) or low_perm_heavy_agent or neon_high_context
     long_stream_sev = "medium"
     if has_long_stream_risk:
-        if len(high_thinking_risk_factors) >= 2 or (
-            norm_thinking == "high"
-            and norm_model == "gemini-neon"
-            and (is_model_degraded or is_heavy_payload or is_panel_thread_long or has_client_conn_risk)
+        if (
+            len(high_thinking_risk_factors) >= 2
+            or (
+                norm_model == "gemini-neon"
+                and neon_high_context
+                and (norm_thinking == "high" or is_heavy_payload or is_model_degraded)
+            )
+            or (
+                norm_thinking == "high"
+                and norm_model == "gemini-neon"
+                and (is_model_degraded or is_heavy_payload or is_panel_thread_long or has_client_conn_risk)
+            )
         ):
             long_stream_sev = "high"
 
@@ -715,6 +731,10 @@ def evaluate_routing_risk(
         if high_thinking_risk_factors:
             lr_reasons.append(
                 "Thinking Cao kết hợp với " + ", ".join(high_thinking_risk_factors)
+            )
+        elif neon_high_context:
+            lr_reasons.append(
+                f"Model Neon kết hợp với ngữ cảnh AGY {round(ctx_usage_pct, 1):g}% (>=45%, dễ nghẽn/timeout stream)"
             )
         if low_perm_heavy_agent:
             lr_reasons.append(
@@ -731,6 +751,7 @@ def evaluate_routing_risk(
                     "thinking_level": norm_thinking,
                     "factors": high_thinking_risk_factors,
                     "low_perm_heavy_agent": low_perm_heavy_agent,
+                    "neon_high_context": neon_high_context,
                 },
             }
         )

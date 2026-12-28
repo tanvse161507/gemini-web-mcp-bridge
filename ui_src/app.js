@@ -1667,8 +1667,14 @@ function evaluateRoutingRiskLocal({
 
   // 8. long_running_stream_risk
   const highThinkingRiskFactors = [];
+  const neonHighContext = Boolean(
+    normModel === "gemini-neon" && hasValidCtx && ctxUsagePct >= 45.0
+  );
+  const neonCtxPctStr = `${Math.round(ctxUsagePct * 10) / 10}`;
+  const neonCtxLabel = `ngữ cảnh AGY ${neonCtxPctStr}% (>=45%, Neon dễ nghẽn stream)`;
   if (normThinking === "high") {
     if (normModel === "gemini-neon") highThinkingRiskFactors.push("model Neon dễ nghẽn");
+    if (neonHighContext) highThinkingRiskFactors.push(neonCtxLabel);
     if (isHeavyPayload) highThinkingRiskFactors.push("payload nặng");
     if (isPanelThreadLong) {
       highThinkingRiskFactors.push(
@@ -1683,11 +1689,14 @@ function evaluateRoutingRiskLocal({
       payloadStats.prompt_chars >= 6000
   );
   const lowPermHeavyAgent = normAction === "send_agent" && pillPerm === "low" && heavyReasoningPrompt;
-  const hasLongStreamRisk = highThinkingRiskFactors.length > 0 || lowPermHeavyAgent;
+  const hasLongStreamRisk = highThinkingRiskFactors.length > 0 || lowPermHeavyAgent || neonHighContext;
   let longStreamSev = "medium";
   if (hasLongStreamRisk) {
     if (
       highThinkingRiskFactors.length >= 2 ||
+      (normModel === "gemini-neon" &&
+        neonHighContext &&
+        (normThinking === "high" || isHeavyPayload || isModelDegraded)) ||
       (normThinking === "high" &&
         normModel === "gemini-neon" &&
         (isModelDegraded || isHeavyPayload || isPanelThreadLong || hasClientConnRisk))
@@ -1697,6 +1706,10 @@ function evaluateRoutingRiskLocal({
     const lrReasons = [];
     if (highThinkingRiskFactors.length) {
       lrReasons.push("Thinking Cao kết hợp với " + highThinkingRiskFactors.join(", "));
+    } else if (neonHighContext) {
+      lrReasons.push(
+        `Model Neon kết hợp với ngữ cảnh AGY ${neonCtxPctStr}% (>=45%, dễ nghẽn/timeout stream)`
+      );
     }
     if (lowPermHeavyAgent) {
       lrReasons.push(
@@ -1708,7 +1721,12 @@ function evaluateRoutingRiskLocal({
       severity: longStreamSev,
       title: "Nguy cơ đứt stream hoặc suy luận kéo dài",
       reason: lrReasons.join("; ") + ".",
-      meta: { thinking_level: normThinking, factors: highThinkingRiskFactors, low_perm_heavy_agent: lowPermHeavyAgent },
+      meta: {
+        thinking_level: normThinking,
+        factors: highThinkingRiskFactors,
+        low_perm_heavy_agent: lowPermHeavyAgent,
+        neon_high_context: neonHighContext,
+      },
     });
     summaryParts.push("Nguy cơ đứt stream dài");
   }
@@ -2801,11 +2819,19 @@ async function pollDirectChatJob(jobId) {
         state.ambiguousCandidates = finalPayload.ambiguous_candidates;
         state.pinStatus = finalPayload.pin_status || "ambiguous";
       }
-      state.messages.push({
+      const errEntry = {
         role: "assistant",
         error: true,
         text: normalizeUiErrorText(finalPayload.error || "Không nhận được phản hồi từ Gemini Web."),
-      });
+      };
+      if (finalPayload.checkpoint_id) {
+        errEntry.checkpoint_id = finalPayload.checkpoint_id;
+        errEntry.partial_output = finalPayload.partial_output || "";
+        errEntry.cursor_offset = Number(finalPayload.cursor_offset || 0);
+        errEntry.can_resume = Boolean(finalPayload.can_resume);
+        errEntry.recommended_fallback = finalPayload.recommended_fallback || "auto";
+      }
+      state.messages.push(errEntry);
     }
   }
 }
@@ -3872,6 +3898,8 @@ async function sendDirectChat(overridePayload = null) {
     request_id: requestId,
     client_ts: userTs,
     output_contract: String(overridePayload?.output_contract || ""),
+    resume_checkpoint_id: String(overridePayload?.resume_checkpoint_id || ""),
+    fallback_to_auto: Boolean(overridePayload?.fallback_to_auto),
   };
 
   try {
@@ -3908,11 +3936,19 @@ async function sendDirectChat(overridePayload = null) {
           state.ambiguousCandidates = legacyPayload.ambiguous_candidates;
           state.pinStatus = legacyPayload.pin_status || "ambiguous";
         }
-        state.messages.push({
+        const errEntry = {
           role: "assistant",
           error: true,
           text: legacyPayload?.error || "Không nhận được phản hồi từ Gemini Web.",
-        });
+        };
+        if (legacyPayload?.checkpoint_id) {
+          errEntry.checkpoint_id = legacyPayload.checkpoint_id;
+          errEntry.partial_output = legacyPayload.partial_output || "";
+          errEntry.cursor_offset = Number(legacyPayload.cursor_offset || 0);
+          errEntry.can_resume = Boolean(legacyPayload.can_resume);
+          errEntry.recommended_fallback = legacyPayload.recommended_fallback || "auto";
+        }
+        state.messages.push(errEntry);
       }
     } else {
       const startPayload = parseStructured(startRes);
@@ -4009,6 +4045,19 @@ async function sendTaskToAgent(overrideOpts = null) {
   } catch (err) {
     showToast("Lỗi gửi Agent: " + (err?.message || err), true);
   }
+}
+
+async function resumeFromCheckpoint(checkpointId, fallbackToAuto = true) {
+  const cpId = String(checkpointId || "").trim();
+  if (!cpId) return;
+  await sendDirectChat({
+    text: `Tiếp tục từ checkpoint #${cpId}`,
+    attachments: [],
+    resume_checkpoint_id: cpId,
+    fallback_to_auto: Boolean(fallbackToAuto),
+    skipAdvisorGate: true,
+    skipCompactGate: true,
+  });
 }
 
 async function requestWebPatchConversion(sourceText) {
@@ -4946,10 +4995,25 @@ function renderChatList() {
         }
 
         if (msg.error) {
+          const salvageHtml = msg.partial_output
+            ? `<div class="checkpoint-salvage-box">
+                 <div class="checkpoint-salvage-head">
+                   <span>Đã cứu dữ liệu chặng trước (offset ${escapeHtml(String(msg.cursor_offset || msg.partial_output.length))})</span>
+                   ${msg.checkpoint_id ? `<span>#${escapeHtml(msg.checkpoint_id)}</span>` : ""}
+                 </div>
+                 <pre class="checkpoint-salvage-pre">${escapeHtml(String(msg.partial_output).slice(-800))}</pre>
+               </div>`
+            : "";
+          const resumeBtnHtml =
+            msg.can_resume && msg.checkpoint_id
+              ? `<button type="button" class="icon-btn icon-btn-outline" data-resume-cp="${escapeHtml(msg.checkpoint_id)}" title="Nối tiếp từ checkpoint bằng model Tự động để tránh lặp timeout" ${state.busyChat || state.busyRevert ? "disabled" : ""}><span>Tiếp tục từ checkpoint (Tự động)</span></button>`
+              : "";
           return `
             <div class="msg msg-assistant msg-error">
               <div class="md-prose">${escapeHtml(msg.text).replace(/\n/g, "<br>")}</div>
+              ${salvageHtml}
               <div class="msg-footer">
+                ${resumeBtnHtml}
                 <button type="button" class="icon-btn" data-retry="${idx}" title="Thử lại câu hỏi này" ${state.busyChat || state.busyRevert ? "disabled" : ""}>${ICON_REFRESH}<span>Thử lại</span></button>
                 <span class="msg-meta">Lỗi xử lý</span>
               </div>
@@ -5028,6 +5092,10 @@ function renderChatList() {
               ? `<span class="patch-badge outline" title="Mới là dàn ý — nên yêu cầu xuất Patch/Diff trước khi giao Agent">Dàn ý</span><button type="button" class="icon-btn icon-btn-outline" data-convert-patch="${idx}" title="Yêu cầu Gemini Web chuyển dàn ý này thành Unified Diff / code áp trực tiếp (0 tốn token AGY)" ${state.busyChat ? "disabled" : ""}><span>Xuất Patch</span></button>`
               : "";
 
+        const resumedBadgeHtml = msg.resumed_from_checkpoint
+          ? `<span class="patch-badge ready" title="Đã nối tiếp không lặp từ checkpoint">Nối tiếp #${escapeHtml(msg.resumed_from_checkpoint)}</span>`
+          : "";
+
         return `
           <div class="msg msg-assistant">
             ${thoughtHtml}
@@ -5037,6 +5105,7 @@ function renderChatList() {
             <div class="msg-footer">
               <button type="button" class="icon-btn" data-copy="${idx}" title="Sao chép phản hồi">${ICON_COPY}<span>Copy</span></button>
               <button type="button" class="icon-btn" data-retry="${idx}" title="Thử lại câu hỏi này với model/thinking hiện tại" ${state.busyChat || state.busyRevert ? "disabled" : ""}>${ICON_REFRESH}<span>Thử lại</span></button>
+              ${resumedBadgeHtml}
               ${patchBadgeHtml}
               ${canMessage ? `<button type="button" class="icon-btn icon-btn-outline" data-forward="${idx}" title="Chuyển kết quả cho Agent ghi file">${ICON_SEND_FILE}<span>Gửi Agent ghi file</span></button>` : ""}
               <span class="msg-meta">${escapeHtml(metaParts.join(" · "))}</span>
@@ -5161,6 +5230,13 @@ function renderChatList() {
     btn.onclick = () => {
       const msg = state.messages[Number(btn.dataset.convertPatch)];
       if (msg) requestWebPatchConversion(msg.text);
+    };
+  });
+
+  chatList.querySelectorAll("[data-resume-cp]").forEach((btn) => {
+    btn.onclick = () => {
+      const cpId = btn.dataset.resumeCp;
+      if (cpId) resumeFromCheckpoint(cpId, true);
     };
   });
 

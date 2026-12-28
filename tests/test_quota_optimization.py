@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from gemini2anti import client, host_sync, mcp_server, routing_advisor, transcript_reader
+from gemini2anti import client, host_sync, mcp_server, routing_advisor, stream_checkpoint, transcript_reader
 from tests.test_ui_resilience import _run_app_js_scenario
 
 
@@ -26,6 +26,7 @@ class TestQuotaOptimization(unittest.IsolatedAsyncioTestCase):
         self.state_file = Path(self._tmp.name) / "panel_state.json"
         self.chats_file = Path(self._tmp.name) / "panel_chats.json"
         self.ws_file = Path(self._tmp.name) / "panel_ws.json"
+        self.cp_file = Path(self._tmp.name) / "panel_stream_checkpoints.json"
         self.cid = "11111111-2222-3333-4444-555555555555"
         self.log_dir = self.brain_dir / self.cid / ".system_generated" / "logs"
         self.log_dir.mkdir(parents=True, exist_ok=True)
@@ -37,16 +38,19 @@ class TestQuotaOptimization(unittest.IsolatedAsyncioTestCase):
         self._p2 = mock.patch.object(client, "_PANEL_STATE_FILE", self.state_file)
         self._p3 = mock.patch.object(client, "_PANEL_CHATS_FILE", self.chats_file)
         self._p4 = mock.patch.object(client, "_PANEL_WORKSPACES_FILE", self.ws_file)
+        self._p5 = mock.patch.object(stream_checkpoint, "_STREAM_CHECKPOINTS_FILE", self.cp_file)
         self._p1.start()
         self._p2.start()
         self._p3.start()
         self._p4.start()
+        self._p5.start()
 
     def tearDown(self) -> None:
         self._p1.stop()
         self._p2.stop()
         self._p3.stop()
         self._p4.stop()
+        self._p5.stop()
         host_sync._CONTEXT_HEALTH_CACHE.clear()
         host_sync._SESSION_TELEMETRY_CACHE.clear()
         self._tmp.cleanup()
@@ -425,6 +429,186 @@ class TestQuotaOptimization(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("AIzaSy1234567890abcdef123456", md)
         self.assertIn("[REDACTED]", md)
         self.assertLessEqual(len(md), 6000)
+
+    async def test_stream_checkpoint_25_50_75_drop_salvage_and_resume_chaos(self) -> None:
+        full_text = (
+            "PART_1_HEADER: thiết kế khung xử lý chunking an toàn. "
+            "PART_2_MIDDLE: lưu cursor_offset và input_hash sau từng chặng. "
+            "PART_3_TAIL: nối tiếp bằng model Tự động không lặp đoạn cũ. "
+            "PART_4_END: kiểm chứng bằng unittest và git diff."
+        )
+        drops = [
+            (0.25, client.GeminiTimeoutError("read timed out at 25%")),
+            (0.50, client.APIError("Status: 502 Bad Gateway at 50%")),
+            (0.75, ConnectionResetError("connection reset at 75%")),
+        ]
+        prior_cp_id = ""
+        for frac, exc in drops:
+            cut = int(len(full_text) * frac)
+            chunk = full_text[:cut]
+
+            async def _chaos_chat(**kwargs):
+                cb = kwargs.get("stream_chunk_cb")
+                on_retry = kwargs.get("on_retry")
+                if cb:
+                    cb(chunk, "Đang suy luận...")
+                if on_retry:
+                    # Simulate transient retry clearing live current_partial_text
+                    on_retry(1, exc)
+                raise exc
+
+            with (
+                self.subTest(drop_frac=frac),
+                mock.patch.object(mcp_server, "_call_bridge_chat", side_effect=_chaos_chat),
+            ):
+                res = await mcp_server.app_direct_chat(
+                    message="Thực hiện nâng cấp P0 cho Neon stream",
+                    model="gemini-neon",
+                    sync_transcript=False,
+                    resume_checkpoint_id=prior_cp_id,
+                )
+                self.assertTrue(res.is_error)
+                sc = res.structured_content
+                self.assertFalse(sc["ok"])
+                self.assertTrue(sc["can_resume"])
+                self.assertEqual(sc["recommended_fallback"], "auto")
+                self.assertTrue(sc["checkpoint_id"])
+                self.assertTrue(sc["input_hash"])
+                self.assertGreaterEqual(sc["cursor_offset"], cut)
+                self.assertIn(chunk[:30], sc["partial_output"])
+                if prior_cp_id:
+                    self.assertEqual(sc["checkpoint_id"], prior_cp_id)
+                prior_cp_id = sc["checkpoint_id"]
+
+        # Cross-session resume MUST be rejected (strict isolation)
+        other_row = [{"source": "USER_EXPLICIT", "type": "USER_INPUT", "step_index": 0, "content": "<USER_REQUEST>other</USER_REQUEST>"}]
+        self._write_lines(self.compact_log, other_row)
+        cross = await mcp_server.app_resume_stream_checkpoint(
+            checkpoint_id=prior_cp_id,
+            conversation_id=self.cid,
+            sync_transcript=True,
+        )
+        self.assertTrue(cross.is_error)
+
+        # Resume in original standalone scope falls back to 'auto' and stitches overlapping seam cleanly
+        overlap_start = max(0, int(len(full_text) * 0.75) - 24)
+        continuation = full_text[overlap_start:]
+        seen_resume_args = {}
+
+        async def _resume_ok(**kwargs):
+            seen_resume_args.update(kwargs)
+            return {
+                "text": continuation,
+                "model": "auto",
+                "thoughts": "",
+                "citations": [],
+                "images": [],
+            }
+
+        with mock.patch.object(mcp_server, "_call_bridge_chat", side_effect=_resume_ok):
+            res_ok = await mcp_server.app_resume_stream_checkpoint(
+                checkpoint_id=prior_cp_id,
+                sync_transcript=False,
+                fallback_to_auto=True,
+            )
+        self.assertFalse(res_ok.is_error)
+        sc_ok = res_ok.structured_content
+        self.assertEqual(seen_resume_args.get("model"), "auto")
+        self.assertEqual(sc_ok["model"], "auto")
+        self.assertEqual(sc_ok["fallback_from"], "gemini-neon")
+        self.assertEqual(sc_ok["resumed_from_checkpoint"], prior_cp_id)
+        self.assertEqual(sc_ok["reply"], full_text)
+
+        # Listed checkpoint is now marked completed
+        listed = await mcp_server.app_stream_checkpoints(sync_transcript=False)
+        self.assertFalse(listed.is_error)
+        cp_entry = next(c for c in listed.structured_content["checkpoints"] if c["checkpoint_id"] == prior_cp_id)
+        self.assertEqual(cp_entry["status"], "completed")
+
+    def test_stream_checkpoint_chunk_dedup_by_input_hash(self) -> None:
+        cp_id = "cp_chunk_dedup"
+        ih = stream_checkpoint.compute_input_hash("standalone", "gemini-neon", "msg")
+        s1 = stream_checkpoint.checkpoint_store.save_chunk_progress(
+            cp_id, "standalone", ih, "gemini-neon", 0, "file_a.py", "ALPHA_CHUNK_DATA_123"
+        )
+        s2 = stream_checkpoint.checkpoint_store.save_chunk_progress(
+            cp_id, "standalone", ih, "gemini-neon", 0, "file_a.py", "ALPHA_CHUNK_DATA_123"
+        )
+        self.assertEqual(len(s1["completed_chunks"]), 1)
+        self.assertEqual(len(s2["completed_chunks"]), 1)
+        self.assertEqual(s2["partial_output"], "ALPHA_CHUNK_DATA_123")
+        self.assertEqual(s2["cursor_offset"], len("ALPHA_CHUNK_DATA_123"))
+
+        # Distinct chunk appends cleanly
+        s3 = stream_checkpoint.checkpoint_store.save_chunk_progress(
+            cp_id, "standalone", ih, "gemini-neon", 1, "file_b.py", "_BETA_CHUNK_DATA"
+        )
+        self.assertEqual(len(s3["completed_chunks"]), 2)
+        self.assertEqual(s3["partial_output"], "ALPHA_CHUNK_DATA_123_BETA_CHUNK_DATA")
+
+        # Secret redaction enforced on save
+        s_sec = stream_checkpoint.checkpoint_store.save_interrupted(
+            conv_key="standalone",
+            input_hash=ih,
+            model="gemini-neon",
+            original_message="run",
+            partial_output="token=sk-1234567890abcdefghijklmnop",
+            error="api_key=AIzaSy1234567890abcdef123456",
+        )
+        self.assertNotIn("sk-1234567890abcdefghijklmnop", s_sec["partial_output"])
+        self.assertNotIn("AIzaSy1234567890abcdef123456", s_sec["error"])
+        self.assertIn("[REDACTED]", s_sec["partial_output"])
+
+    def test_neon_context_48_7_preflight_python_js_parity(self) -> None:
+        case = {
+            "action": "direct_chat",
+            "selected_model": "gemini-neon",
+            "thinking_level": "medium",
+            "prompt_text": "Kiểm tra phân rã chặng P0",
+            "context_health": {
+                "usage_pct": 48.7,
+                "estimated_tokens": 194800,
+                "ceiling_tokens": 400000,
+                "active_steps": 38,
+                "checkpoint_count": 0,
+                "threshold_pct": 75,
+                "near_limit": False,
+                "level": "ok",
+            },
+            "sync_transcript": True,
+        }
+        py_res = routing_advisor.evaluate_routing_risk(**case)
+        js_res = _run_js_advisor(case)
+        self.assertTrue(py_res["should_confirm"])
+        self.assertEqual(py_res["recommended_option_id"], "switch_model_and_run")
+        self.assertIn("long_running_stream_risk", {r["code"] for r in py_res["risks"]})
+        self.assertEqual(py_res["should_confirm"], js_res["should_confirm"])
+        self.assertEqual(py_res["overall_level"], js_res["overall_level"])
+        self.assertEqual(py_res["recommended_option_id"], js_res["recommended_option_id"])
+        self.assertEqual(py_res["pill_risk_summary"], js_res["pill_risk_summary"])
+        self.assertEqual(py_res["snooze_key"], js_res["snooze_key"])
+        self.assertEqual(
+            [r["code"] for r in py_res["risks"]],
+            [r["code"] for r in js_res["risks"]],
+        )
+        self.assertEqual(
+            [o["id"] for o in py_res["options"]],
+            [o["id"] for o in js_res["options"]],
+        )
+
+        # Standalone neon guard helper check at 48.7%
+        guard = stream_checkpoint.evaluate_neon_stream_preflight(
+            selected_model="gemini-neon",
+            context_health=case["context_health"],
+            degraded_models=["gemini-neon"],
+        )
+        self.assertTrue(guard["is_neon"])
+        self.assertTrue(guard["context_high"])
+        self.assertTrue(guard["upstream_degraded"])
+        self.assertTrue(guard["should_guard"])
+        self.assertEqual(guard["recommended_fallback"], "auto")
+        self.assertIn("context_above_45pct", guard["preflight_flags"])
+        self.assertIn("neon_upstream_degraded", guard["preflight_flags"])
 
 
 if __name__ == "__main__":
