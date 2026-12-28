@@ -1516,6 +1516,9 @@ class GeminiWebBridge:
         self._client_turns_count: int = 0
         self._inflight_turns: int = 0
         self._ensure_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
+        from gemini2anti.web_context_budget import WebSessionBudgetTracker
+
+        self._web_budget = WebSessionBudgetTracker()
 
     def _get_ensure_lock(self) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
@@ -2127,6 +2130,21 @@ class GeminiWebBridge:
 
     def has_session(self, session_id: str) -> bool:
         return session_id in self._sessions
+
+    def will_rollover_web_epoch(self, session_id: str) -> bool:
+        """Kiểm tra lượt tiếp theo của `session_id` có đang chờ cuộn sang epoch mới không."""
+        return self._web_budget.will_rollover(session_id)
+
+    def get_web_context_health(self, session_id: str) -> Dict[str, Any]:
+        """Trả về trạng thái dung lượng/epoch hiện tại của phiên Gemini Web."""
+        return self._web_budget.get_health(session_id)
+
+    def seed_web_context_from_history(
+        self, session_id: str, messages: List[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        """Gieo lại ước lượng dung lượng Web từ lịch sử cục bộ nếu chưa có state RAM."""
+        self._web_budget.seed_from_history(session_id, messages)
+        return self._web_budget.get_health(session_id)
 
     def will_start_fresh_remote_session(
         self,
@@ -2779,6 +2797,24 @@ class GeminiWebBridge:
                 else:
                     attempt_meta = prior_meta
 
+            # Layer 1 & Layer 3: Post-Turn Deferred Epoch Rollover (không cuộn giữa vòng lặp tool)
+            force_epoch_rollover, rollover_prefix = self._web_budget.prepare_outgoing_turn(
+                session_id, message
+            )
+            if force_epoch_rollover:
+                attempt_meta = None
+                effective_message = f"{rollover_prefix}\n\n{message}" if rollover_prefix else message
+                effective_fallback = (
+                    f"{rollover_prefix}\n\n{fallback_message}"
+                    if (rollover_prefix and fallback_message)
+                    else (fallback_message or effective_message)
+                )
+            else:
+                effective_message = message
+                effective_fallback = fallback_message
+
+            started_fresh_non_rollover = attempt_meta is None and not force_epoch_rollover
+
             # Cô lập metadata theo từng lần thử: KHÔNG ghi vào self._sessions cho tới khi hoàn tất hợp lệ
             attempt_session = client.start_chat(metadata=attempt_meta, model=resolved_model)
             if resolved_model is not None or fallback_from is not None:
@@ -2793,7 +2829,9 @@ class GeminiWebBridge:
 
             sf, cf = _make_session_factories(
                 attempt_session,
-                fallback_message if (attempt_meta is None and fallback_message) else message,
+                effective_fallback
+                if (attempt_meta is None and effective_fallback and not force_epoch_rollover)
+                else effective_message,
             )
             try:
                 try:
@@ -2814,10 +2852,11 @@ class GeminiWebBridge:
                 except Exception as exc:
                     if attempt_meta and _is_model_inconsistent_error(exc):
                         attempt_meta = None
+                        started_fresh_non_rollover = True
                         attempt_session = client.start_chat(metadata=None, model=resolved_model)
                         if resolved_model is not None or fallback_from is not None:
                             attempt_session.model = resolved_model
-                        sf_r, cf_r = _make_session_factories(attempt_session, fallback_message or message)
+                        sf_r, cf_r = _make_session_factories(attempt_session, effective_fallback or effective_message)
                         response = await self._run_streaming_or_bounded(
                             client,
                             stream_factory=sf_r,
@@ -2850,7 +2889,11 @@ class GeminiWebBridge:
                         attempt_session = client.start_chat(metadata=attempt_meta, model=retry_resolved)
                         if retry_resolved is not None or fallback_from is not None:
                             attempt_session.model = retry_resolved
-                        use_msg = fallback_message if (attempt_meta is None and fallback_message) else message
+                        use_msg = (
+                            effective_fallback
+                            if (attempt_meta is None and effective_fallback and not force_epoch_rollover)
+                            else effective_message
+                        )
                         _, cf_ns = _make_session_factories(attempt_session, use_msg)
                         response = await self._run_streaming_or_bounded(
                             client,
@@ -2894,7 +2937,11 @@ class GeminiWebBridge:
                         attempt_session = client.start_chat(metadata=attempt_meta, model=retry_resolved)
                         if retry_resolved is not None or fallback_from is not None:
                             attempt_session.model = retry_resolved
-                        use_msg = fallback_message if (attempt_meta is None and fallback_message) else message
+                        use_msg = (
+                            effective_fallback
+                            if (attempt_meta is None and effective_fallback and not force_epoch_rollover)
+                            else effective_message
+                        )
                         _, cf_ns = _make_session_factories(attempt_session, use_msg)
                         response = await self._run_streaming_or_bounded(
                             client,
@@ -2929,6 +2976,7 @@ class GeminiWebBridge:
                     fallback_from = model
                     target_model_name = "auto"
                     cur_tag = "auto"
+                    started_fresh_non_rollover = True
                     client = await self.init_client(force_refresh=True, refresh_cookies=False)
                     _apply_turn_watchdog(client, bool(extended_thinking))
                     auto_resolved = self._resolve_model(client, "auto")
@@ -2940,7 +2988,7 @@ class GeminiWebBridge:
                             return _aborted_payload(auto_resolved)
                     attempt_session = client.start_chat(metadata=None, model=auto_resolved)
                     attempt_session.model = auto_resolved
-                    sf_fb, cf_fb = _make_session_factories(attempt_session, fallback_message or message)
+                    sf_fb, cf_fb = _make_session_factories(attempt_session, effective_fallback or effective_message)
                     response = await self._run_streaming_or_bounded(
                         client,
                         stream_factory=sf_fb,
@@ -2970,13 +3018,32 @@ class GeminiWebBridge:
                     if new_meta:
                         existing_sess.metadata = list(new_meta)
 
+        raw_resp_txt = str(getattr(response, "text", "") or "")
+        clean_txt = _clean_model_response_text(raw_resp_txt)
+        sent_txt = (
+            effective_fallback
+            if (attempt_meta is None and effective_fallback and not force_epoch_rollover)
+            else effective_message
+        )
+        budget_info = self._web_budget.record_turn_success(
+            session_id,
+            sent_message=sent_txt,
+            raw_user_message=message,
+            raw_response_text=raw_resp_txt,
+            clean_reply_text=clean_txt,
+            forced_fresh_epoch=force_epoch_rollover,
+            external_fresh_session=started_fresh_non_rollover,
+        )
+
         result: Dict[str, Any] = {
-            "text": _clean_model_response_text(response.text),
+            "text": clean_txt,
             "session_id": session_id,
             "model": target_model_name if fallback_from else (model or get_default_model()),
             "images": [getattr(img, "url", "") for img in (getattr(response, "images", None) or [])],
             "thoughts": getattr(response, "thoughts", None),
             "citations": _serialize_citations(response),
+            "web_context_health": budget_info,
+            "epoch_rolled_over": bool(force_epoch_rollover),
         }
         if fallback_from:
             result["fallback_from"] = fallback_from
@@ -3012,6 +3079,7 @@ class GeminiWebBridge:
                 self._sessions.pop(session_id, None)
                 self._session_model_tags.pop(session_id, None)
                 self._synced_steps.pop(session_id, None)
+                self._web_budget.reset(session_id)
                 return
 
             raw_meta = checkpoint.get("session_metadata")
@@ -3042,6 +3110,7 @@ class GeminiWebBridge:
                 self._sessions.pop(session_id, None)
                 self._session_model_tags.pop(session_id, None)
                 self._synced_steps.pop(session_id, None)
+                self._web_budget.reset(session_id)
 
     async def reset_session(self, session_id: str = "default") -> bool:
         """Đặt lại phiên hội thoại và tăng bộ đếm thế hệ để hủy ghi kết quả in-flight."""
@@ -3051,6 +3120,7 @@ class GeminiWebBridge:
             )
             self._synced_steps.pop(session_id, None)
             self._session_model_tags.pop(session_id, None)
+            self._web_budget.reset(session_id)
             if session_id in self._sessions:
                 del self._sessions[session_id]
                 return True

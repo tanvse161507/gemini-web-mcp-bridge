@@ -1086,6 +1086,7 @@ def read_conversation_turns(
     max_turns: int = 12,
     max_chars: int = 12000,
     include_tools: bool = True,
+    suppress_web_echo: bool = False,
 ) -> Tuple[List[Dict[str, Any]], int]:
     """
     Đọc các lượt trao đổi (Người dùng, Antigravity kèm tool_calls, và kết quả Tool GENERIC)
@@ -1100,11 +1101,29 @@ def read_conversation_turns(
     recent_buf: deque = deque(maxlen=max(max_turns * 6, 80))
     latest_step = min_step_index
 
-    obj_iter = (
-        _iter_tail_transcript_objects(cid, full=False, tail_bytes=2_097_152)
-        if min_step_index <= 0
-        else _iter_transcript_objects(cid, full=False)
-    )
+    if min_step_index <= 0:
+        obj_iter: Any = _iter_tail_transcript_objects(cid, full=False, tail_bytes=2_097_152)
+    else:
+        tail_objs = list(_iter_tail_transcript_objects(cid, full=False, tail_bytes=2_097_152))
+        first_tail_step: Optional[int] = None
+        for _o in tail_objs:
+            _si = _o.get("step_index")
+            if isinstance(_si, int):
+                first_tail_step = _si
+                break
+        if not tail_objs or (first_tail_step is not None and first_tail_step <= min_step_index):
+            obj_iter = tail_objs
+        else:
+            obj_iter = _iter_transcript_objects(cid, full=False)
+
+    echo_fn = None
+    if suppress_web_echo:
+        from gemini2anti.web_context_budget import compress_web_echo_in_text as _echo_fn
+
+        echo_fn = _echo_fn
+
+    last_planner_had_web_tool = False
+
     for obj in obj_iter:
         src = obj.get("source")
         tp_name = obj.get("type")
@@ -1120,7 +1139,10 @@ def read_conversation_turns(
         content = obj.get("content") or ""
 
         if src == "USER_EXPLICIT" and tp_name == "USER_INPUT":
+            last_planner_had_web_tool = False
             txt = redact_secrets(_extract_user_text(content))
+            if echo_fn is not None and txt:
+                txt = echo_fn(txt, role="Người dùng")
             meta = _extract_additional_metadata(content)
             if not txt and not meta.get("active_document"):
                 continue
@@ -1140,6 +1162,11 @@ def read_conversation_turns(
         elif src == "MODEL" and tp_name == "PLANNER_RESPONSE":
             txt = redact_secrets(content.strip())
             tc_summaries, _ = _summarize_tool_calls(obj.get("tool_calls"))
+            last_planner_had_web_tool = any(
+                ("gemini_web_ask" in str(t.get("summary") or ""))
+                or ("gemini_web_chat" in str(t.get("summary") or ""))
+                for t in tc_summaries
+            )
             if not txt and not tc_summaries:
                 continue
             if tc_summaries:
@@ -1167,7 +1194,13 @@ def read_conversation_turns(
             raw_out = redact_secrets(content.strip())
             if not err and exit_code is None and not raw_out:
                 continue
-            compact_out = raw_out[:450] + ("…" if len(raw_out) > 450 else "")
+            if suppress_web_echo and last_planner_had_web_tool and len(raw_out) > 220:
+                compact_out = (
+                    f"[Kết quả Gemini Web MCP đã đồng bộ ({len(raw_out)} ký tự): "
+                    f"{raw_out[:140]}…]"
+                )
+            else:
+                compact_out = raw_out[:450] + ("…" if len(raw_out) > 450 else "")
             if err:
                 line_txt = f"[Tool error] {err}"
                 if compact_out:

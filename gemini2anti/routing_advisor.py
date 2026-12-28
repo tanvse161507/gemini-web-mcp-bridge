@@ -161,6 +161,7 @@ def evaluate_routing_risk(
     sync_transcript: bool = True,
     panel_turn_count: int = 0,
     prefs: Optional[Dict[str, Any]] = None,
+    web_context_health: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Đánh giá toàn diện 8 tín hiệu rủi ro trước khi bước vào suy luận và đề xuất
@@ -463,21 +464,61 @@ def evaluate_routing_risk(
         turn_count = max(0, int(panel_turn_count or 0))
     except (TypeError, ValueError):
         turn_count = 0
-    is_panel_thread_long = norm_action == "direct_chat" and turn_count >= 10
+    wch = web_context_health if isinstance(web_context_health, dict) else None
+    wch_near_limit = bool(wch.get("near_limit")) if wch is not None else False
+    wch_epoch = 1
+    wch_usage_pct = 0.0
+    eff_turn_count = turn_count
+    if wch is not None:
+        try:
+            wch_epoch = max(1, int(wch.get("epoch") or 1))
+        except (TypeError, ValueError):
+            wch_epoch = 1
+        try:
+            wch_usage_pct = float(wch.get("usage_pct") or 0.0)
+        except (TypeError, ValueError):
+            wch_usage_pct = 0.0
+        if wch_epoch > 1 and "turn_count_in_epoch" in wch and not wch_near_limit:
+            try:
+                eff_turn_count = max(0, int(wch.get("turn_count_in_epoch") or 0))
+            except (TypeError, ValueError):
+                eff_turn_count = turn_count
+    is_panel_thread_long = norm_action == "direct_chat" and eff_turn_count >= 10
+    is_web_near_limit = norm_action == "direct_chat" and (not is_panel_thread_long) and wch_near_limit
     if is_panel_thread_long:
         risks.append(
             {
                 "code": "panel_thread_long",
                 "severity": "medium",
-                "title": f"Luồng chat Web hiện tại đã dài ({turn_count} lượt)",
+                "title": f"Luồng chat Web hiện tại đã dài ({eff_turn_count} lượt)",
                 "reason": (
-                    f"Đoạn chat Gemini Web hiện có {turn_count} tin nhắn/lượt; "
+                    f"Đoạn chat Gemini Web hiện có {eff_turn_count} tin nhắn/lượt; "
                     "luồng dài làm tăng độ trễ upstream và nguy cơ lệch ngữ cảnh."
                 ),
-                "meta": {"panel_turn_count": turn_count},
+                "meta": {"panel_turn_count": eff_turn_count},
             }
         )
-        summary_parts.append(f"Luồng Web dài ({turn_count})")
+        summary_parts.append(f"Luồng Web dài ({eff_turn_count})")
+    elif is_web_near_limit:
+        pct_w_str = f"{round(wch_usage_pct, 1):g}"
+        risks.append(
+            {
+                "code": "panel_thread_long",
+                "severity": "medium",
+                "title": f"Ngữ cảnh phiên Gemini Web sắp đầy ({pct_w_str}%)",
+                "reason": (
+                    f"Phiên Gemini Web (Epoch {wch_epoch}) đã dùng {pct_w_str}% ngữ cảnh; "
+                    "hệ thống sẽ tự tách nháp & cuộn epoch sạch ở lượt kế tiếp."
+                ),
+                "meta": {
+                    "panel_turn_count": turn_count,
+                    "web_usage_pct": wch_usage_pct,
+                    "epoch": wch_epoch,
+                },
+            }
+        )
+        summary_parts.append(f"Ngữ cảnh Web {pct_w_str}%")
+        is_panel_thread_long = True
 
     # 7. client_connection_risk
     needs_recycle = bool(ch_client.get("needs_recycle"))
@@ -518,7 +559,9 @@ def evaluate_routing_risk(
         if is_heavy_payload:
             high_thinking_risk_factors.append("payload nặng")
         if is_panel_thread_long:
-            high_thinking_risk_factors.append(f"luồng Web {turn_count} lượt")
+            high_thinking_risk_factors.append(
+                f"luồng Web {eff_turn_count} lượt" if not is_web_near_limit else f"ngữ cảnh Web {round(wch_usage_pct, 1):g}%"
+            )
         if has_client_conn_risk:
             high_thinking_risk_factors.append("kết nối cần recycle")
 

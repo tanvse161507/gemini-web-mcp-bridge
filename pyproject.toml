@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gemini2anti"
-version = "0.4.1"
+version = "0.5.0"
 description = "gemini-web-mcp-bridge: Cầu nối MCP + Giao diện Panel bản địa kết nối Google Gemini Web với Antigravity & agy CLI (tương thích ngược McpGemini2Antigravity / gemini2anti)"
 readme = "README.md"
 requires-python = ">=3.11"

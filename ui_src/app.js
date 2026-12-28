@@ -6,7 +6,7 @@ import {
 import { Marked } from "marked";
 
 const ICON_SPARK = `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2l2.2 6.8L21 11l-6.8 2.2L12 20l-2.2-6.8L3 11l6.8-2.2L12 2z"/></svg>`;
-const UI_BUNDLE_VERSION = "0.4.1";
+const UI_BUNDLE_VERSION = "0.5.0";
 const ICON_LOCK = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>`;
 const ICON_ALERT = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>`;
 const ICON_FOLDER = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>`;
@@ -224,6 +224,7 @@ const state = {
   slashMatrixExpanded: false,
   savePrefsSeq: 0,
   contextHealth: null,
+  webContextHealth: null,
   clientHealth: null,
   routingAdvisory: null,
   advisorModal: null,
@@ -738,6 +739,9 @@ function applyPayload(payload, { fromPinnedFetch = false, accountOnly = false } 
   } else if (payload.active_conversation === null) {
     state.contextHealth = null;
   }
+  if (payload.web_context_health && typeof payload.web_context_health === "object") {
+    state.webContextHealth = payload.web_context_health;
+  }
   if (payload.client_health && typeof payload.client_health === "object") {
     state.clientHealth = payload.client_health;
   }
@@ -1048,6 +1052,7 @@ function getActivePillRiskContext() {
       thinking_level: state?.prefs?.thinking_level || "high",
       host_mode: state?.hostMode || null,
       context_health: state?.contextHealth || null,
+      web_context_health: state?.webContextHealth || null,
       client_health: state?.clientHealth || null,
       degraded_models: state?.degradedModels || [],
       sync_transcript: Boolean(state?.syncTranscript),
@@ -1242,6 +1247,7 @@ function evaluateRoutingRiskLocal({
   sync_transcript = true,
   panel_turn_count = 0,
   prefs = null,
+  web_context_health = null,
 } = {}) {
   const prefsDict = prefs && typeof prefs === "object" ? prefs : {};
   const validActions = new Set(["direct_chat", "send_agent", "forward_agent", "mcp_ask", "mcp_chat"]);
@@ -1439,16 +1445,43 @@ function evaluateRoutingRiskLocal({
 
   // 6. panel_thread_long
   const turnCount = Math.max(0, parseInt(panel_turn_count || 0, 10) || 0);
-  const isPanelThreadLong = normAction === "direct_chat" && turnCount >= 10;
+  const wch = web_context_health && typeof web_context_health === "object" ? web_context_health : null;
+  const wchNearLimit = Boolean(wch && wch.near_limit);
+  let wchEpoch = 1;
+  let wchUsagePct = 0;
+  let effTurnCount = turnCount;
+  if (wch) {
+    const parsedEpoch = parseInt(wch.epoch || 1, 10);
+    wchEpoch = Number.isFinite(parsedEpoch) ? Math.max(1, parsedEpoch) : 1;
+    const parsedWUsage = Number(wch.usage_pct || 0);
+    wchUsagePct = Number.isFinite(parsedWUsage) ? parsedWUsage : 0;
+    if (wchEpoch > 1 && "turn_count_in_epoch" in wch && !wchNearLimit) {
+      const parsedTE = parseInt(wch.turn_count_in_epoch || 0, 10);
+      effTurnCount = Number.isFinite(parsedTE) ? Math.max(0, parsedTE) : turnCount;
+    }
+  }
+  let isPanelThreadLong = normAction === "direct_chat" && effTurnCount >= 10;
+  const isWebNearLimit = normAction === "direct_chat" && !isPanelThreadLong && wchNearLimit;
   if (isPanelThreadLong) {
     risks.push({
       code: "panel_thread_long",
       severity: "medium",
-      title: `Luồng chat Web hiện tại đã dài (${turnCount} lượt)`,
-      reason: `Đoạn chat Gemini Web hiện có ${turnCount} tin nhắn/lượt; luồng dài làm tăng độ trễ upstream và nguy cơ lệch ngữ cảnh.`,
-      meta: { panel_turn_count: turnCount },
+      title: `Luồng chat Web hiện tại đã dài (${effTurnCount} lượt)`,
+      reason: `Đoạn chat Gemini Web hiện có ${effTurnCount} tin nhắn/lượt; luồng dài làm tăng độ trễ upstream và nguy cơ lệch ngữ cảnh.`,
+      meta: { panel_turn_count: effTurnCount },
     });
-    summaryParts.push(`Luồng Web dài (${turnCount})`);
+    summaryParts.push(`Luồng Web dài (${effTurnCount})`);
+  } else if (isWebNearLimit) {
+    const pctWLabel = Math.round(wchUsagePct * 10) / 10;
+    risks.push({
+      code: "panel_thread_long",
+      severity: "medium",
+      title: `Ngữ cảnh phiên Gemini Web sắp đầy (${pctWLabel}%)`,
+      reason: `Phiên Gemini Web (Epoch ${wchEpoch}) đã dùng ${pctWLabel}% ngữ cảnh; hệ thống sẽ tự tách nháp & cuộn epoch sạch ở lượt kế tiếp.`,
+      meta: { panel_turn_count: turnCount, web_usage_pct: wchUsagePct, epoch: wchEpoch },
+    });
+    summaryParts.push(`Ngữ cảnh Web ${pctWLabel}%`);
+    isPanelThreadLong = true;
   }
 
   // 7. client_connection_risk
@@ -1474,7 +1507,11 @@ function evaluateRoutingRiskLocal({
   if (normThinking === "high") {
     if (normModel === "gemini-neon") highThinkingRiskFactors.push("model Neon dễ nghẽn");
     if (isHeavyPayload) highThinkingRiskFactors.push("payload nặng");
-    if (isPanelThreadLong) highThinkingRiskFactors.push(`luồng Web ${turnCount} lượt`);
+    if (isPanelThreadLong) {
+      highThinkingRiskFactors.push(
+        isWebNearLimit ? `ngữ cảnh Web ${Math.round(wchUsagePct * 10) / 10}%` : `luồng Web ${effTurnCount} lượt`
+      );
+    }
     if (hasClientConnRisk) highThinkingRiskFactors.push("kết nối cần recycle");
   }
   const heavyReasoningPrompt = Boolean(
@@ -1826,6 +1863,9 @@ function applyDirectChatPayload(payload) {
   } else if (payload.active_conversation === null) {
     state.contextHealth = null;
   }
+  if (payload.web_context_health && typeof payload.web_context_health === "object") {
+    state.webContextHealth = payload.web_context_health;
+  }
   if (payload.client_health && typeof payload.client_health === "object") {
     state.clientHealth = payload.client_health;
   }
@@ -1991,6 +2031,9 @@ async function selectTabConversation(cid, pinSource = "manual", silent = false) 
       if ("context_health" in payload) {
         state.contextHealth = payload.context_health || null;
       }
+      if ("web_context_health" in payload) {
+        state.webContextHealth = payload.web_context_health || null;
+      }
       if (payload.client_health && typeof payload.client_health === "object") {
         state.clientHealth = payload.client_health;
       }
@@ -2046,6 +2089,9 @@ async function syncHost() {
     const prevHealthKey = state.contextHealth
       ? `${state.contextHealth.usage_pct}|${state.contextHealth.checkpoint_count}|${state.contextHealth.level}`
       : "";
+    const prevWebHealthKey = state.webContextHealth
+      ? `${state.webContextHealth.epoch}|${state.webContextHealth.usage_pct}|${state.webContextHealth.level}`
+      : "";
     const prevClientKey = state.clientHealth
       ? `${Boolean(state.clientHealth.needs_recycle)}|${Boolean(state.clientHealth.cookie_rotation_risk)}`
       : "";
@@ -2059,6 +2105,9 @@ async function syncHost() {
     if ("context_health" in payload) {
       state.contextHealth = payload.context_health || null;
     }
+    if ("web_context_health" in payload) {
+      state.webContextHealth = payload.web_context_health || null;
+    }
     if (payload.client_health && typeof payload.client_health === "object") {
       state.clientHealth = payload.client_health;
     }
@@ -2067,6 +2116,9 @@ async function syncHost() {
     }
     const nextHealthKey = state.contextHealth
       ? `${state.contextHealth.usage_pct}|${state.contextHealth.checkpoint_count}|${state.contextHealth.level}`
+      : "";
+    const nextWebHealthKey = state.webContextHealth
+      ? `${state.webContextHealth.epoch}|${state.webContextHealth.usage_pct}|${state.webContextHealth.level}`
       : "";
     const nextClientKey = state.clientHealth
       ? `${Boolean(state.clientHealth.needs_recycle)}|${Boolean(state.clientHealth.cookie_rotation_risk)}`
@@ -2161,6 +2213,7 @@ async function syncHost() {
       modeChanged ||
       prevDegraded !== degradedKey ||
       prevHealthKey !== nextHealthKey ||
+      prevWebHealthKey !== nextWebHealthKey ||
       prevClientKey !== nextClientKey ||
       prevAdvisoryKey !== nextAdvisoryKey ||
       prevSidebar !== JSON.stringify(state.sidebar)
@@ -2317,6 +2370,9 @@ async function tryRecoverBackgroundJob() {
         if (Array.isArray(payload.degraded_models)) state.degradedModels = payload.degraded_models;
         if (payload.context_health && typeof payload.context_health === "object") {
           state.contextHealth = payload.context_health;
+        }
+        if (payload.web_context_health && typeof payload.web_context_health === "object") {
+          state.webContextHealth = payload.web_context_health;
         }
         if (payload.client_health && typeof payload.client_health === "object") {
           state.clientHealth = payload.client_health;
@@ -2610,6 +2666,9 @@ async function revertToUserMessage(userIdx, { restoreToComposer = true } = {}) {
     if (Array.isArray(payload?.chat_threads)) {
       state.chatThreads = payload.chat_threads;
     }
+    if (payload?.web_context_health && typeof payload.web_context_health === "object") {
+      state.webContextHealth = payload.web_context_health;
+    }
   } catch {
     state.messages = state.messages.slice(0, userIdx);
   } finally {
@@ -2748,6 +2807,7 @@ function buildLocalAdvisoryFallback(actionSpec) {
     attachments: atts,
     host_mode: state.hostMode ? { ...state.hostMode, mirror_mode: state.mirrorMode } : null,
     context_health: state.contextHealth || null,
+    web_context_health: state.webContextHealth || null,
     client_health: state.clientHealth || null,
     degraded_models: state.degradedModels || [],
     sync_transcript: Boolean(state.syncTranscript),
@@ -2793,6 +2853,9 @@ async function runPreflightCheck(actionSpec) {
       }
       if ("context_health" in p) {
         state.contextHealth = p.context_health || state.contextHealth;
+      }
+      if ("web_context_health" in p && p.web_context_health) {
+        state.webContextHealth = p.web_context_health;
       }
       if ("host_mode" in p && p.host_mode) {
         state.hostMode = p.host_mode;
@@ -3287,6 +3350,7 @@ async function executeConfirmedNewSessionHandover() {
   state.dirRoot = "";
   state.dirEntries = [];
   state.contextHealth = null;
+  state.webContextHealth = null;
 
   modal.statusText = `Đã mở phiên mới #${newCid.slice(0, 8)} — đang đồng bộ workspace & khởi tạo...`;
   renderCompactModal();
@@ -3729,6 +3793,9 @@ function applyThreadState(payload) {
   if (typeof payload.is_new_empty === "boolean") state.isNewEmptyThread = payload.is_new_empty;
   if (Array.isArray(payload.chat_threads)) state.chatThreads = payload.chat_threads;
   if (Array.isArray(payload.chat_history)) state.messages = payload.chat_history;
+  if ("web_context_health" in payload) {
+    state.webContextHealth = payload.web_context_health || null;
+  }
 }
 
 async function startNewChatThread() {
@@ -5449,21 +5516,23 @@ function renderHostModeBar() {
   if (!bar) return;
   const hm = state.hostMode;
   const ch = state.contextHealth;
+  const wch = state.webContextHealth && typeof state.webContextHealth === "object" ? state.webContextHealth : null;
   const isPinned = Boolean(state.syncTranscript && state.pinnedConversationId);
   const degradedList = Array.isArray(state.degradedModels) ? state.degradedModels : [];
   const hasDegraded = degradedList.length > 0;
   const needsRecycle = Boolean(state.clientHealth?.needs_recycle);
   const cookieRisk = Boolean(state.clientHealth?.cookie_rotation_risk);
+  const wchRisk = Boolean(wch && (wch.level === "warn" || wch.level === "critical"));
   const adv = state.routingAdvisory;
   const advLevel =
     adv?.overall_level && adv.overall_level !== "ok"
       ? adv.overall_level
       : hasDegraded
         ? "critical"
-        : needsRecycle || cookieRisk
+        : needsRecycle || cookieRisk || wchRisk
           ? "warn"
           : "ok";
-  const hasRiskBadges = hasDegraded || needsRecycle || cookieRisk || advLevel !== "ok";
+  const hasRiskBadges = hasDegraded || needsRecycle || cookieRisk || wchRisk || advLevel !== "ok";
 
   if ((!isPinned || (!hm && !ch)) && !hasRiskBadges) {
     bar.style.display = "none";
@@ -5507,13 +5576,37 @@ function renderHostModeBar() {
     );
   }
   if (advLevel !== "ok" && adv?.pill_risk_summary && !hasDegraded && !needsRecycle && !cookieRisk) {
-    riskBadges.push(
-      `<span class="risk-pill ${escapeHtml(advLevel)}" title="${escapeHtml(adv.primary_reason || adv.pill_risk_summary)}">${escapeHtml(adv.pill_risk_summary)}</span>`
-    );
+    let summaryText = String(adv.pill_risk_summary);
+    if (isPinned && ch) {
+      summaryText = summaryText
+        .split(";")
+        .map((s) => s.trim())
+        .filter((s) => s && !/^Ngữ cảnh AGY\b/i.test(s))
+        .join("; ");
+    }
+    if (summaryText) {
+      riskBadges.push(
+        `<span class="risk-pill ${escapeHtml(advLevel)}" title="${escapeHtml(adv.primary_reason || summaryText)}">${escapeHtml(summaryText)}</span>`
+      );
+    }
   }
   const riskGroupHtml = riskBadges.length
     ? `<span class="risk-badge-group">${riskBadges.join("")}</span>`
     : "";
+
+  const webPillHtml =
+    wch && (Number(wch.active_chars || 0) > 0 || Number(wch.epoch || 1) > 1)
+      ? (() => {
+          const wLvl = wch.level === "critical" ? "critical" : wch.level === "warn" ? "warn" : "ok";
+          const wPct = Math.round(Number(wch.usage_pct || 0));
+          const wEpoch = Number(wch.epoch || 1);
+          const wSuffix = wEpoch > 1 ? ` · E${wEpoch}` : "";
+          const wActK = Math.round(Number(wch.active_chars || 0) / 1000);
+          const wCeilK = Math.round(Number(wch.ceiling_chars || 120000) / 1000);
+          const wThr = Number(wch.rollover_threshold_pct || 75);
+          return `<span class="ctx-health-pill ${wLvl}" title="Ngữ cảnh phiên Gemini Web (Epoch ${wEpoch}, tự động tách nháp công cụ & cuộn ở ${wThr}%): ~${wActK}k / ${wCeilK}k ký tự">Web: ${wPct}%${wSuffix}</span>`;
+        })()
+      : "";
 
   const healthHtml =
     isPinned && ch
@@ -5525,9 +5618,11 @@ function renderHostModeBar() {
           const compactBtn = ch.near_limit
             ? `<button type="button" id="btnTriggerCompactBar" class="btn-compact-mini" title="Tạo phiên Antigravity mới kèm bản bàn giao ngữ cảnh gọn">Sang phiên mới gọn</button>`
             : "";
-          return `<span class="ctx-health-group"><span class="ctx-health-pill ${lvl}" title="Ước lượng ngữ cảnh kể từ checkpoint gần nhất: ~${estK}k / ${ceilK}k tokens (${ch.active_steps} bước)">Ngữ cảnh AGY: ${pctRound}%</span>${compactBtn}</span>`;
+          return `<span class="ctx-health-group"><span class="ctx-health-pill ${lvl}" title="Ước lượng ngữ cảnh kể từ checkpoint gần nhất: ~${estK}k / ${ceilK}k tokens (${ch.active_steps} bước)">Ngữ cảnh AGY: ${pctRound}%</span>${webPillHtml}${compactBtn}</span>`;
         })()
-      : "";
+      : webPillHtml
+        ? `<span class="ctx-health-group">${webPillHtml}</span>`
+        : "";
 
   const on = state.mirrorMode;
   bar.style.display = "flex";

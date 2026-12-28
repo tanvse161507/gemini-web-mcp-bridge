@@ -1396,11 +1396,16 @@ def build_session_snapshot(
     workspace_roots: Optional[List[str]] = None,
     min_step_index: int = 0,
     is_initial: bool = True,
+    *,
+    suppress_web_echo: bool = True,
+    shared_digest_block: str = "",
+    include_readonly_appendix: bool = False,
 ) -> Dict[str, Any]:
     """
     Tạo gói ngữ cảnh chuẩn hóa có giới hạn ngân sách ký tự:
     - Initial (`is_initial=True`): <= 14,000 ký tự
-    - Delta (`is_initial=False`): <= 8,000 ký tự
+    - Delta (`is_initial=False`): <= 8,000 ký tự (<= 9,500 khi kèm `include_readonly_appendix=True`)
+    Luôn bảo toàn nguyên vẹn `READONLY_TOOL_PROMPT_APPENDIX` khi đính kèm.
     Trả về `{"meta": ..., "context_text": ...}`.
     """
     orig = transcript_reader.BRAIN_DIR
@@ -1418,6 +1423,7 @@ def build_session_snapshot(
             min_step_index=effective_min,
             max_turns=14 if is_initial else 8,
             max_chars=9000 if is_initial else 5500,
+            suppress_web_echo=suppress_web_echo,
         )
     finally:
         if cur_brain != orig:
@@ -1442,7 +1448,9 @@ def build_session_snapshot(
         "tasks": ov.get("tasks") or [],
     }
 
-    budget = 14000 if is_initial else 8000
+    want_appendix = bool(is_initial or include_readonly_appendix)
+    budget = 14000 if is_initial else (9500 if include_readonly_appendix else 8000)
+    digest_clean = (shared_digest_block or "").strip()
     sections: List[str] = []
 
     if is_initial:
@@ -1456,6 +1464,9 @@ def build_session_snapshot(
             f"- Workspace roots: {ws_str}\n"
             f"- Active Document: {doc_str}"
         )
+
+        if digest_clean:
+            sections.append(digest_clean)
 
         art_names = [a["name"] for a in meta["artifacts"][:15]]
         if art_names:
@@ -1485,15 +1496,19 @@ def build_session_snapshot(
                 turns, conv_meta=conv_meta, is_delta=False
             )
             sections.append("### Diễn biến gần đây\n" + delta_txt)
-
-        sections.append(READONLY_TOOL_PROMPT_APPENDIX)
     else:
-        sections.append(
-            f"[CẬP NHẬT MỚI TỪ PHIÊN #{meta['short_id']} — \"{meta['title']}\"]"
-        )
+        header_lines = [f"[CẬP NHẬT MỚI TỪ PHIÊN #{meta['short_id']} — \"{meta['title']}\"]"]
+        if include_readonly_appendix:
+            ws_str = ", ".join(meta["workspace_roots"]) if meta["workspace_roots"] else "(chưa gắn workspace)"
+            header_lines.append(f"- Workspace roots: {ws_str}")
         if meta["active_document"]:
             cur = f" (line {meta['cursor_line']})" if meta["cursor_line"] is not None else ""
-            sections.append(f"- Active Document: {meta['active_document']}{cur}")
+            header_lines.append(f"- Active Document: {meta['active_document']}{cur}")
+        sections.append("\n".join(header_lines))
+
+        if digest_clean:
+            sections.append(digest_clean)
+
         if turns:
             sections.append(
                 transcript_reader.format_transcript_delta(
@@ -1503,9 +1518,17 @@ def build_session_snapshot(
         else:
             sections.append("(Không có lượt hội thoại mới trong transcript kể từ lần đồng bộ trước.)")
 
-    context_text = transcript_reader.redact_secrets("\n\n".join(s for s in sections if s).strip())
-    if len(context_text) > budget:
-        context_text = context_text[: budget - 20] + "\n...[đã rút gọn]"
+    body_text = transcript_reader.redact_secrets("\n\n".join(s for s in sections if s).strip())
+    if want_appendix:
+        appendix_txt = READONLY_TOOL_PROMPT_APPENDIX
+        max_body = max(0, budget - len(appendix_txt) - 2)
+        if len(body_text) > max_body:
+            body_text = body_text[: max(0, max_body - 20)].rstrip() + "\n...[đã rút gọn]"
+        context_text = f"{body_text}\n\n{appendix_txt}".strip() if body_text else appendix_txt
+    else:
+        if len(body_text) > budget:
+            body_text = body_text[: budget - 20].rstrip() + "\n...[đã rút gọn]"
+        context_text = body_text
 
     return {"meta": meta, "context_text": context_text}
 
