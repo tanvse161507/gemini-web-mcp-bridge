@@ -126,8 +126,20 @@ class _ReentrantAsyncLock:
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.release()
 
+def _env_float(name: str, default: float, min_val: float = 1.0) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(min_val, float(raw))
+    except ValueError:
+        return default
+
+
 VALID_MODELS = ("auto", "gemini-neon", "gemini-helium")
 VALID_THINKING_LEVELS = ("low", "medium", "high")
+
+GEMINI_WEB_LOGIN_URL: str = "https://gemini.google.com/app"
 
 MODEL_SPECIFIC_TIMEOUT_SEC: float = 25.0
 HELIUM_TTFT_TIMEOUT_SEC: Optional[float] = None
@@ -138,22 +150,14 @@ TOTAL_TURN_TIMEOUT_SEC: Optional[float] = None
 HARD_SAFETY_TURN_TIMEOUT_SEC: float = 1800.0
 AUTO_TURN_TIMEOUT_SEC: float = 1800.0
 CLIENT_GENERATION_TIMEOUT_SEC: float = 1800.0
-WEB_STREAM_WATCHDOG_SEC: float = 300.0
-WEB_STREAM_FAST_WATCHDOG_SEC: float = 120.0
+WEB_STREAM_WATCHDOG_SEC: float = _env_float("GEMINI_WEB_STREAM_WATCHDOG_SEC", 300.0, min_val=30.0)
+WEB_STREAM_FAST_WATCHDOG_SEC: float = _env_float("GEMINI_WEB_STREAM_FAST_WATCHDOG_SEC", 120.0, min_val=15.0)
 CLIENT_MAX_AGE_SEC: float = 1500.0
 CLIENT_IDLE_RECYCLE_SEC: float = 300.0
 CLIENT_COOKIE_REFRESH_AGE_SEC: float = 900.0
 CLIENT_PING_TIMEOUT_SEC: float = 5.0
 MIDSTREAM_SALVAGE_POLL_ATTEMPTS: int = 3
 MIDSTREAM_SALVAGE_POLL_DELAY_SEC: float = 1.5
-def _env_float(name: str, default: float, min_val: float = 1.0) -> float:
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return default
-    try:
-        return max(min_val, float(raw))
-    except ValueError:
-        return default
 
 
 MODEL_DEGRADED_COOLDOWN_SEC: float = 180.0
@@ -370,9 +374,293 @@ _STREAM_OR_RECOVERY_GEMINI_RE = re.compile(
 )
 
 
+_AUTH_API_ERROR_RE = re.compile(
+    r"\b(?:401|403)\b|unauthenticated|unauthorized|permission denied",
+    re.IGNORECASE,
+)
+
+_COOKIE_SECRET_SCRUB_RE = re.compile(
+    r'(["\']?__Secure-1PSID(?:TS|CC)?["\']?\s*[=:]\s*)(?:"[^"]*"|\'[^\']*\'|[^\s;,\}\]\'\"]+)',
+    re.IGNORECASE,
+)
+
+
+def _scrub_cookie_secrets(text: str) -> str:
+    def _repl(m: re.Match[str]) -> str:
+        prefix = m.group(1)
+        val = m.group(0)[len(prefix):]
+        if val.startswith('"') and val.endswith('"'):
+            return f'{prefix}"[REDACTED]"'
+        if val.startswith("'") and val.endswith("'"):
+            return f"{prefix}'[REDACTED]'"
+        return f"{prefix}[REDACTED]"
+
+    return _COOKIE_SECRET_SCRUB_RE.sub(_repl, text)
+
+
+def _is_auth_failure_exception(exc: BaseException) -> bool:
+    """Nhận diện lỗi hết hạn phiên / từ chối xác thực (401/403/UNAUTHENTICATED/thiếu cookie)."""
+    if isinstance(exc, AuthError):
+        return True
+    if isinstance(
+        exc,
+        (
+            GeminiTimeoutError,
+            TimeoutError,
+            TemporarilyBlockedError,
+            UsageLimitExceededError,
+            ModelInvalidError,
+            _UpstreamRefusalError,
+        ),
+    ):
+        return False
+    msg_str = str(exc or "")
+    msg_low = msg_str.lower()
+    if isinstance(exc, ValueError):
+        return "cookie đăng nhập gemini" in msg_low
+    if isinstance(exc, RuntimeError):
+        return any(tok in msg_low for tok in ("hết hạn hoặc chưa xác thực", "unauthenticated"))
+    if isinstance(exc, GeminiError):
+        return any(
+            tok in msg_low
+            for tok in (
+                "unauthenticated",
+                "permission denied",
+                "expired",
+                "hết hạn",
+                "chưa đăng nhập",
+                "cookie đăng nhập",
+            )
+        )
+    if isinstance(exc, APIError):
+        return bool(_AUTH_API_ERROR_RE.search(msg_str))
+    return False
+
+
+def classify_gemini_error(
+    exc: BaseException,
+    *,
+    phase: str = "",
+    elapsed_sec: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Phân loại lỗi Gemini Web thành mã, lý do, hướng xử lý và cờ auth_required/retryable."""
+    raw_msg = _scrub_cookie_secrets(str(exc or ""))
+    msg_low = raw_msg.lower()
+
+    if _is_auth_failure_exception(exc):
+        if isinstance(exc, ValueError):
+            reason = (
+                "Không tìm thấy Cookie đăng nhập Google Gemini Web hợp lệ trên trình duyệt "
+                "(Edge/Chrome/Firefox) hoặc cấu hình .env."
+            )
+        else:
+            reason = (
+                "Cookie hoặc phiên đăng nhập Google Gemini Web trên trình duyệt đã hết hạn "
+                "hoặc bị từ chối xác thực (401/403/UNAUTHENTICATED)."
+            )
+        return {
+            "code": "auth_required",
+            "title": "Phiên đăng nhập Gemini Web đã hết hạn hoặc chưa xác thực",
+            "reason": reason,
+            "action_hint": (
+                f"Mở {GEMINI_WEB_LOGIN_URL} trên trình duyệt (Edge/Chrome/Firefox), "
+                "đăng nhập lại tài khoản Google rồi bấm 'Đã đăng nhập · Kết nối lại' hoặc 'Làm mới'."
+            ),
+            "auth_required": True,
+            "retryable": False,
+            "login_url": GEMINI_WEB_LOGIN_URL,
+        }
+
+    if isinstance(exc, TemporarilyBlockedError) or (
+        isinstance(exc, APIError) and bool(re.search(r"\b429\b", raw_msg))
+    ):
+        return {
+            "code": "rate_limited",
+            "title": "Gemini Web đang giới hạn tần suất tạm thời (429)",
+            "reason": "Tài khoản hoặc IP vừa gửi nhiều yêu cầu liên tiếp nên Gemini Web tạm thời giới hạn.",
+            "action_hint": "Chờ khoảng 30–60 giây rồi thử lại hoặc giảm tần suất gửi yêu cầu liên tiếp.",
+            "auth_required": False,
+            "retryable": True,
+            "login_url": "",
+        }
+
+    if isinstance(exc, UsageLimitExceededError) or (
+        isinstance(exc, APIError) and "usage limit" in msg_low
+    ):
+        return {
+            "code": "usage_limit",
+            "title": "Đã chạm hạn mức sử dụng Gemini Web",
+            "reason": "Tài khoản Google Gemini Web đã hết hạn mức cho model hoặc gói hiện tại.",
+            "action_hint": "Chuyển sang model Tự động (Auto) hoặc đợi tới thời điểm đặt lại hạn mức.",
+            "auth_required": False,
+            "retryable": False,
+            "login_url": "",
+        }
+
+    if isinstance(exc, Exception) and _is_model_inconsistent_error(exc):
+        return {
+            "code": "model_inconsistent",
+            "title": "Model không khớp với lịch sử hội thoại",
+            "reason": "Phiên hội thoại trước đó đang gắn với họ model khác nên máy chủ từ chối trên metadata cũ.",
+            "action_hint": "Mở đoạn chat mới hoặc chuyển lại đúng model đang dùng cho cuộc trò chuyện này.",
+            "auth_required": False,
+            "retryable": False,
+            "login_url": "",
+        }
+
+    if isinstance(exc, GeminiTimeoutError) and "khởi tạo phiên" in msg_low:
+        return {
+            "code": "init_timeout",
+            "title": "Khởi tạo kết nối Gemini Web quá thời gian chờ",
+            "reason": f"Không thể hoàn tất khởi tạo phiên Gemini Web trong {int(round(CLIENT_INIT_TIMEOUT_SEC))}s.",
+            "action_hint": (
+                f"Kiểm tra kết nối mạng/VPN/proxy, mở {GEMINI_WEB_LOGIN_URL} kiểm tra tài khoản rồi bấm Làm mới."
+            ),
+            "auth_required": False,
+            "retryable": True,
+            "login_url": "",
+        }
+
+    is_watchdog = isinstance(exc, (GeminiError, APIError, GeminiTimeoutError, TimeoutError)) and (
+        any(tok in msg_low for tok in ("watchdog", "recovery timed out", "silently aborted", "stream suspended"))
+        or (
+            elapsed_sec is not None
+            and elapsed_sec >= 285.0
+            and (
+                isinstance(exc, (GeminiTimeoutError, TimeoutError))
+                or any(
+                    tok in msg_low
+                    for tok in ("timed out", "timeout", "connection to gemini was lost", "recovery", "aborted")
+                )
+            )
+        )
+    )
+    if is_watchdog:
+        if elapsed_sec is not None and elapsed_sec >= 285.0:
+            duration_str = f"~{int(round(elapsed_sec))}s (ngưỡng watchdog {int(round(WEB_STREAM_WATCHDOG_SEC))}s)"
+        else:
+            duration_str = "ngưỡng watchdog luồng stream (300s chế độ Extended Thinking / 120s chế độ nhanh)"
+        return {
+            "code": "stream_watchdog_timeout",
+            "title": "Ngắt luồng suy luận do vượt ngưỡng chờ watchdog",
+            "reason": (
+                f"Gemini Web không gửi thêm dữ liệu phản hồi mới trong {duration_str} "
+                "(ví dụ khi suy luận Extended Thinking im lặng kéo dài) và chưa khôi phục được lượt hoàn chỉnh."
+            ),
+            "action_hint": (
+                "Chuyển sang model Tự động (Auto), mở đoạn chat mới cho gọn ngữ cảnh, chia nhỏ yêu cầu, "
+                "hoặc tăng biến môi trường GEMINI_WEB_STREAM_WATCHDOG_SEC nếu cần suy luận lâu hơn."
+            ),
+            "auth_required": False,
+            "retryable": True,
+            "login_url": "",
+        }
+
+    if "ttft" in msg_low:
+        return {
+            "code": "ttft_timeout",
+            "title": "Quá thời gian chờ phản hồi đầu tiên (TTFT)",
+            "reason": "Model được chọn không trả về dữ liệu đầu tiên trong ngưỡng thời gian chờ.",
+            "action_hint": "Chuyển sang model Tự động (Auto) hoặc thử gửi lại yêu cầu.",
+            "auth_required": False,
+            "retryable": True,
+            "login_url": "",
+        }
+
+    if "stream ended without valid output" in msg_low:
+        return {
+            "code": "empty_stream",
+            "title": "Luồng phản hồi kết thúc trống",
+            "reason": "Gemini Web đóng luồng trước khi trả về nội dung văn bản hoặc suy luận hợp lệ.",
+            "action_hint": "Thử gửi lại hoặc mở đoạn chat mới; nếu lặp lại nhiều lần, kiểm tra lại phiên đăng nhập Gemini Web.",
+            "auth_required": False,
+            "retryable": True,
+            "login_url": "",
+        }
+
+    if "total turn timed out" in msg_low or "turn timed out" in msg_low:
+        return {
+            "code": "turn_timeout",
+            "title": "Lượt xử lý vượt quá tổng thời gian tối đa",
+            "reason": "Tổng thời gian xử lý của lượt hiện tại đã vượt giới hạn an toàn.",
+            "action_hint": "Chia nhỏ yêu cầu thành nhiều bước ngắn hơn hoặc mở đoạn chat mới.",
+            "auth_required": False,
+            "retryable": True,
+            "login_url": "",
+        }
+
+    if isinstance(exc, (TimeoutError, GeminiTimeoutError)) or "timed out" in msg_low or "timeout" in msg_low:
+        return {
+            "code": "stream_timeout",
+            "title": "Hết thời gian chờ phản hồi từ Gemini Web",
+            "reason": "Kết nối hoặc luồng xử lý tới Gemini Web bị quá hạn trước khi hoàn tất phản hồi.",
+            "action_hint": "Thử gửi lại yêu cầu, kiểm tra kết nối mạng/VPN hoặc mở đoạn chat mới.",
+            "auth_required": False,
+            "retryable": True,
+            "login_url": "",
+        }
+
+    if (
+        isinstance(exc, (ConnectionError, BrokenPipeError, OSError))
+        or (_CurlRequestException is not None and isinstance(exc, _CurlRequestException))
+        or (
+            isinstance(exc, APIError)
+            and bool(
+                re.search(
+                    r"connection|reset|eof|broken pipe|network|unreachable|incomplete|disconnect|stream (?:ended|closed)",
+                    msg_low,
+                )
+            )
+        )
+        or (
+            isinstance(exc, GeminiError)
+            and any(
+                tok in msg_low
+                for tok in ("connection to gemini was lost", "failed to parse response body", "connection", "disconnect")
+            )
+        )
+    ):
+        return {
+            "code": "network_reset",
+            "title": "Kết nối mạng tới Gemini Web bị gián đoạn",
+            "reason": "Kết nối HTTP/2 bị đóng đột ngột hoặc đặt lại giữa chừng khi đang trao đổi với máy chủ Google.",
+            "action_hint": "Kiểm tra kết nối mạng/VPN/proxy rồi bấm Thử lại hoặc Kết nối lại.",
+            "auth_required": False,
+            "retryable": True,
+            "login_url": "",
+        }
+
+    if isinstance(exc, APIError) and bool(re.search(r"status:\s*5\d\d", msg_low)):
+        return {
+            "code": "server_5xx",
+            "title": "Máy chủ Gemini Web gặp lỗi tạm thời (5xx)",
+            "reason": "Máy chủ Google trả về mã lỗi 5xx khi xử lý yêu cầu.",
+            "action_hint": "Chờ vài giây rồi bấm Thử lại.",
+            "auth_required": False,
+            "retryable": True,
+            "login_url": "",
+        }
+
+    err_name = type(exc).__name__
+    concise_msg = " ".join(raw_msg.split())[:240]
+    return {
+        "code": "unknown",
+        "title": f"Lỗi Gemini Web ({err_name})",
+        "reason": f"{err_name}: {concise_msg}" if concise_msg else err_name,
+        "action_hint": (
+            f"Thử bấm Làm mới / Kết nối lại; nếu lỗi vẫn lặp lại, kiểm tra phiên đăng nhập trên {GEMINI_WEB_LOGIN_URL}."
+        ),
+        "auth_required": False,
+        "retryable": False,
+        "login_url": "",
+    }
+
+
 def _is_stream_or_recovery_gemini_error(exc: BaseException) -> bool:
     """Phân loại lỗi đứt stream / recovery timeout từ `gemini_webapi.exceptions` (không gồm builtins.TimeoutError)."""
     if isinstance(exc, TimeoutError):
+        return False
+    if _is_auth_failure_exception(exc):
         return False
     if isinstance(
         exc,
@@ -394,6 +682,8 @@ def _is_stream_or_recovery_gemini_error(exc: BaseException) -> bool:
 
 def is_transient_network_error(exc: BaseException) -> bool:
     """Lỗi mạng/kết nối tạm thời (đứt stream, reset, 5xx, GeminiTimeoutError...) — an toàn để tự thử lại vì phiên chỉ commit khi thành công."""
+    if _is_auth_failure_exception(exc):
+        return False
     if isinstance(
         exc,
         (
@@ -1534,7 +1824,9 @@ class EphemeralChatHandle:
                     except _TURN_EXCEPTION_TYPES as exc:
                         if cancel_event is not None and cancel_event.is_set():
                             raise asyncio.CancelledError("Chat cancelled")
-                        if isinstance(exc, (AuthError, TemporarilyBlockedError)):
+                        if isinstance(exc, (AuthError, TemporarilyBlockedError)) or _is_auth_failure_exception(exc):
+                            if _is_auth_failure_exception(exc) and self._bridge is not None:
+                                self._bridge.invalidate_cookie_cache()
                             raise
                         if not is_specific:
                             if is_transient_network_error(exc) and sf is None:
@@ -1633,6 +1925,7 @@ class GeminiWebBridge:
         self._status_cache_ts: float = 0.0
         self._status_cache_acct: str = ""
         self._cookie_mem_cache: Optional[Tuple[float, list, str]] = None
+        self._cookie_cache_dirty: bool = False
         self._auth_source: str = ""
         self._available_models: List[str] = ["gemini-pro", "gemini-flash", "gemini-flash-lite", "gemini-argon"]
         self._client_created_at: float = 0.0
@@ -1682,11 +1975,28 @@ class GeminiWebBridge:
             "circuit_breakers": self.get_circuit_breaker_summary(),
         }
 
+    def invalidate_cookie_cache(self) -> None:
+        """Xóa cache cookie RAM/status (và disk cache best-effort) để ép nạp lại cookie mới khi kết nối lại."""
+        self._cookie_mem_cache = None
+        self._client_cookie_checked_at = 0.0
+        self._status_cache = None
+        self._cookie_cache_dirty = True
+        cl = self._client
+        cookies_obj = getattr(cl, "cookies", None) if cl is not None else None
+        if cookies_obj is not None:
+            try:
+                from gemini_webapi.utils.rotate_1psidts import clear_cookies_cache
+
+                clear_cookies_cache(cookies_obj)
+            except Exception:
+                pass
+
     async def ensure_healthy_client(
         self,
         *,
         force_recycle: bool = False,
         probe_idle: bool = True,
+        refresh_cookies: Optional[bool] = None,
     ) -> GeminiClient:
         """
         Đảm bảo `GeminiClient` đang hoạt động khỏe mạnh trước khi chạy lượt mới:
@@ -1702,7 +2012,15 @@ class GeminiWebBridge:
             is_active = bool(cl is not None and getattr(cl, "_running", False) and acc_name != "UNAUTHENTICATED")
 
             if not is_active:
-                cl = await self.init_client(force_refresh=False)
+                need_refresh = (
+                    bool(refresh_cookies)
+                    if refresh_cookies is not None
+                    else (
+                        self._cookie_cache_dirty
+                        or (self._client is not None and self._client_cookie_checked_at <= 0.0)
+                    )
+                )
+                cl = await self.init_client(force_refresh=need_refresh, refresh_cookies=need_refresh)
                 self._client_last_used_at = time.monotonic()
                 return cl
 
@@ -1715,13 +2033,34 @@ class GeminiWebBridge:
             client_idle = (now - self._client_last_used_at) if self._client_last_used_at > 0 else 0.0
             cookie_age = (now - self._client_cookie_checked_at) if self._client_cookie_checked_at > 0 else 0.0
 
-            if not force_recycle and client_age < CLIENT_MAX_AGE_SEC and client_idle < CLIENT_IDLE_RECYCLE_SEC:
+            if (
+                not force_recycle
+                and not self._cookie_cache_dirty
+                and refresh_cookies is not True
+                and client_age < CLIENT_MAX_AGE_SEC
+                and client_idle < CLIENT_IDLE_RECYCLE_SEC
+            ):
                 self._client_last_used_at = time.monotonic()
                 return cl
 
-            if force_recycle or (self._inflight_turns == 0 and client_age >= CLIENT_MAX_AGE_SEC):
-                refresh_cookies = bool(cookie_age >= CLIENT_COOKIE_REFRESH_AGE_SEC)
-                cl = await self.init_client(force_refresh=True, refresh_cookies=refresh_cookies)
+            if force_recycle or (
+                self._inflight_turns == 0
+                and (
+                    client_age >= CLIENT_MAX_AGE_SEC
+                    or self._cookie_cache_dirty
+                    or refresh_cookies is True
+                )
+            ):
+                need_refresh = (
+                    bool(refresh_cookies)
+                    if refresh_cookies is not None
+                    else (
+                        self._cookie_cache_dirty
+                        or self._client_cookie_checked_at <= 0.0
+                        or cookie_age >= CLIENT_COOKIE_REFRESH_AGE_SEC
+                    )
+                )
+                cl = await self.init_client(force_refresh=True, refresh_cookies=need_refresh)
                 self._client_last_used_at = time.monotonic()
                 return cl
 
@@ -1738,6 +2077,10 @@ class GeminiWebBridge:
                             cl = await self.init_client(force_refresh=True, refresh_cookies=True)
                             self._client_last_used_at = time.monotonic()
                             return cl
+                if refresh_cookies is True or self._cookie_cache_dirty:
+                    cl = await self.init_client(force_refresh=True, refresh_cookies=True)
+                    self._client_last_used_at = time.monotonic()
+                    return cl
 
             self._client_last_used_at = time.monotonic()
             return cl
@@ -2390,9 +2733,10 @@ class GeminiWebBridge:
                 if not psid:
                     psid, psidts, psidcc, source = await asyncio.to_thread(get_gemini_credentials)
                 if not psid:
+                    self.invalidate_cookie_cache()
                     raise ValueError(
                         "Không tìm thấy Cookie đăng nhập Gemini! "
-                        "Hãy đăng nhập https://gemini.google.com trên Microsoft Edge/Chrome/Firefox "
+                        f"Hãy đăng nhập {GEMINI_WEB_LOGIN_URL} trên Microsoft Edge/Chrome/Firefox "
                         "hoặc cấu hình GEMINI_SECURE_1PSID trong file .env."
                     )
 
@@ -2465,26 +2809,41 @@ class GeminiWebBridge:
                             acc_name = getattr(getattr(cand_client, "account_status", None), "name", "")
                             c_src = str(getattr(cand_client, "_cookie_source", "") or "")
                             if acc_name == "UNAUTHENTICATED" or c_src == "Guest":
-                                try:
-                                    from gemini_webapi.utils.rotate_1psidts import clear_cookies_cache
-                                    clear_cookies_cache(cand_client.cookies)
-                                except Exception:
-                                    pass
+                                if getattr(cand_client, "cookies", None) is not None:
+                                    try:
+                                        from gemini_webapi.utils.rotate_1psidts import clear_cookies_cache
+                                        clear_cookies_cache(cand_client.cookies)
+                                    except Exception:
+                                        pass
+                                self.invalidate_cookie_cache()
                                 raise RuntimeError(
                                     "Phiên đăng nhập Google Gemini Web trên trình duyệt đã hết hạn hoặc chưa xác thực. "
-                                    "Hãy mở https://gemini.google.com/app trên Firefox, nhấn F5 tải lại trang rồi bấm Làm mới."
+                                    f"Hãy mở {GEMINI_WEB_LOGIN_URL} trên trình duyệt (Edge/Chrome/Firefox), "
+                                    "đăng nhập lại rồi bấm Kết nối lại / Làm mới."
                                 )
                             client = cand_client
                             self._client = client
+                            self._cookie_cache_dirty = False
                             last_err = None
                             break
                         except Exception as e:
                             last_err = e
+                            is_auth_err = isinstance(e, AuthError) or _is_auth_failure_exception(e)
+                            if is_auth_err:
+                                if cand_client is not None and getattr(cand_client, "cookies", None) is not None:
+                                    try:
+                                        from gemini_webapi.utils.rotate_1psidts import clear_cookies_cache
+                                        clear_cookies_cache(cand_client.cookies)
+                                    except Exception:
+                                        pass
+                                self.invalidate_cookie_cache()
                             if cand_client is not None:
                                 try:
                                     await asyncio.wait_for(cand_client.close(), timeout=3.0)
                                 except Exception:
                                     pass
+                            if is_auth_err:
+                                break
                             if attempt < 2:
                                 await asyncio.sleep(1.0 * (attempt + 1))
 
@@ -2849,6 +3208,9 @@ class GeminiWebBridge:
                     if is_specific and not fallback_from:
                         self.record_model_success(req_model)
                 except (TimeoutError, GeminiTimeoutError, _UpstreamRefusalError, ModelInvalidError) as exc:
+                    if _is_auth_failure_exception(exc):
+                        self.invalidate_cookie_cache()
+                        raise
                     if not _is_specific_model(effective_model):
                         raise
                     reason = (
@@ -2897,9 +3259,14 @@ class GeminiWebBridge:
                 if self._client is not None and getattr(self._client, "_running", False) and getattr(self._client, "usage_info", None):
                     self._snapshot_status_from_client(self._client)
                 return res_payload
-            except (AuthError, TemporarilyBlockedError):
+            except (AuthError, TemporarilyBlockedError) as e:
+                if _is_auth_failure_exception(e):
+                    self.invalidate_cookie_cache()
                 raise
             except Exception as e:
+                if _is_auth_failure_exception(e):
+                    self.invalidate_cookie_cache()
+                    raise
                 last_err = e
                 if attempt < 2:
                     await asyncio.sleep(1.5 * (attempt + 1))
@@ -3169,7 +3536,9 @@ class GeminiWebBridge:
             except _TURN_EXCEPTION_TYPES as exc:
                 if cancel_event is not None and cancel_event.is_set():
                     raise asyncio.CancelledError("Chat cancelled")
-                if isinstance(exc, (AuthError, TemporarilyBlockedError)):
+                if isinstance(exc, (AuthError, TemporarilyBlockedError)) or _is_auth_failure_exception(exc):
+                    if _is_auth_failure_exception(exc):
+                        self.invalidate_cookie_cache()
                     raise
                 if not is_specific or fallback_from is not None:
                     # Khi không dùng streaming (sf is None), để _call_bridge_chat xử lý retry + UI notification

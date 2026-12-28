@@ -7,6 +7,7 @@ import { Marked } from "marked";
 
 const ICON_SPARK = `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2l2.2 6.8L21 11l-6.8 2.2L12 20l-2.2-6.8L3 11l6.8-2.2L12 2z"/></svg>`;
 const UI_BUNDLE_VERSION = "0.5.1";
+const GEMINI_WEB_LOGIN_URL = "https://gemini.google.com/app";
 const ICON_LOCK = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>`;
 const ICON_ALERT = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>`;
 const ICON_FOLDER = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>`;
@@ -207,6 +208,7 @@ const state = {
   status: "loading",
   authSource: "",
   error: "",
+  errorMeta: null,
   usageSummary: {
     tier_label: "Google Gemini Web",
     current_5h: {},
@@ -302,6 +304,7 @@ const state = {
   remotePreview: null,
   busyHistory: false,
   busyRefresh: false,
+  _refreshPromise: null,
   autoHealedOnce: false,
   hostCaps: {},
   toastTimer: null,
@@ -365,6 +368,114 @@ function normalizeUiErrorText(errText) {
     return "TimeoutError: Khởi tạo kết nối Gemini Web vượt quá thời gian chờ — hãy bấm Làm mới hoặc mở ... → MCP Servers → Refresh gemini-web.";
   }
   return String(errText ?? "");
+}
+
+function classifyErrorMetaLocal(errText, payload = null) {
+  const rawText = normalizeUiErrorText(errText || payload?.error || "");
+  const p = payload && typeof payload === "object" ? payload : null;
+  const lower = rawText.toLowerCase();
+
+  let errorCode = "";
+  let errorTitle = "";
+  let errorReason = rawText;
+  let errorHint = "";
+  let authRequired = false;
+  let loginUrl = "";
+  let retryable = true;
+
+  if (
+    /(?:\b401\b|\b403\b|unauthenticated|unauthorized|permission denied|autherror|hết hạn hoặc chưa xác thực|cookie đăng nhập gemini|chưa xác thực|cần đăng nhập)/i.test(
+      rawText
+    )
+  ) {
+    errorCode = "auth_required";
+    errorTitle = "Phiên đăng nhập Gemini Web đã hết hạn";
+    errorHint =
+      "Mở https://gemini.google.com/app trên trình duyệt (Edge/Chrome/Firefox), đăng nhập lại rồi bấm 'Đã đăng nhập · Kết nối lại'.";
+    authRequired = true;
+    loginUrl = GEMINI_WEB_LOGIN_URL;
+    retryable = false;
+  } else if (
+    /(?:\b(?:28[5-9]|29\d|30\d)s\b|watchdog|recovery timed out|silently aborted|stream suspended)/i.test(
+      rawText
+    )
+  ) {
+    errorCode = "stream_watchdog_timeout";
+    errorTitle = "Ngắt kết nối theo watchdog luồng stream (~300s)";
+    errorHint =
+      "Chuyển sang model Tự động, mở đoạn chat mới cho gọn ngữ cảnh, hoặc chia nhỏ yêu cầu nếu suy luận vượt ngưỡng watchdog (300s Extended Thinking / 120s chế độ nhanh).";
+    retryable = true;
+  } else if (/(?:\b429\b|temporar(?:ily)?\s*blocked|rate\s*limit)/i.test(rawText)) {
+    errorCode = "rate_limited";
+    errorTitle = "Gemini Web đang giới hạn tần suất tạm thời";
+    errorHint = "Chờ một lát rồi bấm Thử lại hoặc chuyển sang model Tự động.";
+    retryable = true;
+  } else if (/usage limit/i.test(rawText)) {
+    errorCode = "usage_limit";
+    errorTitle = "Đã chạm giới hạn lượt dùng Gemini Web";
+    errorHint = "Chuyển sang model Tự động hoặc chờ chu kỳ đặt lại quota.";
+    retryable = false;
+  } else if (/(?:timeout|timed out|vượt quá thời gian chờ)/i.test(rawText)) {
+    errorCode = "stream_timeout";
+    errorTitle = "Hết thời gian chờ phản hồi Gemini Web";
+    errorHint = "Thử kết nối lại, rút gọn ngữ cảnh hoặc chuyển sang model Tự động.";
+    retryable = true;
+  } else if (
+    /(?:connection|reset by peer|broken pipe|network|unreachable|disconnect|socket|mất kết nối)/i.test(
+      lower
+    )
+  ) {
+    errorCode = "network_reset";
+    errorTitle = "Mất kết nối mạng tới Gemini Web";
+    errorHint = "Kiểm tra kết nối mạng rồi bấm Thử kết nối lại.";
+    retryable = true;
+  } else {
+    errorCode = "unknown";
+    errorTitle = "Lỗi kết nối Gemini Web";
+    errorHint = "Bấm Thử lại hoặc Thử kết nối lại; nếu lỗi tiếp diễn hãy làm mới phiên.";
+    retryable = true;
+  }
+
+  if (p) {
+    if (typeof p.error_code === "string" && p.error_code.trim()) {
+      errorCode = p.error_code.trim();
+    }
+    if (typeof p.error_title === "string" && p.error_title.trim()) {
+      errorTitle = p.error_title.trim();
+    }
+    if (typeof p.error_reason === "string" && p.error_reason.trim()) {
+      errorReason = p.error_reason.trim();
+    }
+    if (typeof p.error_hint === "string" && p.error_hint.trim()) {
+      errorHint = p.error_hint.trim();
+    }
+    if (typeof p.auth_required === "boolean") {
+      authRequired = p.auth_required;
+    }
+    if (typeof p.login_url === "string" && p.login_url.trim()) {
+      loginUrl = p.login_url.trim();
+    }
+    if (typeof p.retryable === "boolean") {
+      retryable = p.retryable;
+    }
+  }
+
+  if (authRequired && !loginUrl) {
+    loginUrl = GEMINI_WEB_LOGIN_URL;
+  }
+  if (!authRequired) {
+    loginUrl = "";
+  }
+
+  return {
+    error_code: errorCode,
+    error_title: errorTitle,
+    error_reason: errorReason,
+    error_hint: errorHint,
+    auth_required: Boolean(authRequired),
+    login_url: loginUrl,
+    retryable: Boolean(retryable),
+  };
 }
 
 function showToast(msg, isError = false) {
@@ -586,8 +697,19 @@ function applyPayload(payload, { fromPinnedFetch = false, accountOnly = false } 
   }
   if (payload.status) state.status = payload.status;
   if (typeof payload.auth_source === "string") state.authSource = payload.auth_source;
-  if (typeof payload.error === "string") state.error = normalizeUiErrorText(payload.error);
-  else if (payload.status === "connected" || payload.status === "initializing") state.error = "";
+  if (typeof payload.error === "string" && payload.error.trim()) {
+    state.error = normalizeUiErrorText(payload.error);
+    state.errorMeta = classifyErrorMetaLocal(state.error, payload);
+  } else if (typeof payload.error === "string") {
+    state.error = "";
+    state.errorMeta = null;
+  } else if (payload.status === "connected" || payload.status === "initializing") {
+    state.error = "";
+    state.errorMeta = null;
+  } else if (payload.status === "error") {
+    if (!state.error) state.error = "Không thể kết nối Gemini Web.";
+    state.errorMeta = classifyErrorMetaLocal(state.error, payload);
+  }
 
   if (payload.status === "connected" || payload.status === "error") {
     state.initRetryCount = 0;
@@ -2086,6 +2208,55 @@ async function copyTextSafe(text, triggerBtn = null, successMsg = "Đã sao ché
   return copied;
 }
 
+async function openExternalUrl(url) {
+  const target = String(url || "").trim();
+  if (!target || !/^https?:\/\//i.test(target)) return false;
+  if (app.getHostCapabilities?.()?.openLinks) {
+    try {
+      const res = await app.openLink({ url: target });
+      if (!res?.isError) {
+        return true;
+      }
+    } catch {}
+  }
+  await copyTextSafe(target, null, "Đã sao chép link đăng nhập Gemini Web");
+  return false;
+}
+
+function buildErrorChatEntry(errText, payload = null) {
+  const normText = normalizeUiErrorText(
+    errText || payload?.error || "Không nhận được phản hồi từ Gemini Web."
+  );
+  const meta = classifyErrorMetaLocal(normText, payload);
+  const entry = {
+    role: "assistant",
+    error: true,
+    text: normText,
+    error_code: meta.error_code,
+    error_title: meta.error_title,
+    error_reason: meta.error_reason,
+    error_hint: meta.error_hint,
+    auth_required: Boolean(meta.auth_required),
+    login_url: meta.login_url || "",
+    retryable: Boolean(meta.retryable),
+  };
+  if (payload?.checkpoint_id) {
+    entry.checkpoint_id = payload.checkpoint_id;
+    entry.partial_output = payload.partial_output || "";
+    entry.cursor_offset = Number(payload.cursor_offset || 0);
+    entry.can_resume = Boolean(payload.can_resume);
+    entry.recommended_fallback = payload.recommended_fallback || "auto";
+  }
+  if (meta.auth_required) {
+    state.status = "error";
+    state.error = meta.error_reason || normText;
+    state.errorMeta = meta;
+    renderTopBar();
+    renderBanners();
+  }
+  return entry;
+}
+
 async function cancelActiveChat() {
   const jid = state.activeJobId;
   state.activeJobId = "";
@@ -2098,6 +2269,11 @@ async function cancelActiveChat() {
 }
 
 function applyDirectChatPayload(payload) {
+  if (payload.ok !== false && !payload.error) {
+    state.error = "";
+    state.errorMeta = null;
+    state.status = "connected";
+  }
   if (Array.isArray(payload.recent_conversations)) {
     state.hasTranscriptFeature = true;
     state.recentConversations = payload.recent_conversations;
@@ -2592,52 +2768,79 @@ async function followHostTracking() {
 }
 
 async function refreshStatus(force = true) {
-  if (state.busyRefresh) return;
+  if (state.busyRefresh) {
+    return state._refreshPromise;
+  }
   state.busyRefresh = true;
   const reqSeq = ++state.refreshReqSeq;
   const sentCid = state.pinnedConversationId || "";
   if (sentCid) state.restoredRefreshCid = sentCid;
   render();
-  try {
-    const res = await callTool(
-      "app_get_status",
-      {
-        force_refresh: Boolean(force),
-        conversation_id: sentCid,
-        sync_transcript: Boolean(state.syncTranscript),
-      },
-      60000
-    );
-    if (reqSeq !== state.refreshReqSeq) return;
-    const payload = parseStructured(res);
-    if (payload) {
+  const run = (async () => {
+    try {
+      const res = await callTool(
+        "app_get_status",
+        {
+          force_refresh: Boolean(force),
+          conversation_id: sentCid,
+          sync_transcript: Boolean(state.syncTranscript),
+        },
+        60000
+      );
+      if (reqSeq !== state.refreshReqSeq) return;
+      const payload = parseStructured(res);
+      if (payload) {
+        const switchedMidFlight =
+          Boolean(sentCid) &&
+          Boolean(state.pinnedConversationId) &&
+          sentCid !== state.pinnedConversationId;
+        applyPayload(payload, {
+          fromPinnedFetch: Boolean(sentCid) && !switchedMidFlight,
+          accountOnly: switchedMidFlight,
+        });
+        if (force) {
+          if (payload.status === "error") {
+            showToast(payload.error_title || "Chưa kết nối lại được Gemini Web", true);
+          } else {
+            showToast("Đã làm mới trạng thái & quota Gemini Web");
+          }
+        }
+      }
+    } catch (err) {
+      if (reqSeq !== state.refreshReqSeq) return;
       const switchedMidFlight =
         Boolean(sentCid) &&
         Boolean(state.pinnedConversationId) &&
         sentCid !== state.pinnedConversationId;
-      applyPayload(payload, {
-        fromPinnedFetch: Boolean(sentCid) && !switchedMidFlight,
-        accountOnly: switchedMidFlight,
-      });
-      if (force) showToast("Đã làm mới trạng thái & quota Gemini Web");
+      if (!switchedMidFlight) {
+        state.status = "error";
+        state.error = normalizeUiErrorText(err?.message || String(err));
+        state.errorMeta = classifyErrorMetaLocal(state.error, null);
+      }
+      showToast("Không thể làm mới trạng thái", true);
+    } finally {
+      if (reqSeq === state.refreshReqSeq) {
+        state.busyRefresh = false;
+        state._refreshPromise = null;
+        render();
+      }
     }
-  } catch (err) {
-    if (reqSeq !== state.refreshReqSeq) return;
-    const switchedMidFlight =
-      Boolean(sentCid) &&
-      Boolean(state.pinnedConversationId) &&
-      sentCid !== state.pinnedConversationId;
-    if (!switchedMidFlight) {
-      state.status = "error";
-      state.error = normalizeUiErrorText(err?.message || String(err));
+  })();
+  state._refreshPromise = run;
+  return run;
+}
+
+async function reconnectAndVerifyAuth() {
+  if (state.busyRefresh) {
+    if (state._refreshPromise) {
+      try {
+        await state._refreshPromise;
+      } catch {}
     }
-    showToast("Không thể làm mới trạng thái", true);
-  } finally {
-    if (reqSeq === state.refreshReqSeq) {
-      state.busyRefresh = false;
-      render();
-    }
+    return state.status === "connected";
   }
+  await refreshStatus(true);
+  return state.status === "connected";
 }
 
 function sleepWithWake(ms) {
@@ -2700,6 +2903,7 @@ async function tryRecoverBackgroundJob() {
       if (hasPendingMatch || hasCountGrowth) {
         state.messages = hist;
         state.error = "";
+        state.errorMeta = null;
         if (typeof payload.active_thread_id === "string") state.activeThreadId = payload.active_thread_id;
         if (typeof payload.is_new_empty === "boolean") state.isNewEmptyThread = payload.is_new_empty;
         if (Array.isArray(payload.chat_threads)) state.chatThreads = payload.chat_threads;
@@ -2886,18 +3090,10 @@ async function pollDirectChatJob(jobId) {
         state.ambiguousCandidates = finalPayload.ambiguous_candidates;
         state.pinStatus = finalPayload.pin_status || "ambiguous";
       }
-      const errEntry = {
-        role: "assistant",
-        error: true,
-        text: normalizeUiErrorText(finalPayload.error || "Không nhận được phản hồi từ Gemini Web."),
-      };
-      if (finalPayload.checkpoint_id) {
-        errEntry.checkpoint_id = finalPayload.checkpoint_id;
-        errEntry.partial_output = finalPayload.partial_output || "";
-        errEntry.cursor_offset = Number(finalPayload.cursor_offset || 0);
-        errEntry.can_resume = Boolean(finalPayload.can_resume);
-        errEntry.recommended_fallback = finalPayload.recommended_fallback || "auto";
-      }
+      const errEntry = buildErrorChatEntry(
+        finalPayload.error || "Không nhận được phản hồi từ Gemini Web.",
+        finalPayload
+      );
       state.messages.push(errEntry);
     }
   }
@@ -2937,11 +3133,12 @@ async function attachToRunningJob(jobId, initialStage = "", initialJob = null) {
   try {
     await pollDirectChatJob(jobId);
   } catch (err) {
-    state.messages.push({
-      role: "assistant",
-      error: true,
-      text: "Mất kết nối khi theo dõi tiến trình: " + (err?.message || String(err)),
-    });
+    state.messages.push(
+      buildErrorChatEntry(
+        "Mất kết nối khi theo dõi tiến trình: " + (err?.message || String(err)),
+        null
+      )
+    );
   } finally {
     stopBusyTimer();
     resetLiveTurnState();
@@ -4004,18 +4201,10 @@ async function sendDirectChat(overridePayload = null) {
           state.ambiguousCandidates = legacyPayload.ambiguous_candidates;
           state.pinStatus = legacyPayload.pin_status || "ambiguous";
         }
-        const errEntry = {
-          role: "assistant",
-          error: true,
-          text: legacyPayload?.error || "Không nhận được phản hồi từ Gemini Web.",
-        };
-        if (legacyPayload?.checkpoint_id) {
-          errEntry.checkpoint_id = legacyPayload.checkpoint_id;
-          errEntry.partial_output = legacyPayload.partial_output || "";
-          errEntry.cursor_offset = Number(legacyPayload.cursor_offset || 0);
-          errEntry.can_resume = Boolean(legacyPayload.can_resume);
-          errEntry.recommended_fallback = legacyPayload.recommended_fallback || "auto";
-        }
+        const errEntry = buildErrorChatEntry(
+          legacyPayload?.error || "Không nhận được phản hồi từ Gemini Web.",
+          legacyPayload
+        );
         state.messages.push(errEntry);
       }
     } else {
@@ -4025,11 +4214,12 @@ async function sendDirectChat(overridePayload = null) {
           state.ambiguousCandidates = startPayload.ambiguous_candidates;
           state.pinStatus = startPayload.pin_status || "ambiguous";
         }
-        state.messages.push({
-          role: "assistant",
-          error: true,
-          text: startPayload?.error || "Không thể khởi chạy yêu cầu tới Gemini Web.",
-        });
+        state.messages.push(
+          buildErrorChatEntry(
+            startPayload?.error || "Không thể khởi chạy yêu cầu tới Gemini Web.",
+            startPayload
+          )
+        );
       } else {
         const jobId = startPayload.job_id;
         state.activeJobId = jobId;
@@ -4043,11 +4233,9 @@ async function sendDirectChat(overridePayload = null) {
     const timeoutHint = /timed out/i.test(rawMsg)
       ? "\n(Gợi ý: Mở ... → MCP Servers → Refresh gemini-web 1 lần để nạp cơ chế xử lý bất đồng bộ chống timeout mới nhất.)"
       : "";
-    state.messages.push({
-      role: "assistant",
-      error: true,
-      text: "Lỗi kết nối MCP Server: " + rawMsg + timeoutHint,
-    });
+    state.messages.push(
+      buildErrorChatEntry("Lỗi kết nối MCP Server: " + rawMsg + timeoutHint, null)
+    );
   } finally {
     stopBusyTimer();
     resetLiveTurnState();
@@ -4841,45 +5029,60 @@ function renderTopBar() {
     </div>
   `;
 
-  el("btnSessionPill").onclick = () => {
-    state.drawerOpen = !state.drawerOpen;
-    state.historyOpen = false;
-    state.settingsOpen = false;
-    renderDrawer();
-    renderHistoryDrawer();
-    renderSettingsPopover();
-    renderTopBar();
-  };
-  el("btnNewThread").onclick = () => startNewChatThread();
-  el("btnHistoryDrawer").onclick = () => {
-    state.historyOpen = !state.historyOpen;
-    state.drawerOpen = false;
-    state.settingsOpen = false;
-    state.confirmClearScope = "";
-    clearConfirmTimer();
-    renderDrawer();
-    renderHistoryDrawer();
-    renderSettingsPopover();
-    renderTopBar();
-    if (state.historyOpen && state.historyTab === "remote" && state.remoteChats.length === 0) {
-      loadRemoteHistory();
-    }
-  };
-  el("btnContextDrawer").onclick = () => {
-    state.drawerOpen = !state.drawerOpen;
-    state.historyOpen = false;
-    state.settingsOpen = false;
-    renderDrawer();
-    renderHistoryDrawer();
-    renderSettingsPopover();
-    renderTopBar();
-  };
-  el("btnSettingsPopover").onclick = (ev) => {
-    ev.stopPropagation();
-    state.settingsOpen = !state.settingsOpen;
-    renderSettingsPopover();
-    renderTopBar();
-  };
+  const btnSessionPill = el("btnSessionPill");
+  if (btnSessionPill) {
+    btnSessionPill.onclick = () => {
+      state.drawerOpen = !state.drawerOpen;
+      state.historyOpen = false;
+      state.settingsOpen = false;
+      renderDrawer();
+      renderHistoryDrawer();
+      renderSettingsPopover();
+      renderTopBar();
+    };
+  }
+  const btnNewThread = el("btnNewThread");
+  if (btnNewThread) {
+    btnNewThread.onclick = () => startNewChatThread();
+  }
+  const btnHistoryDrawer = el("btnHistoryDrawer");
+  if (btnHistoryDrawer) {
+    btnHistoryDrawer.onclick = () => {
+      state.historyOpen = !state.historyOpen;
+      state.drawerOpen = false;
+      state.settingsOpen = false;
+      state.confirmClearScope = "";
+      clearConfirmTimer();
+      renderDrawer();
+      renderHistoryDrawer();
+      renderSettingsPopover();
+      renderTopBar();
+      if (state.historyOpen && state.historyTab === "remote" && state.remoteChats.length === 0) {
+        loadRemoteHistory();
+      }
+    };
+  }
+  const btnContextDrawer = el("btnContextDrawer");
+  if (btnContextDrawer) {
+    btnContextDrawer.onclick = () => {
+      state.drawerOpen = !state.drawerOpen;
+      state.historyOpen = false;
+      state.settingsOpen = false;
+      renderDrawer();
+      renderHistoryDrawer();
+      renderSettingsPopover();
+      renderTopBar();
+    };
+  }
+  const btnSettingsPopover = el("btnSettingsPopover");
+  if (btnSettingsPopover) {
+    btnSettingsPopover.onclick = (ev) => {
+      ev.stopPropagation();
+      state.settingsOpen = !state.settingsOpen;
+      renderSettingsPopover();
+      renderTopBar();
+    };
+  }
   const btnFollow = el("btnFollowHost");
   if (btnFollow) {
     btnFollow.onclick = () => followHostTracking();
@@ -4901,9 +5104,56 @@ function renderBanners() {
   const errBox = el("errorBanner");
   if (errBox) {
     if (state.error) {
+      const meta = state.errorMeta || classifyErrorMetaLocal(state.error, null);
+      const isAuth = Boolean(meta?.auth_required);
+      const loginUrl = String(meta?.login_url || GEMINI_WEB_LOGIN_URL);
+      const titleText = String(
+        meta?.error_title ||
+          (isAuth ? "Phiên đăng nhập Gemini Web đã hết hạn" : "Lỗi kết nối Gemini Web")
+      );
+      const reasonText = String(state.error || meta?.error_reason || "");
+      const hintText = String(meta?.error_hint || "");
+      const actionsHtml = isAuth
+        ? `
+          <button type="button" id="btnLoginGeminiWeb" class="btn-err-primary">${ICON_LINK}<span>Mở Gemini Web để đăng nhập</span></button>
+          <button type="button" id="btnReconnectAfterLogin" class="btn-err-secondary" ${state.busyRefresh ? "disabled" : ""}>${ICON_REFRESH}<span>${state.busyRefresh ? "Đang kết nối lại..." : "Đã đăng nhập · Kết nối lại"}</span></button>
+          <button type="button" id="btnCopyLoginUrl" class="btn-err-secondary">${ICON_COPY}<span>Chép link</span></button>
+        `
+        : `
+          <button type="button" id="btnReconnectNow" class="btn-err-secondary" ${state.busyRefresh ? "disabled" : ""}>${ICON_REFRESH}<span>${state.busyRefresh ? "Đang kết nối lại..." : "Thử kết nối lại"}</span></button>
+        `;
+
+      errBox.className = "error-banner structured";
       errBox.style.display = "flex";
-      errBox.innerHTML = `${ICON_ALERT}<span>${escapeHtml(state.error)}</span>`;
+      errBox.innerHTML = `
+        <div class="error-banner-head">
+          ${ICON_ALERT}
+          <span>${escapeHtml(titleText)}</span>
+        </div>
+        <div class="error-banner-reason">${escapeHtml(reasonText)}</div>
+        ${hintText ? `<div class="error-banner-hint">${escapeHtml(hintText)}</div>` : ""}
+        <div class="error-banner-actions">${actionsHtml}</div>
+      `;
+
+      const btnLogin = el("btnLoginGeminiWeb");
+      if (btnLogin) {
+        btnLogin.onclick = () => openExternalUrl(loginUrl);
+      }
+      const btnReconnAuth = el("btnReconnectAfterLogin");
+      if (btnReconnAuth) {
+        btnReconnAuth.onclick = () => reconnectAndVerifyAuth();
+      }
+      const btnCopyUrl = el("btnCopyLoginUrl");
+      if (btnCopyUrl) {
+        btnCopyUrl.onclick = () =>
+          copyTextSafe(loginUrl, btnCopyUrl, "Đã sao chép link đăng nhập Gemini Web");
+      }
+      const btnReconnNow = el("btnReconnectNow");
+      if (btnReconnNow) {
+        btnReconnNow.onclick = () => refreshStatus(true);
+      }
     } else {
+      errBox.className = "error-banner";
       errBox.style.display = "none";
       errBox.innerHTML = "";
     }
@@ -4964,15 +5214,18 @@ function renderBanners() {
     </div>
   `;
 
-  el("btnStandaloneMode").onclick = async () => {
-    state.syncTranscript = false;
-    await saveViewPin();
-    await selectTabConversation("", "manual", true);
-    await savePrefs({ sync_transcript: false }, false);
-    showToast("Đã chuyển sang chế độ chat độc lập");
-  };
+  const btnStandalone = el("btnStandaloneMode");
+  if (btnStandalone) {
+    btnStandalone.onclick = async () => {
+      state.syncTranscript = false;
+      await saveViewPin();
+      await selectTabConversation("", "manual", true);
+      await savePrefs({ sync_transcript: false }, false);
+      showToast("Đã chuyển sang chế độ chat độc lập");
+    };
+  }
 
-  ambBox.querySelectorAll("[data-pick-cid]").forEach((btn) => {
+  ambBox.querySelectorAll?.("[data-pick-cid]")?.forEach((btn) => {
     btn.onclick = () => selectTabConversation(btn.dataset.pickCid, "auto_viewed");
   });
 }
@@ -5063,6 +5316,17 @@ function renderChatList() {
         }
 
         if (msg.error) {
+          const errMeta = classifyErrorMetaLocal(msg.text, msg);
+          const errTitleHtml = errMeta.error_title
+            ? `<div class="error-meta-title">${ICON_ALERT}<span>${escapeHtml(errMeta.error_title)}</span></div>`
+            : "";
+          const errHintHtml = errMeta.error_hint
+            ? `<div class="error-hint-box">${escapeHtml(errMeta.error_hint)}</div>`
+            : "";
+          const authLoginUrl = String(errMeta.login_url || GEMINI_WEB_LOGIN_URL);
+          const authBtnsHtml = errMeta.auth_required
+            ? `<button type="button" class="icon-btn icon-btn-outline btn-msg-login" data-open-login="${escapeHtml(authLoginUrl)}" title="Mở Gemini Web để đăng nhập lại">${ICON_LINK}<span>Đăng nhập Gemini Web</span></button><button type="button" class="icon-btn icon-btn-outline" data-reauth-retry="${idx}" title="Kiểm tra kết nối lại sau khi đăng nhập và thử lại câu hỏi" ${state.busyChat || state.busyRevert || state.busyRefresh ? "disabled" : ""}>${ICON_REFRESH}<span>Đã đăng nhập · Thử lại</span></button>`
+            : "";
           const salvageHtml = msg.partial_output
             ? `<div class="checkpoint-salvage-box">
                  <div class="checkpoint-salvage-head">
@@ -5078,9 +5342,12 @@ function renderChatList() {
               : "";
           return `
             <div class="msg msg-assistant msg-error">
+              ${errTitleHtml}
               <div class="md-prose">${escapeHtml(msg.text).replace(/\n/g, "<br>")}</div>
+              ${errHintHtml}
               ${salvageHtml}
               <div class="msg-footer">
+                ${authBtnsHtml}
                 ${resumeBtnHtml}
                 <button type="button" class="icon-btn" data-retry="${idx}" title="Thử lại câu hỏi này" ${state.busyChat || state.busyRevert ? "disabled" : ""}>${ICON_REFRESH}<span>Thử lại</span></button>
                 <span class="msg-meta">Lỗi xử lý</span>
@@ -5279,10 +5546,22 @@ function renderChatList() {
       ev.preventDefault();
       const url = a.dataset.extLink;
       if (!url || !/^https?:\/\//i.test(url)) return;
-      if (app.getHostCapabilities?.()?.openLinks) {
-        await app.openLink({ url });
-      } else {
-        await copyTextSafe(url, null, "Đã sao chép liên kết");
+      await openExternalUrl(url);
+    };
+  });
+
+  chatList.querySelectorAll("[data-open-login]").forEach((btn) => {
+    btn.onclick = () => {
+      openExternalUrl(btn.dataset.openLogin || GEMINI_WEB_LOGIN_URL);
+    };
+  });
+
+  chatList.querySelectorAll("[data-reauth-retry]").forEach((btn) => {
+    btn.onclick = async () => {
+      const idx = Number(btn.dataset.reauthRetry);
+      const ok = await reconnectAndVerifyAuth();
+      if (ok) {
+        await retryFromAssistantMessage(idx);
       }
     };
   });
@@ -5996,6 +6275,20 @@ function renderSettingsPopover() {
     `
     : `<div class="ambiguity-desc">Mở panel từ nút + ở Side Pane để gắn pill vào ô chat chính.</div>`;
 
+  const showAuthRow = state.status === "error" && Boolean(state.errorMeta?.auth_required);
+  const authLoginUrl = String(state.errorMeta?.login_url || GEMINI_WEB_LOGIN_URL);
+  const authRowHtml = showAuthRow
+    ? `
+      <div class="pop-auth-row">
+        <span class="pop-auth-label">${ICON_ALERT}<span>Phiên Gemini Web đã hết hạn đăng nhập</span></span>
+        <div class="pop-auth-actions">
+          <button type="button" id="btnPopLoginGeminiWeb" class="top-btn top-btn-login">${ICON_LINK}<span>Đăng nhập Gemini Web</span></button>
+          <button type="button" id="btnPopReconnectAuth" class="top-btn" ${state.busyRefresh ? "disabled" : ""}>${ICON_REFRESH}<span>Kết nối lại</span></button>
+        </div>
+      </div>
+    `
+    : "";
+
   pop.className = "popover open";
   pop.innerHTML = `
     <div class="pop-title">
@@ -6009,6 +6302,7 @@ function renderSettingsPopover() {
       ${renderQuotaRow("Current limit (5h)", c5h, "time")}
       <div class="quota-footer">${renderQuotaFooter()}</div>
     </div>
+    ${authRowHtml}
     <div class="pop-title"><span>Tích hợp Antigravity</span></div>
     <button type="button" id="btnToggleSyncPref" class="setting-row ${syncOn ? "on" : ""}">
       <span>Đọc ngữ cảnh phiên hiện tại${syncOn ? "" : " (Chat độc lập)"}</span>
@@ -6065,19 +6359,36 @@ function renderSettingsPopover() {
   `;
 
   pop.onclick = (ev) => ev.stopPropagation();
-  el("btnPopRefresh").onclick = () => refreshStatus(true);
-  el("btnToggleCompactGuard").onclick = async () => {
-    const nextOn = state.prefs.auto_compact_guard === false;
-    await savePrefs({ auto_compact_guard: nextOn }, false);
-    showToast(nextOn ? "Đã bật nhắc sang phiên mới khi sắp đầy ngữ cảnh" : "Đã tắt nhắc sang phiên mới");
-  };
-  el("selectCompactThreshold").onchange = async (ev) => {
-    const val = Number(ev.target.value) || 75;
-    await savePrefs({ compact_threshold_pct: val }, false);
-    await fetchFreshContextHealth();
-    renderHostModeBar();
-    showToast(`Đã đặt ngưỡng cảnh báo ngữ cảnh: ${val}%`);
-  };
+  const btnPopRefresh = el("btnPopRefresh");
+  if (btnPopRefresh) {
+    btnPopRefresh.onclick = () => refreshStatus(true);
+  }
+  const btnPopLogin = el("btnPopLoginGeminiWeb");
+  if (btnPopLogin) {
+    btnPopLogin.onclick = () => openExternalUrl(authLoginUrl);
+  }
+  const btnPopReconn = el("btnPopReconnectAuth");
+  if (btnPopReconn) {
+    btnPopReconn.onclick = () => reconnectAndVerifyAuth();
+  }
+  const btnToggleCompactGuard = el("btnToggleCompactGuard");
+  if (btnToggleCompactGuard) {
+    btnToggleCompactGuard.onclick = async () => {
+      const nextOn = state.prefs.auto_compact_guard === false;
+      await savePrefs({ auto_compact_guard: nextOn }, false);
+      showToast(nextOn ? "Đã bật nhắc sang phiên mới khi sắp đầy ngữ cảnh" : "Đã tắt nhắc sang phiên mới");
+    };
+  }
+  const selectCompactThreshold = el("selectCompactThreshold");
+  if (selectCompactThreshold) {
+    selectCompactThreshold.onchange = async (ev) => {
+      const val = Number(ev.target.value) || 75;
+      await savePrefs({ compact_threshold_pct: val }, false);
+      await fetchFreshContextHealth();
+      renderHostModeBar();
+      showToast(`Đã đặt ngưỡng cảnh báo ngữ cảnh: ${val}%`);
+    };
+  }
   const btnPatchPref = el("btnTogglePatchFirstPref");
   if (btnPatchPref) {
     btnPatchPref.onclick = async () => {
@@ -6105,22 +6416,25 @@ function renderSettingsPopover() {
       renderSettingsPopover();
     };
   }
-  el("btnToggleSyncPref").onclick = async () => {
-    state.syncTranscript = !state.syncTranscript;
-    await saveViewPin();
-    await savePrefs({ sync_transcript: state.syncTranscript }, false);
-    await selectTabConversation(
-      state.syncTranscript ? state.pinnedConversationId || "" : "",
-      state.pinSource || "manual",
-      true
-    );
-    showToast(
-      state.syncTranscript
-        ? "Đã bật đọc ngữ cảnh phiên hiện tại"
-        : "Đã chuyển sang chế độ Chat độc lập"
-    );
-    renderSettingsPopover();
-  };
+  const btnToggleSyncPref = el("btnToggleSyncPref");
+  if (btnToggleSyncPref) {
+    btnToggleSyncPref.onclick = async () => {
+      state.syncTranscript = !state.syncTranscript;
+      await saveViewPin();
+      await savePrefs({ sync_transcript: state.syncTranscript }, false);
+      await selectTabConversation(
+        state.syncTranscript ? state.pinnedConversationId || "" : "",
+        state.pinSource || "manual",
+        true
+      );
+      showToast(
+        state.syncTranscript
+          ? "Đã bật đọc ngữ cảnh phiên hiện tại"
+          : "Đã chuyển sang chế độ Chat độc lập"
+      );
+      renderSettingsPopover();
+    };
+  }
   const btnPill = el("btnTogglePillPref");
   if (btnPill) {
     btnPill.onclick = async () => {
@@ -7178,6 +7492,7 @@ async function init() {
   } catch (err) {
     state.status = "error";
     state.error = "Không thể kết nối host MCP App: " + (err?.message || err);
+    state.errorMeta = classifyErrorMetaLocal(state.error, null);
     render();
   }
 }

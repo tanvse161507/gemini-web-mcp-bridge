@@ -48,6 +48,186 @@ from gemini2anti.client import (
     async_load_session_workspaces,
     async_save_session_workspaces,
 )
+try:
+    from gemini2anti.client import (
+        GEMINI_WEB_LOGIN_URL,
+        classify_gemini_error,
+    )
+except ImportError:
+    GEMINI_WEB_LOGIN_URL = "https://gemini.google.com/app"
+
+    def classify_gemini_error(
+        exc: BaseException,
+        *,
+        phase: str = "",
+        elapsed_sec: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Fallback phân loại lỗi khi chạy unit test cô lập hoặc client chưa xuất helper."""
+        from gemini2anti import client as _cmod
+
+        msg = str(exc or "").strip()
+        low = msg.lower()
+        exc_name = type(exc).__name__
+        auth_err_cls = getattr(_cmod, "AuthError", ())
+        api_err_cls = getattr(_cmod, "APIError", ())
+        gem_err_cls = getattr(_cmod, "GeminiError", ())
+        tmp_blk_cls = getattr(_cmod, "TemporarilyBlockedError", ())
+        usage_lim_cls = getattr(_cmod, "UsageLimitExceededError", ())
+        model_inv_cls = getattr(_cmod, "ModelInvalidError", ())
+
+        is_auth = (
+            (bool(auth_err_cls) and isinstance(exc, auth_err_cls))
+            or (isinstance(exc, ValueError) and "cookie đăng nhập gemini" in low)
+            or (
+                isinstance(exc, RuntimeError)
+                and any(tok in low for tok in ("hết hạn hoặc chưa xác thực", "unauthenticated"))
+            )
+            or (
+                bool(gem_err_cls)
+                and isinstance(exc, gem_err_cls)
+                and any(tok in low for tok in ("unauthenticated", "permission denied", "cookie"))
+            )
+            or (
+                bool(api_err_cls)
+                and isinstance(exc, api_err_cls)
+                and bool(
+                    re.search(
+                        r"\b(?:401|403)\b|unauthenticated|unauthorized|permission denied",
+                        msg,
+                        re.IGNORECASE,
+                    )
+                )
+            )
+        )
+        if is_auth:
+            return {
+                "code": "auth_required",
+                "title": "Phiên đăng nhập Gemini Web đã hết hạn hoặc bị đăng xuất",
+                "reason": msg or "Cookie / phiên xác thực Google Gemini Web không còn hợp lệ.",
+                "action_hint": (
+                    f"Mở {GEMINI_WEB_LOGIN_URL} trên trình duyệt (Edge/Chrome/Firefox), "
+                    "đăng nhập lại tài khoản Google rồi bấm 'Kết nối lại / Làm mới'."
+                ),
+                "auth_required": True,
+                "retryable": False,
+                "login_url": GEMINI_WEB_LOGIN_URL,
+            }
+        if (bool(tmp_blk_cls) and isinstance(exc, tmp_blk_cls)) or (
+            bool(api_err_cls) and isinstance(exc, api_err_cls) and "429" in msg
+        ):
+            return {
+                "code": "rate_limited",
+                "title": "Gemini Web tạm giới hạn tần suất (429)",
+                "reason": msg or "Hệ thống Google tạm thời giới hạn tốc độ yêu cầu.",
+                "action_hint": "Đợi 1–3 phút rồi thử lại hoặc chuyển sang model Tự động.",
+                "auth_required": False,
+                "retryable": True,
+                "login_url": "",
+            }
+        if (bool(usage_lim_cls) and isinstance(exc, usage_lim_cls)) or (
+            bool(api_err_cls) and isinstance(exc, api_err_cls) and "usage limit" in low
+        ):
+            return {
+                "code": "usage_limit",
+                "title": "Đã chạm giới hạn lượt sử dụng của model",
+                "reason": msg or "Tài khoản đã hết hạn mức tạm thời cho model này.",
+                "action_hint": "Chuyển sang model Tự động (auto) hoặc chờ chu kỳ reset hạn mức.",
+                "auth_required": False,
+                "retryable": False,
+                "login_url": "",
+            }
+        if (bool(model_inv_cls) and isinstance(exc, model_inv_cls)) or "inconsistent" in low:
+            return {
+                "code": "model_inconsistent",
+                "title": "Model không khả dụng hoặc không đồng nhất với phiên",
+                "reason": msg or "Model đang chọn không tương thích với phiên chat hiện tại.",
+                "action_hint": "Chuyển sang model Tự động hoặc tạo đoạn chat mới.",
+                "auth_required": False,
+                "retryable": False,
+                "login_url": "",
+            }
+        if isinstance(exc, GeminiTimeoutError) and "khởi tạo phiên" in low:
+            return {
+                "code": "init_timeout",
+                "title": "Hết thời gian chờ khởi tạo kết nối Gemini Web",
+                "reason": msg,
+                "action_hint": "Kiểm tra mạng/VPN hoặc trình duyệt rồi bấm Kết nối lại.",
+                "auth_required": False,
+                "retryable": True,
+                "login_url": "",
+            }
+        watchdog_hit = any(
+            tok in low for tok in ("watchdog", "recovery timed out", "silently aborted", "stream suspended")
+        ) or (
+            (elapsed_sec is not None and elapsed_sec >= 285.0)
+            and (
+                isinstance(exc, (GeminiTimeoutError, TimeoutError))
+                or (bool(gem_err_cls) and isinstance(exc, gem_err_cls))
+                or (bool(api_err_cls) and isinstance(exc, api_err_cls))
+            )
+        )
+        if watchdog_hit:
+            dur_str = (
+                f"~{int(round(elapsed_sec))}s (ngưỡng watchdog 300s)"
+                if (elapsed_sec is not None and elapsed_sec >= 285.0)
+                else "ngưỡng watchdog luồng stream (300s chế độ Extended Thinking / 120s chế độ nhanh)"
+            )
+            return {
+                "code": "stream_watchdog_timeout",
+                "title": "Ngắt kết nối do quá thời gian chờ phản hồi từ Gemini Web",
+                "reason": (
+                    f"Luồng phản hồi bị đóng sau {dur_str} mà không nhận thêm dữ liệu mới từ máy chủ"
+                    + (f" ({msg})." if msg else ".")
+                ),
+                "action_hint": (
+                    "Chuyển sang model Tự động, mở đoạn chat mới cho gọn ngữ cảnh, chia nhỏ yêu cầu "
+                    "hoặc tăng GEMINI_WEB_STREAM_WATCHDOG_SEC nếu cần."
+                ),
+                "auth_required": False,
+                "retryable": True,
+                "login_url": "",
+            }
+        if isinstance(exc, (TimeoutError, GeminiTimeoutError)):
+            return {
+                "code": "stream_timeout",
+                "title": "Hết thời gian chờ phản hồi từ Gemini Web",
+                "reason": _format_exc(exc, phase=phase),
+                "action_hint": "Thử lại hoặc bấm Kết nối lại / Làm mới.",
+                "auth_required": False,
+                "retryable": True,
+                "login_url": "",
+            }
+        if isinstance(exc, (ConnectionError, BrokenPipeError, OSError)) or any(
+            tok in low for tok in ("connection", "reset", "eof", "broken pipe", "network", "unreachable")
+        ):
+            return {
+                "code": "network_reset",
+                "title": "Đứt kết nối mạng tới Gemini Web",
+                "reason": msg or f"{exc_name}: Kết nối mạng bị ngắt giữa chừng.",
+                "action_hint": "Kiểm tra kết nối Internet/VPN rồi bấm Kết nối lại hoặc thử lại.",
+                "auth_required": False,
+                "retryable": True,
+                "login_url": "",
+            }
+        if bool(api_err_cls) and isinstance(exc, api_err_cls) and re.search(r"status:\s*5\d\d", msg, re.IGNORECASE):
+            return {
+                "code": "server_5xx",
+                "title": "Máy chủ Google Gemini Web gặp lỗi tạm thời (5xx)",
+                "reason": msg,
+                "action_hint": "Đợi vài giây rồi thử lại.",
+                "auth_required": False,
+                "retryable": True,
+                "login_url": "",
+            }
+        return {
+            "code": "unknown",
+            "title": f"Lỗi Gemini Web ({exc_name})",
+            "reason": _format_exc(exc, phase=phase),
+            "action_hint": "Kiểm tra kết nối và thử lại hoặc bấm Làm mới.",
+            "auth_required": False,
+            "retryable": bool(is_transient_network_error(exc)),
+            "login_url": "",
+        }
 from gemini2anti.delegation_policy import (
     VALID_PILL_PERMISSIONS,
     get_delegation_matrix_payload,
@@ -170,6 +350,123 @@ def _format_exc(exc: BaseException, phase: str = "") -> str:
         )
     suffix = f" ({clean_phase})" if clean_phase else ""
     return f"{name}: Lỗi không có thông điệp chi tiết{suffix}."
+
+
+_QUOTED_COOKIE_SECRET_RE = re.compile(
+    r"""(?i)(["']?(?:__Secure-[13]PSID(?:TS|CC)?|GEMINI_SECURE_1PSID(?:TS|CC)?|(?:SA|A|H)?SID(?:CC)?)["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;,\]}]+)"""
+)
+
+
+def _scrub_error_secrets(text: str) -> str:
+    """Che giấu bí mật kể cả dạng JSON-quoted cookie (`{\"__Secure-1PSID\": \"...\"}`) trong thông báo lỗi."""
+    if not text:
+        return ""
+    scrubbed = redact_secrets(text)
+    return _QUOTED_COOKIE_SECRET_RE.sub(r"\1[REDACTED]", scrubbed)
+
+
+def _invalidate_bridge_cookies() -> None:
+    """Xóa cache cookie trên bridge để lần kết nối lại kế tiếp đọc cookie mới từ trình duyệt."""
+    inv_fn = getattr(bridge, "invalidate_cookie_cache", None)
+    if callable(inv_fn):
+        try:
+            inv_fn()
+        except Exception as exc:
+            logger.debug("invalidate_cookie_cache skipped: %s", exc)
+
+
+def _build_error_meta(
+    exc: BaseException,
+    phase: str = "",
+    elapsed_sec: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Chuẩn hóa thông tin lỗi có cấu trúc (nguyên nhân + hướng xử lý + auth/login_url) không rò rỉ cookie."""
+    raw_fallback = _scrub_error_secrets(_format_exc(exc, phase=phase))
+    try:
+        raw_meta = classify_gemini_error(exc, phase=phase, elapsed_sec=elapsed_sec)
+        if not isinstance(raw_meta, dict):
+            raw_meta = {}
+    except Exception:
+        raw_meta = {}
+
+    code = str(raw_meta.get("code") or "unknown").strip() or "unknown"
+    title = _scrub_error_secrets(str(raw_meta.get("title") or "").strip())
+    reason = _scrub_error_secrets(str(raw_meta.get("reason") or "").strip()) or raw_fallback
+    hint = _scrub_error_secrets(str(raw_meta.get("action_hint") or "").strip())
+    auth_required = bool(raw_meta.get("auth_required", False))
+    retryable = bool(raw_meta.get("retryable", False))
+    login_url = str(raw_meta.get("login_url") or (GEMINI_WEB_LOGIN_URL if auth_required else "")).strip()
+    if auth_required and not login_url:
+        login_url = GEMINI_WEB_LOGIN_URL
+
+    if isinstance(exc, TimeoutError) and not str(exc).strip() and "TimeoutError:" not in reason:
+        if reason and reason != raw_fallback:
+            reason = f"TimeoutError: {reason}"
+        else:
+            reason = raw_fallback
+
+    if title and title not in reason:
+        error_text = f"{title}: {reason}"
+    else:
+        error_text = reason
+    if hint and hint not in error_text:
+        error_text = f"{error_text}\nHướng xử lý: {hint}"
+
+    structured_fields: Dict[str, Any] = {
+        "error_code": code,
+        "error_title": title,
+        "error_reason": reason,
+        "error_hint": hint,
+        "auth_required": auth_required,
+        "login_url": login_url,
+        "retryable": retryable,
+    }
+    return {
+        "error": error_text,
+        **structured_fields,
+        "structured_fields": structured_fields,
+    }
+
+
+def _format_live_retry_stage(
+    exc: BaseException,
+    attempt_no: int,
+    max_retries: Optional[int] = None,
+    *,
+    phase: str = "",
+    elapsed_sec: Optional[float] = None,
+) -> str:
+    """Định dạng trạng thái tự kết nối lại kèm nguyên nhân đứt kết nối cụ thể."""
+    eff_max = CHAT_NETWORK_MAX_RETRIES if max_retries is None else max_retries
+    meta = _build_error_meta(exc, phase=phase, elapsed_sec=elapsed_sec)
+    title = meta["error_title"] or type(exc).__name__
+    raw_reason = " ".join((meta["error_reason"] or str(exc) or "").split())
+    if title and raw_reason.startswith(title):
+        raw_reason = raw_reason[len(title):].lstrip(" :—-")
+    short_reason = raw_reason[:110].rstrip() + ("..." if len(raw_reason) > 110 else "")
+    detail = f"{title}: {short_reason}" if short_reason else title
+    return (
+        f"Mất kết nối tạm thời tới Gemini Web ({detail}) "
+        f"— đang tự kết nối lại (lần {attempt_no}/{eff_max})..."
+    )
+
+
+def _format_tool_error_text(
+    prefix: str,
+    exc: BaseException,
+    *,
+    phase: str = "",
+    elapsed_sec: Optional[float] = None,
+) -> str:
+    """Định dạng chuỗi lỗi cho các tool text (`gemini_web_ask/chat/deep_research/account_info`)."""
+    meta = _build_error_meta(exc, phase=phase, elapsed_sec=elapsed_sec)
+    parts = [f"{prefix}: {meta['error_title'] or meta['error_reason']}"]
+    parts.append(f"Lý do: {meta['error_reason']}")
+    if meta["error_hint"]:
+        parts.append(f"Hướng xử lý: {meta['error_hint']}")
+    if meta["auth_required"] and meta["login_url"] and meta["login_url"] not in meta["error_hint"]:
+        parts.append(f"Link đăng nhập: {meta['login_url']}")
+    return "\n".join(parts)
 
 
 def _get_panel_web_health(
@@ -803,6 +1100,8 @@ async def _build_panel_payload(
     context_health = ctx_state.get("context_health")
     host_mode = ctx_state.get("host_mode")
     try:
+        if force_refresh:
+            _invalidate_bridge_cookies()
         if _accepts_kwarg(bridge.get_status, "wait_timeout"):
             status = await bridge.get_status(
                 force_refresh=force_refresh,
@@ -835,7 +1134,8 @@ async def _build_panel_payload(
         )
         return summary, payload
     except Exception as e:
-        err_txt = _format_exc(e, phase="tải trạng thái Panel")
+        meta = _build_error_meta(e, phase="tải trạng thái Panel")
+        err_txt = meta["error"]
         logger.error(f"Lỗi khi tải trạng thái Gemini Web panel: {err_txt}")
         ch = _get_bridge_client_health_safe()
         chat_hist = ctx_state.get("chat_history") or []
@@ -865,6 +1165,7 @@ async def _build_panel_payload(
             "status": "error",
             "auth_source": "",
             "error": err_txt,
+            **meta["structured_fields"],
             "usage_summary": {
                 "tier_label": "Google Gemini Web",
                 "current_5h": {},
@@ -893,7 +1194,14 @@ async def _build_panel_payload(
             "active_job": _get_active_job_for_conv(conv_key),
             "updated_at": "Lỗi cập nhật",
         }
-        return f"Không thể kết nối Gemini Web: {err_txt}", payload
+        summary_err = (
+            f"Không thể kết nối Gemini Web — {meta['error_title']}: {meta['error_reason']}"
+            if meta["error_title"] and meta["error_title"] not in meta["error_reason"]
+            else f"Không thể kết nối Gemini Web: {meta['error_reason']}"
+        )
+        if meta["error_hint"]:
+            summary_err += f" | Hướng xử lý: {meta['error_hint']}"
+        return summary_err, payload
 
 
 @mcp.resource(
@@ -2014,12 +2322,15 @@ async def app_recycle_connection(
             is_error=True,
         )
     try:
+        _invalidate_bridge_cookies()
         await ensure_fn(force_recycle=bool(force), probe_idle=True)
     except Exception as exc:
-        err_txt = _format_exc(exc, phase="làm mới kết nối Gemini Web")
+        meta = _build_error_meta(exc, phase="làm mới kết nối Gemini Web")
+        err_txt = meta["error"]
         err_payload = {
             "ok": False,
             "error": err_txt,
+            **meta["structured_fields"],
             "client_health": _get_bridge_client_health_safe(),
         }
         return mcp_types.CallToolResult(
@@ -2180,6 +2491,13 @@ async def _call_bridge_chat(
             raise
         except Exception as exc:
             ev = kwargs.get("cancel_event")
+            try:
+                is_auth = bool((classify_gemini_error(exc) or {}).get("auth_required"))
+            except Exception:
+                is_auth = False
+            if is_auth:
+                _invalidate_bridge_cookies()
+                raise
             if (
                 attempt >= max_retries
                 or not is_transient_network_error(exc)
@@ -2193,6 +2511,7 @@ async def _call_bridge_chat(
                     on_retry(attempt, exc)
                 except Exception:
                     pass
+            _invalidate_bridge_cookies()
             ensure_fn = getattr(bridge, "ensure_healthy_client", None)
             if callable(ensure_fn):
                 try:
@@ -2775,12 +3094,17 @@ async def _execute_direct_chat_core(
             )
             _emit_live(phase, stage_txt)
 
-        def _on_net_retry(attempt_no: int, _exc: BaseException) -> None:
+        def _on_net_retry(attempt_no: int, exc: BaseException) -> None:
             live_box["current_partial_text"] = ""
-            _emit_live(
-                "thinking",
-                f"Mất kết nối tạm thời tới Gemini Web — đang tự kết nối lại (lần {attempt_no}/{CHAT_NETWORK_MAX_RETRIES})...",
+            elapsed_now = round(max(0.0, time.time() - t0), 1)
+            stage_msg = _format_live_retry_stage(
+                exc,
+                attempt_no,
+                CHAT_NETWORK_MAX_RETRIES,
+                phase=str(live_box.get("phase") or "direct_chat"),
+                elapsed_sec=elapsed_now,
             )
+            _emit_live("thinking", stage_msg)
 
         def _on_round_tools(items: List[Dict[str, Any]]) -> None:
             live_box["live_inspected"] = list(items)
@@ -2967,7 +3291,13 @@ async def _execute_direct_chat_core(
     except asyncio.CancelledError:
         return _cancelled_result()
     except Exception as e:
-        err_txt = _format_exc(e, phase=str(live_box.get("stage") or "direct_chat"))
+        elapsed_err = round(max(0.0, time.time() - t0), 1)
+        meta = _build_error_meta(
+            e,
+            phase=str(live_box.get("stage") or "direct_chat"),
+            elapsed_sec=elapsed_err,
+        )
+        err_txt = meta["error"]
         logger.error(f"Lỗi app_direct_chat: {err_txt}")
         best_partial = str(live_box.get("best_partial_text") or "")
         should_checkpoint = bool(
@@ -2976,7 +3306,13 @@ async def _execute_direct_chat_core(
             or is_transient_network_error(e)
             or resumed_cp is not None
         )
-        err_sc: Dict[str, Any] = {"ok": False, "error": err_txt}
+        err_sc: Dict[str, Any] = {
+            "ok": False,
+            "error": err_txt,
+            **meta["structured_fields"],
+        }
+        if meta["auth_required"]:
+            err_sc["can_resume"] = False
         if should_checkpoint:
             salvaged = (
                 stitch_resumed_output(str(resumed_cp.get("partial_output") or ""), best_partial)
@@ -3005,7 +3341,7 @@ async def _execute_direct_chat_core(
                     "input_hash": saved_cp["input_hash"],
                     "partial_output": saved_cp["partial_output"],
                     "cursor_offset": saved_cp["cursor_offset"],
-                    "can_resume": True,
+                    "can_resume": not meta["auth_required"],
                     "recommended_fallback": "auto",
                     "preflight_flags": neon_guard["preflight_flags"],
                 }
@@ -3198,12 +3534,18 @@ async def app_start_direct_chat(
                 is_error=True,
             )
         except Exception as e:
-            err_txt = _format_exc(e, phase=str(job.get("stage") or "app_start_direct_chat"))
+            elapsed_job = round(max(0.0, time.time() - float(job.get("started_at") or time.time())), 1)
+            meta = _build_error_meta(
+                e,
+                phase=str(job.get("stage") or "app_start_direct_chat"),
+                elapsed_sec=elapsed_job,
+            )
+            err_txt = meta["error"]
             logger.error(f"Lỗi background job {job_id}: {err_txt}")
             job["status"] = "error"
             job["result"] = mcp_types.CallToolResult(
                 content=[mcp_types.TextContent(type="text", text=f"Lỗi Gemini Web: {err_txt}")],
-                structured_content={"ok": False, "error": err_txt},
+                structured_content={"ok": False, "error": err_txt, **meta["structured_fields"]},
                 is_error=True,
             )
         finally:
@@ -3984,6 +4326,7 @@ async def gemini_web_ask(
     Returns:
         Câu trả lời hoàn chỉnh từ Gemini Web kèm danh sách ảnh (nếu có).
     """
+    ask_outer_t0 = time.time()
     try:
         bound_cid, err = await _resolve_model_tool_session(
             conversation_id=conversation_id,
@@ -4013,6 +4356,8 @@ async def gemini_web_ask(
         )
 
         async def _ask_impl(set_stage: Callable[[str], None]) -> str:
+            ask_t0 = time.time()
+
             def _on_progress(char_count: int, has_thoughts: bool) -> None:
                 if char_count > 0:
                     set_stage(f"Đang nhận phản hồi từ Gemini Web ({char_count} ký tự)...")
@@ -4075,11 +4420,26 @@ async def gemini_web_ask(
                         except asyncio.CancelledError:
                             raise
                         except Exception as exc:
+                            try:
+                                is_auth = bool((classify_gemini_error(exc) or {}).get("auth_required"))
+                            except Exception:
+                                is_auth = False
+                            if is_auth:
+                                _invalidate_bridge_cookies()
+                                raise
                             if attempt_no >= CHAT_NETWORK_MAX_RETRIES or not is_transient_network_error(exc):
                                 raise
+                            elapsed_now = round(max(0.0, time.time() - ask_t0), 1)
                             set_stage(
-                                f"Đứt kết nối tạm thời — đang tự thử lại ({attempt_no + 1}/{CHAT_NETWORK_MAX_RETRIES})..."
+                                _format_live_retry_stage(
+                                    exc,
+                                    attempt_no + 1,
+                                    CHAT_NETWORK_MAX_RETRIES,
+                                    phase="gemini_web_ask",
+                                    elapsed_sec=elapsed_now,
+                                )
                             )
+                            _invalidate_bridge_cookies()
                             ensure_fn = getattr(bridge, "ensure_healthy_client", None)
                             if callable(ensure_fn):
                                 try:
@@ -4115,9 +4475,15 @@ async def gemini_web_ask(
             coro_factory=_ask_impl,
         )
     except Exception as e:
-        err_txt = _format_exc(e, phase="gemini_web_ask")
+        elapsed_outer = round(max(0.0, time.time() - ask_outer_t0), 1)
+        err_txt = _format_tool_error_text(
+            "Lỗi kết nối Gemini Web",
+            e,
+            phase="gemini_web_ask",
+            elapsed_sec=elapsed_outer,
+        )
         logger.error(f"Lỗi khi gọi gemini_web_ask: {err_txt}")
-        return f"Lỗi kết nối Gemini Web: {err_txt}"
+        return err_txt
 
 
 @mcp.tool()
@@ -4150,6 +4516,7 @@ async def gemini_web_chat(
     Returns:
         Câu trả lời của Gemini Web trong phiên hội thoại.
     """
+    chat_outer_t0 = time.time()
     try:
         bound_cid, err = await _resolve_model_tool_session(
             conversation_id=conversation_id,
@@ -4189,6 +4556,8 @@ async def gemini_web_chat(
         )
 
         async def _chat_impl(set_stage: Callable[[str], None]) -> str:
+            chat_t0 = time.time()
+
             def _is_cancelled() -> bool:
                 return bridge.get_session_generation(eff_session_id) != gen_before
 
@@ -4198,9 +4567,16 @@ async def gemini_web_chat(
                 elif has_thoughts:
                     set_stage(f"Đang suy luận sâu trên Gemini Web ({use_model})...")
 
-            def _on_retry(attempt_no: int, _exc: BaseException) -> None:
+            def _on_retry(attempt_no: int, exc: BaseException) -> None:
+                elapsed_now = round(max(0.0, time.time() - chat_t0), 1)
                 set_stage(
-                    f"Đứt kết nối tạm thời — đang tự thử lại ({attempt_no}/{CHAT_NETWORK_MAX_RETRIES})..."
+                    _format_live_retry_stage(
+                        exc,
+                        attempt_no,
+                        CHAT_NETWORK_MAX_RETRIES,
+                        phase="gemini_web_chat",
+                        elapsed_sec=elapsed_now,
+                    )
                 )
 
             if not include_session_context or not bound_cid:
@@ -4313,9 +4689,15 @@ async def gemini_web_chat(
     except _AbortedByResetError as e:
         return f"Lỗi phiên chat Gemini Web: {_format_exc(e)}"
     except Exception as e:
-        err_txt = _format_exc(e, phase="gemini_web_chat")
+        elapsed_outer = round(max(0.0, time.time() - chat_outer_t0), 1)
+        err_txt = _format_tool_error_text(
+            "Lỗi phiên chat Gemini Web",
+            e,
+            phase="gemini_web_chat",
+            elapsed_sec=elapsed_outer,
+        )
         logger.error(f"Lỗi khi gọi gemini_web_chat: {err_txt}")
-        return f"Lỗi phiên chat Gemini Web: {err_txt}"
+        return err_txt
 
 
 @mcp.tool()
@@ -4329,13 +4711,20 @@ async def gemini_web_deep_research(topic: str) -> str:
     Returns:
         Báo cáo kết quả nghiên cứu chi tiết từ Google Gemini.
     """
+    dr_t0 = time.time()
     try:
         res = await bridge.deep_research(topic=topic)
         return res.get("result", "")
     except Exception as e:
-        err_txt = _format_exc(e, phase="deep_research")
+        elapsed_dr = round(max(0.0, time.time() - dr_t0), 1)
+        err_txt = _format_tool_error_text(
+            "Lỗi Deep Research",
+            e,
+            phase="deep_research",
+            elapsed_sec=elapsed_dr,
+        )
         logger.error(f"Lỗi khi chạy deep_research: {err_txt}")
-        return f"Lỗi Deep Research: {err_txt}"
+        return err_txt
 
 
 @mcp.tool()
@@ -4346,6 +4735,7 @@ async def gemini_web_account_info() -> str:
     Returns:
         Bản tóm tắt JSON định dạng đẹp về tình trạng tài khoản và model.
     """
+    acct_t0 = time.time()
     try:
         status = await bridge.get_status()
         prefs = load_panel_prefs()
@@ -4356,7 +4746,13 @@ async def gemini_web_account_info() -> str:
             indent=2,
         )
     except Exception as e:
-        return f"Lỗi kiểm tra thông tin tài khoản: {_format_exc(e, phase='account_info')}"
+        elapsed_acct = round(max(0.0, time.time() - acct_t0), 1)
+        return _format_tool_error_text(
+            "Lỗi kiểm tra thông tin tài khoản",
+            e,
+            phase="account_info",
+            elapsed_sec=elapsed_acct,
+        )
 
 
 @mcp.tool()
