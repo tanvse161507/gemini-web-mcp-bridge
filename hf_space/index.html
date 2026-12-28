@@ -1,0 +1,358 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>gemini-web-mcp-bridge — MCP Server &amp; 0-Token Bridge</title>
+  <meta name="description" content="MCP Server + Offline Strict-CSP UI Panel and OpenAI-Compatible 0-Token Bridge connecting Google Gemini Web with Antigravity." />
+  <style>
+    :root {
+      --bg: #0a0f1c;
+      --card: #131b2e;
+      --card-hover: #18223a;
+      --border: #23314d;
+      --text: #e8eef8;
+      --muted: #98a6c0;
+      --accent: #60a5fa;
+      --purple: #a78bfa;
+      --ok: #34d399;
+      --hf: #ffd21e;
+      --code-bg: #0b1222;
+      --radius: 14px;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background:
+        radial-gradient(900px 400px at 12% -8%, rgba(59, 130, 246, 0.2), transparent 60%),
+        radial-gradient(800px 380px at 90% 0%, rgba(139, 92, 246, 0.18), transparent 60%),
+        var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+      line-height: 1.6;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .container { max-width: 1080px; margin: 0 auto; padding: 34px 20px 64px; }
+    .hero {
+      padding: 32px;
+      border-radius: 18px;
+      background: linear-gradient(145deg, rgba(19, 27, 46, 0.96), rgba(14, 20, 36, 0.96));
+      border: 1px solid var(--border);
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.35);
+    }
+    .badges { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+    .badge {
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: rgba(11, 18, 34, 0.8);
+      color: #cbd5e1;
+    }
+    .b-ver { border-color: rgba(52, 211, 153, 0.45); color: #6ee7b7; background: rgba(16, 185, 129, 0.12); }
+    .b-mit { border-color: rgba(96, 165, 250, 0.45); color: #93c5fd; background: rgba(59, 130, 246, 0.12); }
+    .b-py { border-color: rgba(167, 139, 250, 0.45); color: #ddd6fe; background: rgba(139, 92, 246, 0.12); }
+    h1 { margin: 0 0 10px; font-size: clamp(28px, 4.2vw, 40px); letter-spacing: -0.02em; line-height: 1.15; }
+    .subtitle { margin: 0 0 20px; font-size: 16px; color: var(--muted); max-width: 780px; }
+    .cta-row { display: flex; flex-wrap: wrap; gap: 10px; }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 9px 15px;
+      border-radius: 10px;
+      font-size: 13.5px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: #0f172a;
+      color: var(--text);
+      transition: transform 0.14s ease, border-color 0.14s ease;
+    }
+    .btn:hover { text-decoration: none; transform: translateY(-1px); border-color: var(--accent); }
+    .btn-primary { background: linear-gradient(135deg, #2563eb, #7c3aed); border-color: rgba(167, 139, 250, 0.6); color: #fff; }
+    .btn-hf { background: var(--hf); color: #111827; border-color: #eab308; }
+    .btn-hf:hover { background: #ffe055; color: #0b0f19; }
+    section { margin-top: 38px; }
+    h2 { margin: 0 0 14px; font-size: 21px; padding-bottom: 8px; border-bottom: 1px solid var(--border); }
+    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 16px; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px 20px;
+    }
+    .card:hover { background: var(--card-hover); border-color: rgba(96, 165, 250, 0.45); }
+    .card h3 { margin: 0 0 6px; font-size: 15.5px; color: #f1f5f9; }
+    .card p { margin: 0; font-size: 13.5px; color: var(--muted); }
+    .diagram-box {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px;
+      overflow-x: auto;
+    }
+    .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+    .tab-btn {
+      padding: 7px 14px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: #0f172a;
+      color: var(--muted);
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .tab-btn.active {
+      background: linear-gradient(135deg, rgba(37, 99, 235, 0.3), rgba(124, 58, 237, 0.3));
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+    .code-wrap {
+      position: relative;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+    }
+    .code-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 14px;
+      background: rgba(19, 27, 46, 0.9);
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .copy-btn {
+      padding: 4px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: #172136;
+      color: #e2e8f0;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .copy-btn:hover { border-color: var(--accent); color: #fff; }
+    pre {
+      margin: 0;
+      padding: 14px 16px;
+      overflow-x: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 13px;
+      color: #dbeafe;
+      line-height: 1.55;
+    }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.92em; color: #c4b5fd; }
+    .callout {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      padding: 18px 20px;
+      border-radius: var(--radius);
+      border: 1px solid rgba(52, 211, 153, 0.35);
+      background: linear-gradient(135deg, rgba(16, 185, 129, 0.1), rgba(37, 99, 235, 0.08));
+    }
+    .footer {
+      margin-top: 44px;
+      padding-top: 18px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 10px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+  </style>
+</head>
+<body>
+  <main class="container">
+    <header class="hero">
+      <div class="badges">
+        <span class="badge b-ver">Release v0.4.1</span>
+        <span class="badge b-mit">MIT License</span>
+        <span class="badge b-py">Python 3.11 | 3.12</span>
+        <span class="badge">MCP App · Offline CSP</span>
+      </div>
+      <h1>gemini-web-mcp-bridge</h1>
+      <p class="subtitle">
+        MCP Server + offline strict-CSP UI Panel and built-in <strong>0-token OpenAI-compatible bridge</strong> (<code>127.0.0.1:8781/v1</code>) connecting Google Gemini Web with Google Antigravity (IDE, App &amp; CLI).
+      </p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="https://github.com/tanvse161507/gemini-web-mcp-bridge" target="_blank" rel="noopener">GitHub Repository</a>
+        <a class="btn" href="https://github.com/tanvse161507/gemini-web-mcp-bridge/releases/tag/v0.4.1" target="_blank" rel="noopener">Latest Release (v0.4.1)</a>
+        <a class="btn" href="https://github.com/tanvse161507/gemini-web-mcp-bridge/issues" target="_blank" rel="noopener">Issues</a>
+        <a class="btn btn-hf" href="https://huggingface.co/spaces/tanvse161507/tuan-anh-nv" target="_blank" rel="noopener">Author Portfolio</a>
+      </div>
+    </header>
+
+    <section>
+      <h2>Key Capabilities</h2>
+      <div class="grid-3">
+        <article class="card">
+          <h3>Strict Per-Session Read-Only Isolation</h3>
+          <p>Reads only the pinned Antigravity conversation's <code>transcript.jsonl</code>, artifacts, step outputs, workspace files, and git status/diff — with secret redaction and symlink sandbox guards.</p>
+        </article>
+        <article class="card">
+          <h3>Unbounded Live Thinking &amp; Streaming</h3>
+          <p>Streams <code>Thinking Xs</code>, read-only tool badges, and Markdown prose via async start/poll/cancel MCP jobs (<code>0.9s</code> polling, idempotency keys, circuit-breaker fallback).</p>
+        </article>
+        <article class="card">
+          <h3>0-Token OpenAI-Compatible Bridge</h3>
+          <p>Auto-serves <code>http://127.0.0.1:8781/v1</code> (<code>/health</code>, <code>/v1/models</code>, <code>/v1/chat/completions</code>) with streaming thinking deltas &amp; tool calls for direct model-picker integration.</p>
+        </article>
+        <article class="card">
+          <h3>Confirm-First 1-Click Session Handover</h3>
+          <p>Tracks live context usage and provides 1-click handover to a fresh 0%-bloat conversation via <code>target: "new"</code> with a redacted summary and clipboard fallback.</p>
+        </article>
+        <article class="card">
+          <h3>3-Tier Pill Permission &amp; Slash Matrix</h3>
+          <p>Splits Brain (reasoning) and Hands (execution) across <code>low</code>, <code>medium</code>, and <code>high</code> tiers with per-command rules across all 10 slash commands (<code>/kg4</code>, <code>/plan</code>, <code>/boost</code>, etc.).</p>
+        </article>
+        <article class="card">
+          <h3>Zero-Secret Doctor &amp; Panel Handshake</h3>
+          <p>Run <code>scripts/doctor.py</code> to verify Python, dependencies, strict-CSP UI bundle, and cookie readiness without printing any secret, plus v0.4.1 Panel-Server version handshake.</p>
+        </article>
+      </div>
+    </section>
+
+    <section>
+      <h2>System Architecture</h2>
+      <div class="diagram-box">
+        <svg viewBox="0 0 980 210" width="100%" role="img" aria-label="Architecture diagram: Antigravity Host connected to MCP Server, Offline UI Panel, 0-Token Bridge, and Google Gemini Web">
+          <defs>
+            <linearGradient id="g1" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#1e3a8a" stop-opacity="0.7"/>
+              <stop offset="100%" stop-color="#312e81" stop-opacity="0.7"/>
+            </linearGradient>
+            <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#60a5fa"/>
+            </marker>
+          </defs>
+          <rect x="20" y="60" width="210" height="90" rx="14" fill="url(#g1)" stroke="#60a5fa" stroke-width="1.5"/>
+          <text x="125" y="98" text-anchor="middle" fill="#f8fafc" font-size="14" font-weight="700">Antigravity Host</text>
+          <text x="125" y="120" text-anchor="middle" fill="#cbd5e1" font-size="11.5">IDE · Desktop App · CLI</text>
+
+          <rect x="305" y="20" width="320" height="72" rx="14" fill="#17233d" stroke="#818cf8" stroke-width="1.5"/>
+          <text x="465" y="50" text-anchor="middle" fill="#f8fafc" font-size="13.5" font-weight="700">MCP Server &amp; Client</text>
+          <text x="465" y="70" text-anchor="middle" fill="#94a3b8" font-size="11">mcp_server.py · client.py · delegation_policy.py</text>
+
+          <rect x="305" y="118" width="152" height="70" rx="14" fill="#142038" stroke="#34d399" stroke-width="1.4"/>
+          <text x="381" y="148" text-anchor="middle" fill="#f8fafc" font-size="12.5" font-weight="700">Offline UI Panel</text>
+          <text x="381" y="168" text-anchor="middle" fill="#6ee7b7" font-size="10.5">connect-src 'none'</text>
+
+          <rect x="473" y="118" width="152" height="70" rx="14" fill="#142038" stroke="#f59e0b" stroke-width="1.4"/>
+          <text x="549" y="148" text-anchor="middle" fill="#f8fafc" font-size="12.5" font-weight="700">OpenAI Bridge</text>
+          <text x="549" y="168" text-anchor="middle" fill="#fcd34d" font-size="10.5">127.0.0.1:8781/v1</text>
+
+          <rect x="720" y="60" width="235" height="90" rx="14" fill="url(#g1)" stroke="#a78bfa" stroke-width="1.5"/>
+          <text x="837" y="98" text-anchor="middle" fill="#f8fafc" font-size="14" font-weight="700">Google Gemini Web</text>
+          <text x="837" y="120" text-anchor="middle" fill="#ddd6fe" font-size="11.5">gemini.google.com/app</text>
+
+          <line x1="230" y1="88" x2="303" y2="58" stroke="#60a5fa" stroke-width="1.8" marker-start="url(#arr)" marker-end="url(#arr)"/>
+          <line x1="230" y1="126" x2="303" y2="152" stroke="#34d399" stroke-width="1.8" marker-start="url(#arr)" marker-end="url(#arr)"/>
+          <line x1="625" y1="58" x2="718" y2="95" stroke="#a78bfa" stroke-width="1.8" marker-start="url(#arr)" marker-end="url(#arr)"/>
+          <line x1="625" y1="152" x2="718" y2="122" stroke="#f59e0b" stroke-width="1.8" marker-start="url(#arr)" marker-end="url(#arr)"/>
+          <line x1="381" y1="118" x2="405" y2="92" stroke="#34d399" stroke-width="1.4" stroke-dasharray="4 3"/>
+          <line x1="549" y1="118" x2="525" y2="92" stroke="#f59e0b" stroke-width="1.4" stroke-dasharray="4 3"/>
+        </svg>
+      </div>
+    </section>
+
+    <section>
+      <h2>Quickstart</h2>
+      <div class="tabs" role="tablist">
+        <button class="tab-btn active" type="button" data-tab="win">Windows (PowerShell)</button>
+        <button class="tab-btn" type="button" data-tab="unix">macOS / Linux</button>
+        <button class="tab-btn" type="button" data-tab="json">mcpServers JSON</button>
+      </div>
+
+      <div class="tab-panel active" id="tab-win">
+        <div class="code-wrap">
+          <div class="code-head"><span>PowerShell — Python 3.12 recommended</span><button class="copy-btn" type="button" data-copy="code-win">Copy</button></div>
+          <pre id="code-win">git clone https://github.com/tanvse161507/gemini-web-mcp-bridge.git
+cd gemini-web-mcp-bridge
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -U pip
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe scripts\doctor.py</pre>
+        </div>
+      </div>
+
+      <div class="tab-panel" id="tab-unix">
+        <div class="code-wrap">
+          <div class="code-head"><span>Bash / Zsh — Python 3.12 recommended</span><button class="copy-btn" type="button" data-copy="code-unix">Copy</button></div>
+          <pre id="code-unix">git clone https://github.com/tanvse161507/gemini-web-mcp-bridge.git
+cd gemini-web-mcp-bridge
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -U pip
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python scripts/doctor.py</pre>
+        </div>
+      </div>
+
+      <div class="tab-panel" id="tab-json">
+        <div class="code-wrap">
+          <div class="code-head"><span>mcp_config.json snippet</span><button class="copy-btn" type="button" data-copy="code-json">Copy</button></div>
+          <pre id="code-json">{
+  "mcpServers": {
+    "gemini-web": {
+      "command": "&lt;PATH_TO_REPO&gt;/.venv/Scripts/python.exe",
+      "args": ["&lt;PATH_TO_REPO&gt;/run_mcp.py"]
+    }
+  }
+}</pre>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <div class="callout">
+        <div>
+          <strong style="font-size:15px">Companion Ecosystem: antigravity-add-model</strong>
+          <div style="font-size:13.5px;color:var(--muted)">Pair this 0-token OpenAI bridge directly with Antigravity Desktop's native model picker &amp; bilingual EN/VI settings UI.</div>
+        </div>
+        <a class="btn btn-hf" href="https://huggingface.co/spaces/tanvse161507/antigravity-add-model" target="_blank" rel="noopener">Explore antigravity-add-model →</a>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <div>MIT License · Built by <a href="https://huggingface.co/tanvse161507" target="_blank" rel="noopener">Tuan Anh NV</a></div>
+      <div>Auto-synced from <a href="https://github.com/tanvse161507/gemini-web-mcp-bridge" target="_blank" rel="noopener">tanvse161507/gemini-web-mcp-bridge</a></div>
+    </footer>
+  </main>
+
+  <script>
+    document.querySelectorAll('.tab-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const key = btn.getAttribute('data-tab');
+        document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b === btn));
+        document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + key));
+      });
+    });
+    document.querySelectorAll('.copy-btn').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const el = document.getElementById(btn.getAttribute('data-copy'));
+        if (!el) return;
+        try {
+          await navigator.clipboard.writeText(el.innerText);
+          const prev = btn.textContent;
+          btn.textContent = 'Copied!';
+          setTimeout(() => btn.textContent = prev, 1400);
+        } catch (_) {
+          btn.textContent = 'Select manually';
+          setTimeout(() => btn.textContent = 'Copy', 1400);
+        }
+      });
+    });
+  </script>
+</body>
+</html>
