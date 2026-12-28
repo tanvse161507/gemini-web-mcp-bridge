@@ -6,6 +6,8 @@ Cung cấp các endpoint chuẩn:
   - GET  /health
 """
 
+import hmac
+import os
 import time
 import uuid
 import json
@@ -16,26 +18,50 @@ from fastapi.responses import StreamingResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
+from gemini2anti import __version__ as BRIDGE_VERSION
 from gemini2anti.client import bridge
 from gemini2anti.config import get_gemini_credentials, get_default_model
+from gemini2anti.openai_server import is_allowed_origin, is_loopback_host
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("GeminiProxyServer")
 
 app = FastAPI(
-    title="Gemini Web OpenAI-Compatible Proxy Server",
-    description="Cầu nối chuyển đổi các request chuẩn OpenAI API thành cuộc gọi đến Google Gemini Web",
-    version="1.0.0"
+    title="Gemini Web OpenAI-Compatible Proxy Server (Legacy)",
+    description="Cầu nối legacy FastAPI (khuyến nghị dùng gemini2anti.openai_server qua `gemini2anti serve`)",
+    version=BRIDGE_VERSION,
 )
 
-# Cho phép CORS từ mọi origin để các web client, UI, extension truy cập dễ dàng
+# Chỉ cho phép CORS từ loopback hosts và không bật credentials
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$",
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
+
+
+@app.middleware("http")
+async def enforce_loopback_and_token(request: Request, call_next):
+    host = request.headers.get("host", "")
+    origin = request.headers.get("origin", "")
+    if not is_loopback_host(host) or not is_allowed_origin(origin):
+        return JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content={"error": "Forbidden: loopback host/origin required"},
+        )
+    if request.url.path.startswith("/v1/"):
+        expected_token = os.getenv("GEMINI_WEB_OPENAI_TOKEN", "").strip()
+        if expected_token:
+            auth_header = request.headers.get("authorization", "")
+            expected_header = f"Bearer {expected_token}"
+            if not hmac.compare_digest(auth_header, expected_header):
+                return JSONResponse(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    content={"error": "Unauthorized: invalid or missing bearer token"},
+                )
+    return await call_next(request)
 
 
 class ChatMessage(BaseModel):

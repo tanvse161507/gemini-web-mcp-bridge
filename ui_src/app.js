@@ -6,6 +6,7 @@ import {
 import { Marked } from "marked";
 
 const ICON_SPARK = `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2l2.2 6.8L21 11l-6.8 2.2L12 20l-2.2-6.8L3 11l6.8-2.2L12 2z"/></svg>`;
+const UI_BUNDLE_VERSION = "0.4.1";
 const ICON_LOCK = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>`;
 const ICON_ALERT = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>`;
 const ICON_FOLDER = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>`;
@@ -316,9 +317,10 @@ const state = {
   mirrorMode: true,
   lastMirrorKey: "",
   syncingHost: false,
+  bridgeVersion: "",
 };
 
-const app = new App({ name: "Gemini Web", version: "2.0.0" }, {});
+const app = new App({ name: "Gemini Web", version: UI_BUNDLE_VERSION }, {});
 const _codeBlockStore = [];
 
 function el(id) {
@@ -548,6 +550,9 @@ function recordViewedMeta(payload) {
 
 function applyPayload(payload, { fromPinnedFetch = false, accountOnly = false } = {}) {
   if (!payload || typeof payload !== "object") return;
+  if (typeof payload.bridge_version === "string" && payload.bridge_version.trim()) {
+    state.bridgeVersion = payload.bridge_version.trim();
+  }
   if (payload.status) state.status = payload.status;
   if (typeof payload.auth_source === "string") state.authSource = payload.auth_source;
   if (typeof payload.error === "string") state.error = payload.error;
@@ -1923,6 +1928,9 @@ async function selectTabConversation(cid, pinSource = "manual", silent = false) 
     if (reqSeq !== state.selectReqSeq) return;
     const payload = parseStructured(res);
     if (payload) {
+      if (typeof payload.bridge_version === "string" && payload.bridge_version.trim()) {
+        state.bridgeVersion = payload.bridge_version.trim();
+      }
       recordViewedMeta(payload);
       state.hasTranscriptFeature = true;
       state.recentConversations = payload.recent_conversations || [];
@@ -2017,6 +2025,9 @@ async function syncHost() {
     );
     const payload = parseStructured(res);
     if (!payload?.ok) return;
+    if (typeof payload.bridge_version === "string" && payload.bridge_version.trim()) {
+      state.bridgeVersion = payload.bridge_version.trim();
+    }
     const viewedCid =
       typeof payload.viewed_conversation_id === "string"
         ? payload.viewed_conversation_id.trim()
@@ -4293,6 +4304,17 @@ function renderTopBar() {
 }
 
 function renderBanners() {
+  const verBox = el("versionBanner");
+  if (verBox) {
+    if (state.bridgeVersion && state.bridgeVersion !== UI_BUNDLE_VERSION) {
+      verBox.style.display = "flex";
+      verBox.innerHTML = `${ICON_ALERT}<span>Phiên bản Panel (v${escapeHtml(UI_BUNDLE_VERSION)}) lệch với MCP Server (v${escapeHtml(state.bridgeVersion)}) — mở ... → MCP Servers → Refresh gemini-web rồi mở lại tab để đồng bộ.</span>`;
+    } else {
+      verBox.style.display = "none";
+      verBox.innerHTML = "";
+    }
+  }
+
   const errBox = el("errorBanner");
   if (errBox) {
     if (state.error) {

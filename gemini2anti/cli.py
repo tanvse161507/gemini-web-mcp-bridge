@@ -10,6 +10,8 @@ import subprocess
 import argparse
 import json
 import shutil
+import tempfile
+import time
 from pathlib import Path
 
 from gemini2anti.config import (
@@ -48,9 +50,9 @@ def cmd_check(args):
         print("     hoặc điền GEMINI_SECURE_1PSID vào file .env.")
         return 1
 
-    print(f"  - __Secure-1PSID : {psid[:15]}...{psid[-10:]} (Độ dài: {len(psid)})")
-    print(f"  - __Secure-1PSIDTS: {psidts[:15]}... ({'Có' if psidts else 'Không'})")
-    print(f"  - __Secure-1PSIDCC: {psidcc[:15]}... ({'Có' if psidcc else 'Không'})")
+    print(f"  - __Secure-1PSID : Có (đã ẩn, độ dài: {len(psid)})")
+    print(f"  - __Secure-1PSIDTS: {'Có (đã ẩn)' if psidts else 'Không'}")
+    print(f"  - __Secure-1PSIDCC: {'Có (đã ẩn)' if psidcc else 'Không'}")
 
     # 3. Kết nối thử nghiệm với máy chủ Google Gemini Web
     print("\n[3] Đang kết nối kiểm tra tài khoản với Google Gemini Web...")
@@ -136,10 +138,15 @@ def cmd_mcp(args):
 
 
 def cmd_serve(args):
-    """Khởi chạy OpenAI-compatible proxy server."""
-    from gemini2anti.proxy_server import start_proxy
-    print(f"🚀 Khởi chạy OpenAI-compatible Proxy Server tại http://{args.host}:{args.port}")
-    start_proxy(host=args.host, port=args.port)
+    """Khởi chạy OpenAI-compatible Server (mặc định: loopback 0-token bridge)."""
+    if getattr(args, "legacy_proxy", False):
+        from gemini2anti.proxy_server import start_proxy
+        print(f"⚠️ Khởi chạy Legacy FastAPI Proxy (deprecated) tại http://{args.host}:{args.port}")
+        start_proxy(host=args.host, port=args.port)
+        return 0
+    from gemini2anti.openai_server import _serve_forever
+    print(f"🚀 Khởi chạy OpenAI-compatible 0-Token Bridge tại http://{args.host}:{args.port}/v1")
+    asyncio.run(_serve_forever(args.host, args.port))
     return 0
 
 
@@ -163,24 +170,55 @@ if __name__ == "__main__":
     print(f"📦 Đang đăng ký MCP Server '{server_name}' vào Antigravity CLI (agy)...")
     print(f"   Script: {server_script}")
 
-    # Đăng ký vào mcp_config.json cho IDE và Desktop App
-    mcp_config_path = user_home / ".gemini" / "config" / "mcp_config.json"
+    # Đăng ký vào mcp_config.json chuẩn (~/.gemini/antigravity/mcp_config.json)
+    cfg_override = getattr(args, "config_path", None) or os.getenv("ANTIGRAVITY_MCP_CONFIG")
+    mcp_config_path = Path(cfg_override) if cfg_override else (user_home / ".gemini" / "antigravity" / "mcp_config.json")
     mcp_config_path.parent.mkdir(parents=True, exist_ok=True)
     cfg = {"mcpServers": {}}
     if mcp_config_path.exists():
-        try:
-            cfg = json.loads(mcp_config_path.read_text(encoding="utf-8"))
-            if "mcpServers" not in cfg:
+        raw_cfg = mcp_config_path.read_text(encoding="utf-8").strip()
+        if raw_cfg:
+            try:
+                parsed = json.loads(raw_cfg)
+                if not isinstance(parsed, dict):
+                    raise ValueError("Root JSON phải là object")
+                cfg = parsed
+            except Exception as exc:
+                print(f"  ❌ File cấu hình hiện có bị lỗi JSON ({mcp_config_path}): {exc}. Đã hủy để tránh mất dữ liệu.")
+                return 1
+            if not isinstance(cfg.get("mcpServers"), dict):
                 cfg["mcpServers"] = {}
-        except Exception:
-            cfg = {"mcpServers": {}}
+            backup_path = mcp_config_path.with_name(f"{mcp_config_path.name}.bak.{int(time.time())}")
+            shutil.copy2(mcp_config_path, backup_path)
+            print(f"  🗂️ Đã sao lưu cấu hình cũ tại: {backup_path}")
 
     cfg["mcpServers"][server_name] = {
         "command": sys.executable,
         "args": [str(server_script)],
         "env": {"PYTHONIOENCODING": "utf-8"}
     }
-    mcp_config_path.write_text(json.dumps(cfg, indent=4, ensure_ascii=False), encoding="utf-8")
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(mcp_config_path.parent),
+            prefix=f".{mcp_config_path.stem}_",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+            json.dump(cfg, tf, indent=4, ensure_ascii=False)
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.replace(tmp_path, mcp_config_path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
     print(f"  ✅ Đã lưu cấu hình vào: {mcp_config_path}")
 
     # Đăng ký qua agy CLI nếu có
@@ -213,9 +251,13 @@ def cmd_export_env(args):
 GEMINI_SECURE_1PSID={psid}
 GEMINI_SECURE_1PSIDTS={psidts or ''}
 GEMINI_SECURE_1PSIDCC={psidcc or ''}
-GEMINI_DEFAULT_MODEL=gemini-pro
+GEMINI_DEFAULT_MODEL=gemini-4
 """
     target_env.write_text(env_content, encoding="utf-8")
+    try:
+        os.chmod(target_env, 0o600)
+    except OSError:
+        pass
     print(f"✅ Đã xuất thông tin Cookie thành công vào: {target_env.resolve()}")
     return 0
 
@@ -240,13 +282,15 @@ def main():
     subparsers.add_parser("mcp", help="Chạy MCP Server (stdio) cho Antigravity")
 
     # Subcommand: serve
-    p_serve = subparsers.add_parser("serve", help="Khởi chạy OpenAI-compatible API Proxy Server")
+    p_serve = subparsers.add_parser("serve", help="Khởi chạy OpenAI-compatible 0-Token Bridge Server")
     p_serve.add_argument("--host", default="127.0.0.1", help="Địa chỉ IP lắng nghe (mặc định: 127.0.0.1)")
-    p_serve.add_argument("--port", "-p", type=int, default=8000, help="Cổng lắng nghe (mặc định: 8000)")
+    p_serve.add_argument("--port", "-p", type=int, default=8781, help="Cổng lắng nghe (mặc định: 8781)")
+    p_serve.add_argument("--legacy-proxy", action="store_true", default=False, help="Dùng Legacy FastAPI proxy cũ (deprecated)")
 
     # Subcommand: install-mcp
     p_inst = subparsers.add_parser("install-mcp", help="Tự động đăng ký MCP server vào Antigravity CLI (agy)")
     p_inst.add_argument("--name", default="gemini-web", help="Tên MCP Server (mặc định: gemini-web)")
+    p_inst.add_argument("--config-path", default="", help="Ghi đè đường dẫn file mcp_config.json đích")
 
     # Subcommand: export-env
     subparsers.add_parser("export-env", help="Trích xuất cookies từ trình duyệt và lưu ra file .env")

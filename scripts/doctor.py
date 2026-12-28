@@ -39,9 +39,6 @@ REQUIRED_MODULES = [
     ("mcp", "mcp>=1.0.0"),
     ("dotenv", "python-dotenv>=1.0.0"),
     ("pydantic", "pydantic>=2.0.0"),
-    ("fastapi", "fastapi>=0.110.0"),
-    ("uvicorn", "uvicorn>=0.28.0"),
-    ("httpx", "httpx>=0.27.0"),
 ]
 
 

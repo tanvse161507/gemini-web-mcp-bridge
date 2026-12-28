@@ -17,6 +17,7 @@ ALLOWED_GOOGLE_AUTH_DOMAINS = frozenset({
     ".accounts.google.com",
 })
 PRIMARY_PSID_DOMAINS = frozenset({".google.com", "google.com"})
+SUPPORTED_BROWSERS = ("edge", "firefox", "chrome", "brave", "opera", "vivaldi")
 
 # Tải cấu hình từ .env tại thư mục gốc dự án trước, sau đó mới tới thư mục làm việc
 _REPO_ENV = Path(__file__).resolve().parent.parent / ".env"
@@ -130,7 +131,10 @@ def get_browser_cookie_list() -> Tuple[list, str]:
     preferred_browser = os.getenv("GEMINI_PREFERRED_BROWSER", "edge").lower()
 
     if auto_enabled and HAS_ROOKIEPY:
-        browsers_to_try = [preferred_browser] + [b for b in ["edge", "firefox", "chrome", "brave"] if b != preferred_browser]
+        browsers_to_try = (
+            ([preferred_browser] if preferred_browser in SUPPORTED_BROWSERS else [])
+            + [b for b in SUPPORTED_BROWSERS if b != preferred_browser]
+        )
         for b in browsers_to_try:
             raw_cookies = extract_full_cookies_from_browser(b)
             filtered = filter_google_auth_cookies(raw_cookies)
@@ -171,13 +175,13 @@ def extract_cookies_from_browser(browser_name: str = "edge") -> Dict[str, str]:
 
 def get_gemini_credentials() -> Tuple[Optional[str], Optional[str], Optional[str], str]:
     """
-    Lấy thông tin đăng nhập Gemini Web theo thứ tự ưu tiên:
-    1. Biến môi trường (.env hoặc OS environment):
-       - GEMINI_SECURE_1PSID
-       - GEMINI_SECURE_1PSIDTS
-       - GEMINI_SECURE_1PSIDCC
-    2. Tự động trích xuất từ trình duyệt (Edge, Chrome, Firefox, Brave...)
-    
+    Lấy thông tin đăng nhập Gemini Web theo thứ tự ưu tiên an toàn:
+    1. Tự động trích xuất cookie tươi từ trình duyệt (edge, firefox, chrome, brave, opera, vivaldi)
+       khi `GEMINI_AUTO_BROWSER_COOKIES=true` (mặc định).
+    2. Dự phòng: Biến môi trường (.env hoặc OS environment:
+       `GEMINI_SECURE_1PSID`, `GEMINI_SECURE_1PSIDTS`, `GEMINI_SECURE_1PSIDCC`)
+       khi không tìm thấy cookie trình duyệt hoặc đặt `GEMINI_AUTO_BROWSER_COOKIES=false`.
+
     Trả về tuple: (psid, psidts, psidcc, source_description)
     """
     # 1. Tự động quét trình duyệt nếu bật GEMINI_AUTO_BROWSER_COOKIES (mặc định là True)
@@ -185,7 +189,10 @@ def get_gemini_credentials() -> Tuple[Optional[str], Optional[str], Optional[str
     preferred_browser = os.getenv("GEMINI_PREFERRED_BROWSER", "edge").lower()
 
     if auto_enabled and HAS_ROOKIEPY:
-        browsers_to_try = [preferred_browser] + [b for b in ["edge", "firefox", "chrome", "brave"] if b != preferred_browser]
+        browsers_to_try = (
+            ([preferred_browser] if preferred_browser in SUPPORTED_BROWSERS else [])
+            + [b for b in SUPPORTED_BROWSERS if b != preferred_browser]
+        )
         for b in browsers_to_try:
             cookies = extract_cookies_from_browser(b)
             psid = cookies.get("__Secure-1PSID")

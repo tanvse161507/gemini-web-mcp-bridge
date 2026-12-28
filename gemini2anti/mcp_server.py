@@ -26,6 +26,7 @@ try:
 except (ImportError, ModuleNotFoundError):
     from mcp.server.mcpserver import MCPServer as FastMCP, Context
 
+from gemini2anti import __version__ as BRIDGE_VERSION
 from gemini2anti.client import (
     bridge,
     is_transient_network_error,
@@ -574,6 +575,7 @@ def _safe_status_payload_from_ctx_state(
     v_source = str(v_info.get("source") or "")
     v_ann_ns = int(v_info.get("ann_view_ns") or 0)
     payload: Dict[str, Any] = {
+        "bridge_version": BRIDGE_VERSION,
         "status": status.get("status", "connected"),
         "auth_source": status.get("auth_source", ""),
         "abuse_status": status.get("abuse_status", "clean"),
@@ -701,6 +703,7 @@ async def _build_panel_payload(
             panel_turn_count=panel_turn_count,
         )
         payload = {
+            "bridge_version": BRIDGE_VERSION,
             "status": "error",
             "auth_source": "",
             "error": str(e),
@@ -846,6 +849,7 @@ async def app_select_conversation(
         panel_turn_count=panel_turn_count,
     )
     payload: Dict[str, Any] = {
+        "bridge_version": BRIDGE_VERSION,
         "ok": not has_err,
         "pin_status": ctx_state["pin_status"],
         "pin_source": ctx_state["pin_source"],
@@ -915,6 +919,7 @@ async def app_sync_host(conversation_id: str = "") -> mcp_types.CallToolResult:
     return mcp_types.CallToolResult(
         content=[mcp_types.TextContent(type="text", text="Host synced")],
         structured_content={
+            "bridge_version": BRIDGE_VERSION,
             "ok": True,
             "host_mode": host_mode,
             "context_health": context_health,
@@ -1049,6 +1054,7 @@ async def app_preflight_check(
     return mcp_types.CallToolResult(
         content=[mcp_types.TextContent(type="text", text=summary_txt)],
         structured_content={
+            "bridge_version": BRIDGE_VERSION,
             "ok": True,
             "advisory": advisory,
             "client_health": client_health,

@@ -220,15 +220,41 @@ def _summarize_tool_calls(tool_calls: Any) -> Tuple[List[Dict[str, Any]], List[s
         name = str(tc.get("name") or "tool").strip()
         args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
         arg_preview_parts: List[str] = []
-        for k in _PATH_ARG_KEYS:
-            if k in args:
-                p_str = _decode_arg_str(args.get(k))
-                if p_str:
-                    if not _is_inside_gemini_dir(p_str):
-                        extracted_paths.append(p_str)
-                    leaf = p_str.replace("\\", "/").rstrip("/").split("/")[-1] or p_str
-                    arg_preview_parts.append(leaf)
-                    break
+        if name == "call_mcp_tool":
+            srv = _decode_arg_str(args.get("ServerName"))
+            tname = _decode_arg_str(args.get("ToolName"))
+            label = f"{srv}.{tname}" if (srv and tname) else (tname or srv)
+            if label:
+                arg_preview_parts.append(_single_line(redact_secrets(label), 48))
+            sub_args = args.get("Arguments")
+            if isinstance(sub_args, dict):
+                arg_preview_parts.append(f"{len(sub_args)} args")
+                for k in _PATH_ARG_KEYS:
+                    if k in sub_args:
+                        p_str = _decode_arg_str(sub_args.get(k))
+                        if p_str and not _is_inside_gemini_dir(p_str):
+                            extracted_paths.append(p_str)
+        elif name == "invoke_subagent":
+            t_type = _decode_arg_str(args.get("TypeName"))
+            role = _decode_arg_str(args.get("Role"))
+            if t_type:
+                arg_preview_parts.append(_single_line(redact_secrets(t_type), 24))
+            if role:
+                arg_preview_parts.append(_single_line(redact_secrets(role), 36))
+        elif name == "send_message":
+            recip = _decode_arg_str(args.get("Recipient"))
+            if recip:
+                arg_preview_parts.append(recip[:12])
+        if not arg_preview_parts:
+            for k in _PATH_ARG_KEYS:
+                if k in args:
+                    p_str = _decode_arg_str(args.get(k))
+                    if p_str:
+                        if not _is_inside_gemini_dir(p_str):
+                            extracted_paths.append(p_str)
+                        leaf = p_str.replace("\\", "/").rstrip("/").split("/")[-1] or p_str
+                        arg_preview_parts.append(leaf)
+                        break
         if not arg_preview_parts:
             for k in ("CommandLine", "query", "Query", "Pattern", "toolSummary"):
                 if k in args:
