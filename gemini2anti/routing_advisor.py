@@ -685,10 +685,14 @@ def evaluate_routing_risk(
         f"ngữ cảnh AGY {round(ctx_usage_pct, 1):g}% (>=45%, Neon dễ nghẽn stream)"
     )
     if norm_thinking == "high":
-        if norm_model == "gemini-neon":
-            high_thinking_risk_factors.append("model Neon dễ nghẽn")
         if neon_high_context:
             high_thinking_risk_factors.append(neon_ctx_label)
+        if norm_model == "gemini-neon" and is_model_degraded:
+            high_thinking_risk_factors.append("model Neon đang nghẽn upstream")
+        if norm_model == "gemini-neon" and not is_heavy_payload and payload_stats["prompt_chars"] >= 2_000:
+            high_thinking_risk_factors.append(
+                f"prompt dài ({payload_stats['prompt_chars']:,} ký tự trên Neon)"
+            )
         if is_heavy_payload:
             high_thinking_risk_factors.append("payload nặng")
         if is_panel_thread_long:

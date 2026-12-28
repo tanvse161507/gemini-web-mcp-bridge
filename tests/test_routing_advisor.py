@@ -355,15 +355,27 @@ class TestRoutingAdvisor(unittest.TestCase):
         self.assertIn("Kết nối", res_conn["pill_risk_summary"])
 
     def test_long_running_stream_risk_branches(self) -> None:
-        # High thinking + Neon (alone -> medium)
-        res_neon_hi = evaluate_routing_risk(
+        # High thinking + Neon on a clean session (no pressure) MUST NOT false-positive
+        res_neon_clean = evaluate_routing_risk(
             action="direct_chat",
             selected_model="gemini-neon",
             thinking_level="high",
         )
-        lr = next(r for r in res_neon_hi["risks"] if r["code"] == "long_running_stream_risk")
+        self.assertFalse(res_neon_clean["should_confirm"])
+        self.assertEqual(res_neon_clean["overall_level"], "ok")
+        self.assertEqual(res_neon_clean["risks"], [])
+        self.assertEqual(res_neon_clean["pill_risk_summary"], "")
+
+        # High thinking + Neon + long prompt (>=2000 chars) -> medium
+        res_neon_long_prompt = evaluate_routing_risk(
+            action="direct_chat",
+            selected_model="gemini-neon",
+            thinking_level="high",
+            prompt_text="x" * 2500,
+        )
+        lr = next(r for r in res_neon_long_prompt["risks"] if r["code"] == "long_running_stream_risk")
         self.assertEqual(lr["severity"], "medium")
-        self.assertIn("switch_model_and_run", [o["id"] for o in res_neon_hi["options"]])
+        self.assertIn("switch_model_and_run", [o["id"] for o in res_neon_long_prompt["options"]])
 
         # High thinking + Neon + heavy_payload -> high
         res_neon_heavy = evaluate_routing_risk(

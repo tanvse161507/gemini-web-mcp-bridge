@@ -224,6 +224,7 @@ const state = {
     auto_compact_guard: true,
     compact_threshold_pct: 75,
     patch_first_mode: false,
+    warn_heavy_host_burn: true,
   },
   delegationMatrix: null,
   lastPillSignature: "",
@@ -1673,8 +1674,15 @@ function evaluateRoutingRiskLocal({
   const neonCtxPctStr = `${Math.round(ctxUsagePct * 10) / 10}`;
   const neonCtxLabel = `ngữ cảnh AGY ${neonCtxPctStr}% (>=45%, Neon dễ nghẽn stream)`;
   if (normThinking === "high") {
-    if (normModel === "gemini-neon") highThinkingRiskFactors.push("model Neon dễ nghẽn");
     if (neonHighContext) highThinkingRiskFactors.push(neonCtxLabel);
+    if (normModel === "gemini-neon" && isModelDegraded) {
+      highThinkingRiskFactors.push("model Neon đang nghẽn upstream");
+    }
+    if (normModel === "gemini-neon" && !isHeavyPayload && payloadStats.prompt_chars >= 2000) {
+      highThinkingRiskFactors.push(
+        `prompt dài (${payloadStats.prompt_chars.toLocaleString("en-US")} ký tự trên Neon)`
+      );
+    }
     if (isHeavyPayload) highThinkingRiskFactors.push("payload nặng");
     if (isPanelThreadLong) {
       highThinkingRiskFactors.push(
@@ -2172,6 +2180,7 @@ async function savePrefs(partial, updatePillIfActive = true) {
         auto_compact_guard: Boolean(next.auto_compact_guard),
         compact_threshold_pct: Number(next.compact_threshold_pct || 75),
         patch_first_mode: Boolean(next.patch_first_mode),
+        warn_heavy_host_burn: next.warn_heavy_host_burn !== false,
       },
       20000
     );
@@ -5965,6 +5974,10 @@ function renderSettingsPopover() {
       <span>Chế độ Patch-First: xuất Unified Diff áp trực tiếp</span>
       <span class="setting-state">${state.prefs.patch_first_mode ? "BẬT" : "TẮT"}</span>
     </button>
+    <button type="button" id="btnToggleHeavyHostWarn" class="setting-row ${state.prefs.warn_heavy_host_burn !== false ? "on" : ""}">
+      <span>Cảnh báo khi Host chạy model nặng (Neon/Opus)</span>
+      <span class="setting-state">${state.prefs.warn_heavy_host_burn !== false ? "BẬT" : "TẮT"}</span>
+    </button>
     ${(() => {
       const st = state.sessionTelemetry;
       if (!st || typeof st !== "object") return "";
@@ -6015,6 +6028,20 @@ function renderSettingsPopover() {
         nextOn
           ? "Đã bật Patch-First (xuất Unified Diff áp trực tiếp)"
           : "Đã tắt chế độ Patch-First"
+      );
+      renderSettingsPopover();
+    };
+  }
+  const btnHeavyHostWarn = el("btnToggleHeavyHostWarn");
+  if (btnHeavyHostWarn) {
+    btnHeavyHostWarn.onclick = async () => {
+      const nextOn = state.prefs.warn_heavy_host_burn === false;
+      await savePrefs({ warn_heavy_host_burn: nextOn }, false);
+      renderHostModeBar();
+      showToast(
+        nextOn
+          ? "Đã bật cảnh báo khi Host chạy model nặng"
+          : "Đã tắt cảnh báo Host nặng"
       );
       renderSettingsPopover();
     };
@@ -6457,7 +6484,19 @@ function renderHostModeBar() {
       `<span class="risk-pill warn" title="Cookie phiên sắp cần làm mới">Cookie sắp xoay</span>`
     );
   }
-  if (isPinned && hm && isHeavyHostModeLocal(hm) && state.prefs.attach_pill) {
+  const heavySteps = Number(state.sessionTelemetry?.transcript_metrics?.heavy_steps || 0);
+  const hasHeavyHostPressure =
+    heavySteps >= 5 ||
+    Boolean(state.sessionTelemetry?.diagnostics?.web_delegation_gap) ||
+    Boolean(ch && Number(ch.usage_pct || 0) >= 35);
+  if (
+    isPinned &&
+    hm &&
+    isHeavyHostModeLocal(hm) &&
+    state.prefs.attach_pill &&
+    state.prefs.warn_heavy_host_burn !== false &&
+    hasHeavyHostPressure
+  ) {
     riskBadges.push(
       `<span class="risk-pill warn" title="Host Antigravity đang chạy model nặng (${escapeHtml(hm.raw_model || hm.label)}) — đổi model ở góc dưới trái Antigravity xuống Helium/Flash để giảm 60-85% quota">Host nặng · Hạ model AGY</span>`
     );

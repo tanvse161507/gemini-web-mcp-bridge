@@ -1951,6 +1951,7 @@ async def app_save_prefs(
     auto_compact_guard: Optional[bool] = None,
     compact_threshold_pct: Optional[int] = None,
     patch_first_mode: Optional[bool] = None,
+    warn_heavy_host_burn: Optional[bool] = None,
 ) -> mcp_types.CallToolResult:
     """App-only: lưu từng phần tùy chọn model, thinking effort, pill/phân quyền slash, patch-first và auto-compact guard (không ghi đè field bỏ trống)."""
     updates: Dict[str, Any] = {}
@@ -1994,6 +1995,8 @@ async def app_save_prefs(
         updates["auto_compact_guard"] = bool(auto_compact_guard)
     if patch_first_mode is not None:
         updates["patch_first_mode"] = bool(patch_first_mode)
+    if warn_heavy_host_burn is not None:
+        updates["warn_heavy_host_burn"] = bool(warn_heavy_host_burn)
     if compact_threshold_pct is not None:
         updates["compact_threshold_pct"] = int(compact_threshold_pct)
     prefs = save_panel_prefs(updates)

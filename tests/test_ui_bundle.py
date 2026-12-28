@@ -200,6 +200,8 @@ class TestUiBundle(unittest.TestCase):
             "web_delegation_gap",
             "data-convert-patch",
             "btnTogglePatchFirstPref",
+            "warn_heavy_host_burn",
+            "btnToggleHeavyHostWarn",
             # P0-P3 Neon stream checkpoint/resume hooks
             "data-resume-cp",
             "resume_checkpoint_id",

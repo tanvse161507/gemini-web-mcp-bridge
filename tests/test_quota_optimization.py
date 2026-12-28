@@ -610,6 +610,100 @@ class TestQuotaOptimization(unittest.IsolatedAsyncioTestCase):
         self.assertIn("context_above_45pct", guard["preflight_flags"])
         self.assertIn("neon_upstream_degraded", guard["preflight_flags"])
 
+    def test_neon_high_clean_session_no_false_positive_and_parity(self) -> None:
+        clean_case = {
+            "action": "direct_chat",
+            "selected_model": "gemini-neon",
+            "thinking_level": "high",
+            "prompt_text": "Xin chào, kiểm tra ngắn.",
+            "context_health": {
+                "usage_pct": 5.0,
+                "estimated_tokens": 20000,
+                "ceiling_tokens": 400000,
+                "active_steps": 2,
+                "checkpoint_count": 0,
+                "threshold_pct": 75,
+                "near_limit": False,
+                "level": "ok",
+            },
+            "sync_transcript": True,
+        }
+        py_clean = routing_advisor.evaluate_routing_risk(**clean_case)
+        js_clean = _run_js_advisor(clean_case)
+        self.assertFalse(py_clean["should_confirm"])
+        self.assertEqual(py_clean["overall_level"], "ok")
+        self.assertEqual(py_clean["risks"], [])
+        self.assertEqual(py_clean["pill_risk_summary"], "")
+        self.assertEqual(py_clean["should_confirm"], js_clean["should_confirm"])
+        self.assertEqual(py_clean["overall_level"], js_clean["overall_level"])
+        self.assertEqual(py_clean["risks"], js_clean["risks"])
+        self.assertEqual(py_clean["pill_risk_summary"], js_clean["pill_risk_summary"])
+        self.assertEqual(py_clean["snooze_key"], js_clean["snooze_key"])
+
+        long_case = {
+            **clean_case,
+            "prompt_text": "x" * 2500,
+        }
+        py_long = routing_advisor.evaluate_routing_risk(**long_case)
+        js_long = _run_js_advisor(long_case)
+        self.assertTrue(py_long["should_confirm"])
+        self.assertEqual(py_long["overall_level"], "warn")
+        self.assertEqual(py_long["recommended_option_id"], "switch_model_and_run")
+        lr = next(r for r in py_long["risks"] if r["code"] == "long_running_stream_risk")
+        self.assertEqual(lr["severity"], "medium")
+        self.assertEqual(py_long["should_confirm"], js_long["should_confirm"])
+        self.assertEqual(py_long["overall_level"], js_long["overall_level"])
+        self.assertEqual(py_long["recommended_option_id"], js_long["recommended_option_id"])
+        self.assertEqual(py_long["pill_risk_summary"], js_long["pill_risk_summary"])
+        self.assertEqual(py_long["snooze_key"], js_long["snooze_key"])
+        self.assertEqual(
+            [r["code"] for r in py_long["risks"]],
+            [r["code"] for r in js_long["risks"]],
+        )
+        self.assertEqual(
+            [r["reason"] for r in py_long["risks"]],
+            [r["reason"] for r in js_long["risks"]],
+        )
+
+    async def test_warn_heavy_host_burn_pref_persistence_and_suppression(self) -> None:
+        self.assertTrue(client.load_panel_prefs()["warn_heavy_host_burn"])
+        save_off = await mcp_server.app_save_prefs(warn_heavy_host_burn=False)
+        self.assertFalse(save_off.structured_content["prefs"]["warn_heavy_host_burn"])
+        self.assertFalse(client.load_panel_prefs()["warn_heavy_host_burn"])
+
+        heavy_hm = {
+            "raw_model": "gemini-4-neon-high",
+            "family": "neon",
+            "effort": "high",
+            "label": "Gemini Neon",
+            "panel_model": "gemini-neon",
+            "mapped": True,
+            "is_heavy_host": True,
+        }
+        outline = "Dàn ý kiến trúc tổng thể: " + ("chi tiết bước triển khai, " * 10)
+        for action in ("send_agent", "forward_agent"):
+            with self.subTest(action=action):
+                case = {
+                    "action": action,
+                    "selected_model": "auto",
+                    "thinking_level": "medium",
+                    "prompt_text": outline,
+                    "host_mode": heavy_hm,
+                    "prefs": {"warn_heavy_host_burn": False},
+                }
+                py_res = routing_advisor.evaluate_routing_risk(**case)
+                js_res = _run_js_advisor(case)
+                self.assertNotIn("heavy_host_quota_burn", {r["code"] for r in py_res["risks"]})
+                self.assertNotIn("heavy_host_quota_burn", {r["code"] for r in js_res["risks"]})
+                self.assertEqual(
+                    [r["code"] for r in py_res["risks"]],
+                    [r["code"] for r in js_res["risks"]],
+                )
+
+        save_on = await mcp_server.app_save_prefs(warn_heavy_host_burn=True)
+        self.assertTrue(save_on.structured_content["prefs"]["warn_heavy_host_burn"])
+        self.assertTrue(client.load_panel_prefs()["warn_heavy_host_burn"])
+
 
 if __name__ == "__main__":
     unittest.main()

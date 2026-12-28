@@ -474,6 +474,7 @@ DEFAULT_PANEL_PREFS: Dict[str, Any] = {
     "auto_compact_guard": True,
     "compact_threshold_pct": 75,
     "patch_first_mode": False,
+    "warn_heavy_host_burn": True,
 }
 
 
@@ -538,6 +539,8 @@ def load_panel_prefs() -> Dict[str, Any]:
             prefs["auto_compact_guard"] = data["auto_compact_guard"]
         if isinstance(data.get("patch_first_mode"), bool):
             prefs["patch_first_mode"] = data["patch_first_mode"]
+        if isinstance(data.get("warn_heavy_host_burn"), bool):
+            prefs["warn_heavy_host_burn"] = data["warn_heavy_host_burn"]
         raw_thr = data.get("compact_threshold_pct")
         if isinstance(raw_thr, int) and not isinstance(raw_thr, bool) and 40 <= raw_thr <= 95:
             prefs["compact_threshold_pct"] = raw_thr
@@ -565,6 +568,8 @@ def save_panel_prefs(updates: Dict[str, Any]) -> Dict[str, Any]:
             prefs["auto_compact_guard"] = updates["auto_compact_guard"]
         if isinstance(updates.get("patch_first_mode"), bool):
             prefs["patch_first_mode"] = updates["patch_first_mode"]
+        if isinstance(updates.get("warn_heavy_host_burn"), bool):
+            prefs["warn_heavy_host_burn"] = updates["warn_heavy_host_burn"]
         raw_thr = updates.get("compact_threshold_pct")
         if isinstance(raw_thr, int) and not isinstance(raw_thr, bool):
             prefs["compact_threshold_pct"] = max(40, min(95, raw_thr))
