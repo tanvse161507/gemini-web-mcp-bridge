@@ -584,18 +584,45 @@ _PREFLIGHT_ACTION_GUIDANCE = (
 )
 
 
+def _format_websync_line(sync_badge: Optional[Dict[str, Any]]) -> Tuple[str, str]:
+    """
+    Sinh đúng 1 dòng tín hiệu siêu gọn (~15-22 token, KHÔNG chứa nội dung chat) khi có lượt Panel mới
+    chưa được AGY kéo (`delta_count > 0`). Trả về `("", "")` khi đã đồng bộ (0 token phát sinh).
+    """
+    if not isinstance(sync_badge, dict) or not sync_badge:
+        return "", ""
+    try:
+        cur_rev = int(sync_badge.get("current_rev") or 0)
+        agy_rev = int(sync_badge.get("agy_last_rev") or 0)
+        delta_count = int(sync_badge.get("delta_count") or 0)
+    except (TypeError, ValueError):
+        return "", ""
+    if delta_count <= 0 or cur_rev <= agy_rev:
+        return "", ""
+    cid = str(sync_badge.get("conversation_id") or "").strip()
+    cid_arg = f'conversation_id="{cid}"' if cid else ""
+    line = (
+        f"[WebSync: rev={cur_rev} (+{delta_count} lượt Panel mới). "
+        f"Gọi gemini_web_sync_memory({cid_arg}) nếu cần ngữ cảnh.]"
+    )
+    sync_key = f"{cid}|{cur_rev}|{agy_rev}|{delta_count}"
+    return line, sync_key
+
+
 def build_pill_directive(
     selected_model: str,
     thinking_level: str,
     pill_permission: str,
     command_overrides: Optional[Dict[str, str]] = None,
     risk_context: Optional[Dict[str, Any]] = None,
+    sync_badge: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, str]:
     """
-    Sinh directive gắn vào Pill ô chat Antigravity (`updateModelContext`).
-    Đảm bảo `len(text) <= 1200`, nêu rõ ngoại lệ `/kg4`, giới hạn năng lực thực tế
-    của Gemini Web và bảng tóm tắt phân bổ lệnh slash.
-    Khi `risk_context` có cảnh báo (`warn`/`critical`), nối thêm mục `Preflight:` gọn.
+    Sinh directive gắn vào Pill ô chat Antigravity (`updateModelContext`) theo **Compact Pill Mode**:
+    tiết kiệm ~40–50% token cố định cho Antigravity nhưng giữ trọn sức mạnh suy luận, quy tắc Patch-First,
+    ngoại lệ `/kg4`, giới hạn chỉ-đọc và ma trận phân bổ lệnh slash (`len(text) <= 1200`).
+    Khi `sync_badge` có lượt Panel mới (`delta_count > 0`), chừa sẵn vùng đệm để nối 1 dòng `[WebSync: ...]`
+    không bao giờ bị cắt cụt (0 ký tự phát sinh khi đã đồng bộ).
     """
     sel_key = (selected_model or "auto").strip().lower() or "auto"
     fallback_model = _compact_model_label(selected_model, 48)
@@ -615,40 +642,38 @@ def build_pill_directive(
     label = f"Gemini Web · {model_short} ({think_label}) · {tier['badge']}"
     description = f"Phân quyền {tier['label']} — {tier['description']}"
 
-    cfg_note = f"Cấu hình: {model_name}, Thinking: {think_label}."
-    kg4_note = "Chung cho Pill dùng model=\"panel\"; riêng lệnh /kg4 (/g4, kg4:) giữ model=\"gemini-4\", extended_thinking=True."
-    boundary_note = (
-        "Giới hạn thực: Gemini Web chỉ suy luận/nghiên cứu và đọc chỉ-đọc; "
-        "AGY giữ toàn quyền ghi file, chạy shell/test, /browser, /schedule, /compact và điều phối subagent /teamwork."
+    meta_line = (
+        f'Model: {model_name} ({think_label}) · Pill dùng model="panel"; '
+        f'/kg4 giữ model="gemini-4", extended_thinking=True. '
+        f"Web chỉ-đọc; AGY giữ ghi file, shell/test, /browser, /schedule, /compact, /teamwork."
     )
 
     if norm_perm == "low":
         core_rule = (
             "[PILL GEMINI WEB · QUYỀN THẤP (TƯ VẤN)] "
-            "AGY chủ trì đọc repo, lập kế hoạch, sửa file, gỡ lỗi và chạy test. "
-            "Chỉ gọi `gemini_web_ask` (`model=\"panel\"`, kèm `conversation_id`, `workspace_dir`) "
-            "hoặc `gemini_web_deep_research` khi người dùng yêu cầu, cần nghiên cứu ngoài hoặc tham khảo ý kiến thứ 2."
+            "AGY chủ trì đọc/sửa/test; chỉ gọi `gemini_web_ask` (`model=\"panel\"`, `conversation_id`, `workspace_dir`) "
+            "hoặc `gemini_web_deep_research` khi cần ý kiến thứ 2 hoặc tra cứu ngoài."
         )
     elif norm_perm == "medium":
         core_rule = (
             "[PILL GEMINI WEB · QUYỀN TRUNG BÌNH (ĐỒNG DẪN)] "
-            "Với tác vụ thiết kế, lập kế hoạch, refactor nhiều file hoặc gỡ lỗi phức tạp, "
-            "hãy gọi `gemini_web_ask` (hoặc `gemini_web_chat` nếu đa lượt; truyền `model=\"panel\"`, `conversation_id`, `workspace_dir`) "
-            "để Gemini Web suy luận/viết code mẫu trước khi AGY tinh chỉnh theo repo và sửa file. Sửa nhỏ 1 dòng làm trực tiếp."
+            "Thiết kế, lập kế hoạch, refactor nhiều file, gỡ lỗi khó: gọi `gemini_web_ask`/`gemini_web_chat` "
+            "(`model=\"panel\"`, `conversation_id`, `workspace_dir`) xuất patch trước, rồi AGY áp & test. Việc nhỏ làm trực tiếp."
         )
     else:
         core_rule = (
-            "[PILL GEMINI WEB · QUYỀN CAO (WEB CHỦ TRÌ SUY LUẬN)] "
-            "Gemini Web là Brain, AGY chỉ là Hands. Với mọi tác vụ không tầm thường, KHÔNG tự suy luận hay tự thiết kế cục bộ: "
-            "chỉ đọc dữ liệu thô còn thiếu để cung cấp sự thật nền, rồi gọi `gemini_web_ask`/`gemini_web_chat` "
-            "(`model=\"panel\"`, `conversation_id`, `workspace_dir`). "
-            "AGY áp dụng đúng patch/bước Web trả về, bắt buộc chạy build/test thật để kiểm chứng và gửi lại lỗi thô cho Web nếu thất bại."
+            "[PILL GEMINI WEB · QUYỀN CAO (WEB CHỦ TRÌ)] "
+            "Web là Brain, AGY là Hands: không tự thiết kế cục bộ cho việc khó — chỉ gom dữ liệu thô thiếu, "
+            "gọi `gemini_web_ask`/`gemini_web_chat` (`model=\"panel\"`, `conversation_id`, `workspace_dir`), "
+            "áp đúng patch & chạy test kiểm chứng."
         )
 
-    text = f"{core_rule}\n{cfg_note} {kg4_note}\n{boundary_note}\nPhân bổ slash: {summary_line}"
+    text = f"{core_rule}\n{meta_line}\nPhân bổ slash: {summary_line}"
     if len(text) > MAX_PILL_DIRECTIVE_CHARS:
-        # Fallback an toàn nếu sau này chỉnh sửa chuỗi vượt ngưỡng
         text = text[: MAX_PILL_DIRECTIVE_CHARS - 1].rstrip() + "…"
+
+    websync_line, _ = _format_websync_line(sync_badge)
+    websync_reserve = (len(websync_line) + 1) if websync_line else 0
 
     risk_summary, _, risk_level = _resolve_pill_risk_warning(
         risk_context,
@@ -657,7 +682,7 @@ def build_pill_directive(
     )
     if risk_level in ("warn", "critical") and risk_summary:
         summary_clean = " ".join(risk_summary.split()).rstrip(". ")
-        remaining = MAX_PILL_DIRECTIVE_CHARS - len(text) - 1
+        remaining = MAX_PILL_DIRECTIVE_CHARS - len(text) - 1 - websync_reserve
         if remaining > len("Preflight: …"):
             prefix = "Preflight: "
             mid = f". {_PREFLIGHT_ACTION_GUIDANCE}"
@@ -671,6 +696,13 @@ def build_pill_directive(
                     preflight_line = preflight_line[: remaining - 1].rstrip() + "…"
             text = f"{text}\n{preflight_line}"
 
+    if websync_line:
+        rem_ws = MAX_PILL_DIRECTIVE_CHARS - len(text) - 1
+        if rem_ws >= len(websync_line):
+            text = f"{text}\n{websync_line}"
+        elif rem_ws > 24:
+            text = f"{text}\n{websync_line[: rem_ws - 1].rstrip()}…"
+
     return {
         "label": label,
         "description": description,
@@ -682,6 +714,7 @@ def build_pill_directive(
 def get_delegation_matrix_payload(
     prefs: Optional[Dict[str, Any]] = None,
     risk_context: Optional[Dict[str, Any]] = None,
+    sync_badge: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Tổng hợp payload chuẩn cho MCP Server và MCP App UI từ `prefs` hiện hành."""
     src = prefs if isinstance(prefs, dict) else {}
@@ -698,6 +731,7 @@ def get_delegation_matrix_payload(
         norm_perm,
         clean_overrides,
         risk_context=risk_context,
+        sync_badge=sync_badge,
     )
     signature = (
         f"{sel_model}|{thinking}|{norm_perm}|"
@@ -721,4 +755,7 @@ def get_delegation_matrix_payload(
     )
     if risk_level in ("warn", "critical") and risk_key:
         payload["risk_key"] = risk_key
+    _, sync_key = _format_websync_line(sync_badge)
+    if sync_key:
+        payload["sync_key"] = sync_key
     return payload

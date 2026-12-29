@@ -40,8 +40,25 @@ _PILL_DIRECTIVE_RE = re.compile(
     re.MULTILINE,
 )
 
-# Optional test override for digest storage path
+# Optional test override for digest & shared memory storage paths
 _PANEL_DIGESTS_FILE: Optional[Path] = None
+_PANEL_SHARED_MEMORY_FILE: Optional[Path] = None
+
+MAX_SHARED_MEMORY_TURNS = 24
+MAX_SHARED_MEMORY_DECISIONS = 12
+MAX_SHARED_MEMORY_ACTIVE_FILES = 12
+MAX_SHARED_MEMORY_CONVS = 80
+SHARED_MEMORY_INLINE_FULL_CHARS = 2200
+
+_DECISION_LINE_RE = re.compile(
+    r"^\s*(?:[-*•]\s*)?(?:\*\*)?(?:Chốt|Quyết\s+định|Kết\s+luận|Decision|Agreed|Summary)(?:\*\*)?\s*:\s*(.+)$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_NEXT_ACTION_LINE_RE = re.compile(
+    r"^\s*(?:[-*•]\s*)?(?:\*\*)?(?:Bước\s+tiếp\s+theo|Tiếp\s+theo|Next\s+step|Next\s+action)(?:\*\*)?\s*:\s*(.+)$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_CONV_REF_URI_RE = re.compile(r"conversation://([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})")
 
 
 def is_readonly_tool_round_message(message: str) -> bool:
@@ -682,3 +699,1108 @@ async def async_clear_shared_digest(cid: str = "", clear_all: bool = False) -> N
     cl, _ = _get_client_storage_helpers()
     async with cl.get_persist_lock():
         clear_shared_digest(cid=cid, clear_all=clear_all)
+
+
+# ---------------------------------------------------------------------------
+# Layer 5 — Shared Memory Store (`panel_shared_memory.json`) + Monotonic `rev`
+# ---------------------------------------------------------------------------
+
+
+def _get_shared_memory_storage_helpers():
+    from gemini2anti import client as _client
+
+    if _PANEL_SHARED_MEMORY_FILE is not None:
+        mem_path = _PANEL_SHARED_MEMORY_FILE
+    elif _PANEL_DIGESTS_FILE is not None:
+        mem_path = _PANEL_DIGESTS_FILE.parent / "panel_shared_memory.json"
+    else:
+        mem_path = _client._PANEL_CHATS_FILE.parent / "panel_shared_memory.json"
+    return _client, mem_path
+
+
+def _new_shared_memory_record(cid: str, now_ts: Optional[int] = None) -> Dict[str, Any]:
+    ts = int(now_ts if now_ts is not None else time.time())
+    return {
+        "schema_version": 1,
+        "conversation_id": cid,
+        "rev": 0,
+        "inherited_from": "",
+        "updated_at": ts,
+        "cursors": {
+            "agy_last_rev": 0,
+            "agy_last_sync_at": 0,
+            "web_last_step_index": -1,
+            "web_last_sync_at": 0,
+            "last_checkpoint_step": -1,
+        },
+        "host_snapshot": {},
+        "summary_state": {
+            "current_goal": "",
+            "active_files": [],
+            "decisions": [],
+            "next_action": "",
+        },
+        "turns": [],
+    }
+
+
+def _extract_explicit_decisions(answer_text: str, rev: int) -> List[Dict[str, Any]]:
+    """
+    Chỉ trích xuất các dòng kết luận/quyết định tường minh (có nhãn `Chốt:`, `Quyết định:`,
+    `Kết luận:`, `Decision:`, `Agreed:`) — tuyệt đối không bịa quyết định từ văn xuôi ngẫu nhiên.
+    """
+    if not answer_text:
+        return []
+    out: List[Dict[str, Any]] = []
+    seen = set()
+    for m in _DECISION_LINE_RE.finditer(answer_text):
+        raw_line = m.group(1).strip().strip("*` ")
+        cleaned = _collapse_ws(transcript_reader.redact_secrets(raw_line), 220)
+        key = cleaned.lower()
+        if len(cleaned) < 8 or key in seen:
+            continue
+        seen.add(key)
+        out.append(
+            {
+                "id": f"dec_r{rev}_{len(out) + 1}",
+                "rev": rev,
+                "text": cleaned,
+                "status": "accepted",
+            }
+        )
+        if len(out) >= 2:
+            break
+    return out
+
+
+def _extract_explicit_next_action(answer_text: str) -> str:
+    if not answer_text:
+        return ""
+    last_val = ""
+    for m in _NEXT_ACTION_LINE_RE.finditer(answer_text):
+        raw_line = m.group(1).strip().strip("*` ")
+        cleaned = _collapse_ws(transcript_reader.redact_secrets(raw_line), 200)
+        if len(cleaned) >= 6:
+            last_val = cleaned
+    return last_val
+
+
+def _merge_unique_files(existing: List[str], additions: List[str], cap: int = MAX_SHARED_MEMORY_ACTIVE_FILES) -> List[str]:
+    merged: List[str] = []
+    seen = set()
+    for f in additions + existing:
+        s = _collapse_ws(transcript_reader.redact_secrets(str(f or "").strip()), 90)
+        if not s:
+            continue
+        k = s.lower()
+        if k not in seen:
+            seen.add(k)
+            merged.append(s)
+            if len(merged) >= cap:
+                break
+    return merged
+
+
+def _evict_shared_memory_map(data: Dict[str, Any]) -> Dict[str, Any]:
+    if len(data) <= MAX_SHARED_MEMORY_CONVS:
+        return data
+    protected = set()
+    for rec in data.values():
+        if isinstance(rec, dict):
+            parent_cid = str(rec.get("inherited_from") or "").strip()
+            if parent_cid and parent_cid in data:
+                protected.add(parent_cid)
+    ordered = sorted(
+        data.items(),
+        key=lambda kv: (
+            1 if kv[0] in protected else 0,
+            int((kv[1] or {}).get("updated_at") or 0) if isinstance(kv[1], dict) else 0,
+        ),
+        reverse=True,
+    )
+    return dict(ordered[:MAX_SHARED_MEMORY_CONVS])
+
+
+def _lazy_migrate_digest_unlocked(
+    cl: Any,
+    data: Dict[str, Any],
+    cid: str,
+) -> Optional[Dict[str, Any]]:
+    """Nếu phiên chưa có trong panel_shared_memory.json nhưng có ở panel_digests.json thì di trú nhẹ."""
+    existing = data.get(cid)
+    if isinstance(existing, dict):
+        return existing
+    _, digest_path = _get_client_storage_helpers()
+    if not digest_path.exists():
+        return None
+    digest_map = cl._read_json_dict(digest_path)
+    d_rec = digest_map.get(cid)
+    if not isinstance(d_rec, dict):
+        return None
+    entries = d_rec.get("entries")
+    if not isinstance(entries, list) or not entries:
+        return None
+
+    now_ts = int(d_rec.get("updated_at") or time.time())
+    rec = _new_shared_memory_record(cid, now_ts=now_ts)
+    last_step = d_rec.get("last_step_index")
+    if isinstance(last_step, int) and last_step >= 0:
+        rec["cursors"]["web_last_step_index"] = last_step
+
+    all_files: List[str] = []
+    rev = 0
+    for item in entries[-MAX_SHARED_MEMORY_TURNS:]:
+        if not isinstance(item, dict):
+            continue
+        rev += 1
+        src = "panel" if str(item.get("source") or "").strip().lower() == "panel" else "mcp"
+        q_txt = _collapse_ws(transcript_reader.redact_secrets(str(item.get("q") or "")), 240)
+        a_txt = _collapse_ws(transcript_reader.redact_secrets(str(item.get("a") or "")), 420)
+        files = [str(f) for f in (item.get("files") or []) if isinstance(f, str) and f.strip()][:8]
+        all_files.extend(files)
+        rec["turns"].append(
+            {
+                "turn_id": f"t_{rev:04d}",
+                "rev": rev,
+                "source": src,
+                "thread_id": "",
+                "ts": int(item.get("ts") or now_ts),
+                "host_step_at_turn": -1,
+                "model": "",
+                "user_q": q_txt,
+                "assistant_digest": a_txt,
+                "files": files,
+                "patch_readiness": "",
+                "full_text_chars": len(a_txt),
+                "full_ref": {"store": "panel_digests.json", "thread_id": "", "msg_ts": 0},
+                "superseded": False,
+            }
+        )
+        if not rec["summary_state"]["current_goal"] and q_txt:
+            rec["summary_state"]["current_goal"] = q_txt[:180]
+    rec["rev"] = rev
+    # Di trú dữ liệu cũ đặt agy_last_rev = rev để không báo giả tin cũ chưa đọc
+    rec["cursors"]["agy_last_rev"] = rev
+    rec["summary_state"]["active_files"] = _merge_unique_files([], all_files)
+    data[cid] = rec
+    try:
+        cl._atomic_write_json(_get_shared_memory_storage_helpers()[1], _evict_shared_memory_map(data))
+    except Exception:
+        pass
+    return rec
+
+
+def load_shared_memory(cid: str) -> Dict[str, Any]:
+    key = (cid or "").strip()
+    if not key or key in ("standalone", "unpinned"):
+        return {}
+    cl, mem_path = _get_shared_memory_storage_helpers()
+    with cl._FILE_THREAD_LOCK:
+        data = cl._read_json_dict(mem_path)
+        rec = data.get(key)
+        if not isinstance(rec, dict):
+            rec = _lazy_migrate_digest_unlocked(cl, data, key)
+        return copy.deepcopy(rec) if isinstance(rec, dict) else {}
+
+
+def get_shared_memory_sync_badge(cid: str) -> Dict[str, Any]:
+    """
+    Trả trạng thái đồng bộ Web → AGY siêu gọn cho Pill/UI:
+    chỉ đếm các lượt `source == "panel"` (không superseded) có `rev > agy_last_rev`.
+    """
+    key = (cid or "").strip()
+    if not key or key in ("standalone", "unpinned"):
+        return {
+            "conversation_id": "",
+            "current_rev": 0,
+            "agy_last_rev": 0,
+            "delta_count": 0,
+            "has_unread": False,
+        }
+    rec = load_shared_memory(key)
+    if not rec:
+        return {
+            "conversation_id": key,
+            "current_rev": 0,
+            "agy_last_rev": 0,
+            "delta_count": 0,
+            "has_unread": False,
+        }
+    cur_rev = int(rec.get("rev") or 0)
+    cursors = rec.get("cursors") if isinstance(rec.get("cursors"), dict) else {}
+    agy_rev = int(cursors.get("agy_last_rev") or 0)
+    turns = rec.get("turns") if isinstance(rec.get("turns"), list) else []
+    unread_panel = [
+        t
+        for t in turns
+        if isinstance(t, dict)
+        and not t.get("superseded")
+        and str(t.get("source") or "panel").lower() == "panel"
+        and int(t.get("rev") or 0) > agy_rev
+    ]
+    delta_count = len(unread_panel)
+    return {
+        "conversation_id": key,
+        "current_rev": cur_rev,
+        "agy_last_rev": agy_rev,
+        "delta_count": delta_count,
+        "has_unread": delta_count > 0,
+    }
+
+
+def record_shared_memory_turn(
+    cid: str,
+    *,
+    source: str,
+    question: str,
+    answer: str,
+    inspected_items: Optional[List[Dict[str, Any]]] = None,
+    last_step_index: Optional[int] = None,
+    workspace_roots: Optional[List[str]] = None,
+    thread_id: str = "",
+    msg_ts: int = 0,
+    model: str = "",
+    patch_readiness: str = "",
+    target_files: Optional[List[str]] = None,
+    host_snapshot: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Ghi nhận 1 lượt Panel hoặc MCP vào `panel_shared_memory.json` với `rev` tăng đơn điệu.
+    - `source == "panel"`: giữ nguyên `agy_last_rev` để Pill phát tín hiệu `[WebSync: ...]`.
+    - `source == "mcp"`: AGY vừa trực tiếp nhận kết quả tool này; nếu không có lượt Panel tồn đọng
+      trước đó, tự nâng `agy_last_rev = rev` để tránh báo giả tin chưa đọc.
+    """
+    key = (cid or "").strip()
+    if not key or key in ("standalone", "unpinned"):
+        return {}
+    src_norm = "panel" if str(source or "").strip().lower() == "panel" else "mcp"
+    q_clean = extract_clean_user_question(question, max_chars=240)
+    a_redacted = transcript_reader.redact_secrets(answer or "")
+    a_digest = _collapse_ws(a_redacted, 420)
+    inspected_files = _clean_inspected_files(inspected_items)
+    extra_files = [
+        _collapse_ws(transcript_reader.redact_secrets(str(f).strip()), 90)
+        for f in (target_files or [])
+        if isinstance(f, str) and f.strip()
+    ]
+    turn_files = _merge_unique_files([], inspected_files + extra_files, cap=8)
+    now_ts = int(time.time())
+
+    cl, mem_path = _get_shared_memory_storage_helpers()
+    with cl._FILE_THREAD_LOCK:
+        data = cl._read_json_dict(mem_path)
+        rec = data.get(key)
+        if not isinstance(rec, dict):
+            rec = _lazy_migrate_digest_unlocked(cl, data, key) or _new_shared_memory_record(key, now_ts=now_ts)
+        cursors = rec.setdefault(
+            "cursors",
+            {
+                "agy_last_rev": 0,
+                "agy_last_sync_at": 0,
+                "web_last_step_index": -1,
+                "web_last_sync_at": 0,
+                "last_checkpoint_step": -1,
+            },
+        )
+        summary_state = rec.setdefault(
+            "summary_state",
+            {
+                "current_goal": "",
+                "active_files": [],
+                "decisions": [],
+                "next_action": "",
+            },
+        )
+        turns = list(rec.get("turns") or [])
+
+        prev_rev = int(rec.get("rev") or 0)
+        new_rev = prev_rev + 1
+        has_pending_panel = any(
+            isinstance(t, dict)
+            and not t.get("superseded")
+            and str(t.get("source") or "panel").lower() == "panel"
+            and int(t.get("rev") or 0) > int(cursors.get("agy_last_rev") or 0)
+            for t in turns
+        )
+
+        new_decisions = _extract_explicit_decisions(a_redacted, new_rev)
+        next_act = _extract_explicit_next_action(a_redacted)
+
+        turn_entry = {
+            "turn_id": f"t_{new_rev:04d}",
+            "rev": new_rev,
+            "source": src_norm,
+            "thread_id": str(thread_id or ""),
+            "ts": now_ts,
+            "host_step_at_turn": int(last_step_index) if isinstance(last_step_index, int) and last_step_index >= 0 else -1,
+            "model": str(model or ""),
+            "user_q": q_clean,
+            "assistant_digest": a_digest,
+            "files": turn_files,
+            "patch_readiness": str(patch_readiness or ""),
+            "full_text_chars": len(a_redacted),
+            "full_ref": {
+                "store": "panel_chats_history.json" if src_norm == "panel" else "mcp_inline",
+                "thread_id": str(thread_id or ""),
+                "msg_ts": int(msg_ts or 0),
+            },
+            "superseded": False,
+        }
+        turns.append(turn_entry)
+        if len(turns) > MAX_SHARED_MEMORY_TURNS:
+            turns = turns[-MAX_SHARED_MEMORY_TURNS:]
+
+        rec["rev"] = new_rev
+        rec["updated_at"] = now_ts
+        rec["turns"] = turns
+
+        if isinstance(last_step_index, int) and last_step_index >= 0:
+            prev_step = int(cursors.get("web_last_step_index", -1))
+            if last_step_index > prev_step:
+                cursors["web_last_step_index"] = last_step_index
+            cursors["web_last_sync_at"] = now_ts
+
+        if src_norm == "mcp" and not has_pending_panel:
+            cursors["agy_last_rev"] = max(int(cursors.get("agy_last_rev") or 0), new_rev)
+            cursors["agy_last_sync_at"] = now_ts
+
+        if not summary_state.get("current_goal") and q_clean:
+            summary_state["current_goal"] = q_clean[:180]
+        summary_state["active_files"] = _merge_unique_files(
+            list(summary_state.get("active_files") or []),
+            turn_files,
+            cap=MAX_SHARED_MEMORY_ACTIVE_FILES,
+        )
+        if new_decisions:
+            cur_decs = list(summary_state.get("decisions") or [])
+            seen_d = {str(d.get("text") or "").lower() for d in cur_decs if isinstance(d, dict)}
+            for nd in new_decisions:
+                if nd["text"].lower() not in seen_d:
+                    cur_decs.append(nd)
+                    seen_d.add(nd["text"].lower())
+            summary_state["decisions"] = cur_decs[-MAX_SHARED_MEMORY_DECISIONS:]
+        if next_act:
+            summary_state["next_action"] = next_act
+
+        if isinstance(host_snapshot, dict) and host_snapshot:
+            rec["host_snapshot"] = copy.deepcopy(host_snapshot)
+        if workspace_roots:
+            rec["workspace_roots"] = [
+                str(r).strip() for r in workspace_roots if isinstance(r, str) and r.strip()
+            ][:6]
+
+        data[key] = rec
+        data = _evict_shared_memory_map(data)
+        try:
+            cl._atomic_write_json(mem_path, data)
+        except Exception:
+            pass
+        return copy.deepcopy(rec)
+
+
+def update_shared_memory_runtime(
+    cid: str,
+    *,
+    web_last_step_index: Optional[int] = None,
+    last_checkpoint_step: Optional[int] = None,
+    host_snapshot: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Cập nhật con trỏ bước transcript & `host_snapshot` mà không làm tăng `rev`."""
+    key = (cid or "").strip()
+    if not key or key in ("standalone", "unpinned"):
+        return {}
+    cl, mem_path = _get_shared_memory_storage_helpers()
+    now_ts = int(time.time())
+    with cl._FILE_THREAD_LOCK:
+        data = cl._read_json_dict(mem_path)
+        rec = data.get(key)
+        if not isinstance(rec, dict):
+            rec = _lazy_migrate_digest_unlocked(cl, data, key) or _new_shared_memory_record(key, now_ts=now_ts)
+        cursors = rec.setdefault(
+            "cursors",
+            {
+                "agy_last_rev": 0,
+                "agy_last_sync_at": 0,
+                "web_last_step_index": -1,
+                "web_last_sync_at": 0,
+                "last_checkpoint_step": -1,
+            },
+        )
+        changed = False
+        if isinstance(web_last_step_index, int) and web_last_step_index >= 0:
+            if web_last_step_index > int(cursors.get("web_last_step_index", -1)):
+                cursors["web_last_step_index"] = web_last_step_index
+                cursors["web_last_sync_at"] = now_ts
+                changed = True
+        if isinstance(last_checkpoint_step, int) and last_checkpoint_step >= 0:
+            if last_checkpoint_step != int(cursors.get("last_checkpoint_step", -1)):
+                cursors["last_checkpoint_step"] = last_checkpoint_step
+                changed = True
+        if isinstance(host_snapshot, dict) and host_snapshot:
+            prev_hash = str((rec.get("host_snapshot") or {}).get("state_hash") or "")
+            new_hash = str(host_snapshot.get("state_hash") or "")
+            if not prev_hash or new_hash != prev_hash:
+                rec["host_snapshot"] = copy.deepcopy(host_snapshot)
+                changed = True
+        if changed:
+            rec["updated_at"] = now_ts
+            data[key] = rec
+            data = _evict_shared_memory_map(data)
+            try:
+                cl._atomic_write_json(mem_path, data)
+            except Exception:
+                pass
+        return copy.deepcopy(rec)
+
+
+def _lookup_full_turn_text_unlocked(
+    cl: Any,
+    cid: str,
+    turn: Dict[str, Any],
+    inherited_from: str = "",
+) -> Tuple[str, str]:
+    """Đọc nguyên văn (question, answer) của 1 turn từ `panel_chats_history.json` hoặc `panel_chats.json`."""
+    full_ref = turn.get("full_ref") if isinstance(turn.get("full_ref"), dict) else {}
+    ref_tid = str(full_ref.get("thread_id") or turn.get("thread_id") or "").strip()
+    ref_ts = int(full_ref.get("msg_ts") or 0)
+    fallback_q = str(turn.get("user_q") or "")
+    fallback_a = str(turn.get("assistant_digest") or "")
+
+    hist_path = cl._PANEL_CHATS_FILE.parent / "panel_chats_history.json"
+    candidate_keys = [cid]
+    if inherited_from and inherited_from not in candidate_keys:
+        candidate_keys.append(inherited_from)
+
+    if hist_path.exists():
+        hist_data = cl._read_json_dict(hist_path)
+        for ck in candidate_keys:
+            conv_rec = hist_data.get(ck)
+            if not isinstance(conv_rec, dict):
+                continue
+            threads = conv_rec.get("threads")
+            if not isinstance(threads, dict):
+                continue
+            search_threads = []
+            if ref_tid and ref_tid in threads:
+                search_threads.append(threads[ref_tid])
+            for tid, th in threads.items():
+                if tid != ref_tid:
+                    search_threads.append(th)
+            for th in search_threads:
+                msgs = th.get("messages") if isinstance(th, dict) else None
+                if not isinstance(msgs, list):
+                    continue
+                for idx, msg in enumerate(msgs):
+                    if not isinstance(msg, dict) or msg.get("role") != "assistant":
+                        continue
+                    mts = int(msg.get("ts") or 0)
+                    if ref_ts > 0 and mts == ref_ts:
+                        a_full = str(msg.get("text") or "")
+                        q_full = fallback_q
+                        if idx > 0 and isinstance(msgs[idx - 1], dict) and msgs[idx - 1].get("role") == "user":
+                            q_full = str(msgs[idx - 1].get("text") or q_full)
+                        return q_full, a_full
+    # Fallback theo panel_chats.json (legacy)
+    if cl._PANEL_CHATS_FILE.exists():
+        legacy = cl._read_json_dict(cl._PANEL_CHATS_FILE)
+        for ck in candidate_keys:
+            msgs = legacy.get(ck)
+            if not isinstance(msgs, list):
+                continue
+            for idx, msg in enumerate(msgs):
+                if not isinstance(msg, dict) or msg.get("role") != "assistant":
+                    continue
+                if ref_ts > 0 and int(msg.get("ts") or 0) == ref_ts:
+                    a_full = str(msg.get("text") or "")
+                    q_full = fallback_q
+                    if idx > 0 and isinstance(msgs[idx - 1], dict) and msgs[idx - 1].get("role") == "user":
+                        q_full = str(msgs[idx - 1].get("text") or q_full)
+                    return q_full, a_full
+    return fallback_q, fallback_a
+
+
+def pull_shared_memory_delta(
+    cid: str,
+    *,
+    since_rev: Optional[int] = None,
+    max_turns: int = 6,
+    max_chars: int = 6000,
+    include_mcp: bool = False,
+) -> Dict[str, Any]:
+    """
+    Kéo phần chênh lệch (Lazy Delta Pull) cho Antigravity theo đúng `conversation_id`.
+    Cập nhật `agy_last_rev = max(agy_last_rev, max_returned_rev)` an toàn dưới cùng khóa
+    `_FILE_THREAD_LOCK` khi `since_rev is None` để chống race condition.
+    """
+    key = (cid or "").strip()
+    if not key or key in ("standalone", "unpinned"):
+        return {"ok": False, "error": "Chưa ghim conversation_id hợp lệ.", "text": ""}
+
+    cap_turns = max(1, min(24, int(max_turns or 6)))
+    cap_chars = max(600, min(16000, int(max_chars or 6000)))
+    cl, mem_path = _get_shared_memory_storage_helpers()
+    now_ts = int(time.time())
+
+    with cl._FILE_THREAD_LOCK:
+        data = cl._read_json_dict(mem_path)
+        rec = data.get(key)
+        if not isinstance(rec, dict):
+            rec = _lazy_migrate_digest_unlocked(cl, data, key)
+        if not isinstance(rec, dict):
+            return {
+                "ok": True,
+                "conversation_id": key,
+                "base_rev": 0,
+                "returned_max_rev": 0,
+                "current_rev": 0,
+                "count": 0,
+                "text": "WebSync: Chưa có dữ liệu bộ nhớ chung trên Panel cho phiên này.",
+            }
+
+        cur_rev = int(rec.get("rev") or 0)
+        cursors = rec.setdefault("cursors", {"agy_last_rev": 0, "agy_last_sync_at": 0, "web_last_step_index": -1, "web_last_sync_at": 0, "last_checkpoint_step": -1})
+        base_rev = int(since_rev) if since_rev is not None else int(cursors.get("agy_last_rev") or 0)
+        all_turns = list(rec.get("turns") or [])
+
+        candidates = [
+            t
+            for t in all_turns
+            if isinstance(t, dict)
+            and not t.get("superseded")
+            and int(t.get("rev") or 0) > base_rev
+            and (include_mcp or since_rev is not None or str(t.get("source") or "panel").lower() == "panel")
+        ]
+        selected = candidates[-cap_turns:] if len(candidates) > cap_turns else candidates
+
+        if not selected:
+            # Nếu rev tăng do revert/marker mà không còn turn Panel nào mới, đồng bộ con trỏ nếu since_rev is None
+            if since_rev is None and cur_rev > int(cursors.get("agy_last_rev") or 0):
+                cursors["agy_last_rev"] = cur_rev
+                cursors["agy_last_sync_at"] = now_ts
+                data[key] = rec
+                try:
+                    cl._atomic_write_json(mem_path, data)
+                except Exception:
+                    pass
+            return {
+                "ok": True,
+                "conversation_id": key,
+                "base_rev": base_rev,
+                "returned_max_rev": base_rev,
+                "current_rev": cur_rev,
+                "count": 0,
+                "text": f"WebSync: Không có lượt Panel mới kể từ rev {base_rev} (đã đồng bộ).",
+            }
+
+        max_returned_rev = max(int(t.get("rev") or 0) for t in selected)
+        summary_state = rec.get("summary_state") if isinstance(rec.get("summary_state"), dict) else {}
+        inherited_from = str(rec.get("inherited_from") or "")
+
+        lines: List[str] = [
+            f"[WebSync Delta | phiên #{key[:8]} | rev {base_rev} → {max_returned_rev} | {len(selected)} lượt mới]"
+        ]
+        if summary_state.get("current_goal"):
+            lines.append(f"- **Mục tiêu:** {summary_state['current_goal']}")
+        if summary_state.get("active_files"):
+            lines.append(f"- **Tệp trọng tâm:** {', '.join(summary_state['active_files'][:8])}")
+        decs = [d for d in (summary_state.get("decisions") or []) if isinstance(d, dict) and d.get("text")]
+        if decs:
+            dec_parts = []
+            for d in decs[-6:]:
+                tag = "[MỚI] " if int(d.get("rev") or 0) > base_rev else ""
+                dec_parts.append(f"  - {tag}{d['text']}")
+            lines.append("- **Quyết định đã chốt:**\n" + "\n".join(dec_parts))
+        if summary_state.get("next_action"):
+            lines.append(f"- **Bước tiếp theo:** {summary_state['next_action']}")
+
+        lines.append("\n### Lượt trao đổi mới từ Gemini Web")
+        inline_single_full = (
+            len(selected) == 1
+            and int(selected[0].get("full_text_chars") or 0) <= SHARED_MEMORY_INLINE_FULL_CHARS
+        )
+        for t in selected:
+            tid = str(t.get("turn_id") or "")
+            trev = int(t.get("rev") or 0)
+            src_lbl = "Panel" if str(t.get("source") or "panel").lower() == "panel" else "MCP"
+            pr = str(t.get("patch_readiness") or "")
+            pr_note = f" | patch={pr}" if pr else ""
+            files = [str(f) for f in (t.get("files") or []) if f][:6]
+            f_note = f"\n  - Tệp: {', '.join(files)}" if files else ""
+
+            if inline_single_full:
+                q_full, a_full = _lookup_full_turn_text_unlocked(cl, key, t, inherited_from=inherited_from)
+                q_show = _collapse_ws(transcript_reader.redact_secrets(q_full), 320)
+                a_show = transcript_reader.redact_secrets(a_full).strip()
+                lines.append(
+                    f"- **[{tid} | rev {trev} | {src_lbl}{pr_note}]**\n"
+                    f"  - Hỏi: {q_show}\n"
+                    f"  - Nội dung đầy đủ:\n{a_show}{f_note}"
+                )
+            else:
+                q_show = str(t.get("user_q") or "")
+                a_show = str(t.get("assistant_digest") or "")
+                full_hint = (
+                    f" *(toàn văn {int(t.get('full_text_chars') or 0)} ký tự — dùng `mode=\"full_turn\", turn_id=\"{tid}\"` nếu cần chi tiết)*"
+                    if int(t.get("full_text_chars") or 0) > len(a_show) + 80
+                    else ""
+                )
+                lines.append(
+                    f"- **[{tid} | rev {trev} | {src_lbl}{pr_note}]**\n"
+                    f"  - Hỏi: {q_show}\n"
+                    f"  - Tóm tắt: {a_show}{full_hint}{f_note}"
+                )
+
+        if len(candidates) > len(selected):
+            lines.append(
+                f"\n*(Còn {len(candidates) - len(selected)} lượt cũ hơn ngoài cửa sổ `max_turns={cap_turns}`; dùng `mode=\"search\"` nếu cần tra cứu.)*"
+            )
+
+        out_text = transcript_reader.redact_secrets("\n".join(lines).strip())
+        if len(out_text) > cap_chars:
+            out_text = out_text[: cap_chars - 24].rstrip() + "\n...[đã rút gọn]"
+
+        if since_rev is None:
+            cursors["agy_last_rev"] = max(int(cursors.get("agy_last_rev") or 0), max_returned_rev)
+            cursors["agy_last_sync_at"] = now_ts
+            data[key] = rec
+            try:
+                cl._atomic_write_json(mem_path, data)
+            except Exception:
+                pass
+
+        return {
+            "ok": True,
+            "conversation_id": key,
+            "base_rev": base_rev,
+            "returned_max_rev": max_returned_rev,
+            "current_rev": cur_rev,
+            "count": len(selected),
+            "text": out_text,
+        }
+
+
+def get_shared_memory_full_turn(
+    cid: str,
+    turn_id: str,
+    *,
+    max_chars: int = 12000,
+) -> Dict[str, Any]:
+    """Đọc toàn văn 1 lượt cụ thể theo `turn_id` trong đúng phiên `conversation_id` (không lùi `agy_last_rev`)."""
+    key = (cid or "").strip()
+    tid = (turn_id or "").strip()
+    if not key or key in ("standalone", "unpinned"):
+        return {"ok": False, "error": "Chưa ghim conversation_id hợp lệ.", "text": ""}
+    if not tid:
+        return {"ok": False, "error": "Thiếu tham số turn_id cho mode='full_turn'.", "text": ""}
+
+    cap_chars = max(800, min(16000, int(max_chars or 12000)))
+    cl, mem_path = _get_shared_memory_storage_helpers()
+    with cl._FILE_THREAD_LOCK:
+        data = cl._read_json_dict(mem_path)
+        rec = data.get(key)
+        if not isinstance(rec, dict):
+            rec = _lazy_migrate_digest_unlocked(cl, data, key)
+        if not isinstance(rec, dict):
+            return {"ok": False, "error": f"Không tìm thấy bộ nhớ chung cho phiên #{key[:8]}.", "text": ""}
+
+        turns = list(rec.get("turns") or [])
+        target = next((t for t in turns if isinstance(t, dict) and str(t.get("turn_id") or "") == tid), None)
+        if target is None:
+            return {"ok": False, "error": f"Không tìm thấy turn_id='{tid}' trong phiên #{key[:8]}.", "text": ""}
+
+        inherited_from = str(rec.get("inherited_from") or "")
+        q_full, a_full = _lookup_full_turn_text_unlocked(cl, key, target, inherited_from=inherited_from)
+        q_clean = transcript_reader.redact_secrets(q_full or "").strip()
+        a_clean = transcript_reader.redact_secrets(a_full or "").strip()
+        sup_note = " (ĐÃ HOÀN TÁC)" if target.get("superseded") else ""
+        header = f"[WebSync Full Turn | {tid} | rev {int(target.get('rev') or 0)}{sup_note}]"
+        body = f"{header}\n\n**Câu hỏi:**\n{q_clean}\n\n**Phản hồi Gemini Web:**\n{a_clean}"
+        if len(body) > cap_chars:
+            body = body[: cap_chars - 24].rstrip() + "\n...[đã rút gọn]"
+        return {
+            "ok": True,
+            "conversation_id": key,
+            "turn_id": tid,
+            "rev": int(target.get("rev") or 0),
+            "text": body,
+        }
+
+
+def search_shared_memory(
+    cid: str,
+    query: str,
+    *,
+    max_results: int = 6,
+    max_chars: int = 6000,
+) -> Dict[str, Any]:
+    """Tìm kiếm chỉ trong phạm vi phiên `conversation_id` trên decisions, turns và lịch sử toàn văn Panel."""
+    key = (cid or "").strip()
+    q_raw = (query or "").strip()
+    if not key or key in ("standalone", "unpinned"):
+        return {"ok": False, "error": "Chưa ghim conversation_id hợp lệ.", "text": ""}
+    if not q_raw:
+        return {"ok": False, "error": "Thiếu từ khóa query cho mode='search'.", "text": ""}
+
+    cap_res = max(1, min(12, int(max_results or 6)))
+    cap_chars = max(800, min(16000, int(max_chars or 6000)))
+    tokens = [tok.lower() for tok in re.split(r"\s+", q_raw) if len(tok.strip()) >= 2]
+    if not tokens:
+        tokens = [q_raw.lower()]
+
+    def _match_score(text: str) -> int:
+        low = (text or "").lower()
+        if q_raw.lower() in low:
+            return len(tokens) + 2
+        return sum(1 for tok in tokens if tok in low)
+
+    def _make_snippet(text: str, max_len: int = 280) -> str:
+        clean = transcript_reader.redact_secrets(text or "")
+        low = clean.lower()
+        pos = low.find(q_raw.lower())
+        if pos < 0:
+            for tok in tokens:
+                pos = low.find(tok)
+                if pos >= 0:
+                    break
+        if pos < 0:
+            return _collapse_ws(clean, max_len)
+        start = max(0, pos - 90)
+        end = min(len(clean), start + max_len)
+        snippet = _collapse_ws(clean[start:end], max_len)
+        if start > 0:
+            snippet = "…" + snippet
+        if end < len(clean):
+            snippet = snippet.rstrip("…") + "…"
+        return snippet
+
+    cl, mem_path = _get_shared_memory_storage_helpers()
+    with cl._FILE_THREAD_LOCK:
+        data = cl._read_json_dict(mem_path)
+        rec = data.get(key)
+        if not isinstance(rec, dict):
+            rec = _lazy_migrate_digest_unlocked(cl, data, key)
+
+        hits: List[Tuple[int, str]] = []
+        seen_keys = set()
+        inherited_from = ""
+
+        if isinstance(rec, dict):
+            inherited_from = str(rec.get("inherited_from") or "")
+            decs = (rec.get("summary_state") or {}).get("decisions") or []
+            for d in decs:
+                if not isinstance(d, dict):
+                    continue
+                dtxt = str(d.get("text") or "")
+                sc = _match_score(dtxt)
+                if sc > 0:
+                    hits.append((sc + 2, f"- **[Quyết định | rev {int(d.get('rev') or 0)}]** {dtxt}"))
+            for t in reversed(list(rec.get("turns") or [])):
+                if not isinstance(t, dict) or t.get("superseded"):
+                    continue
+                blob = " ".join(
+                    [
+                        str(t.get("user_q") or ""),
+                        str(t.get("assistant_digest") or ""),
+                        " ".join(str(f) for f in (t.get("files") or [])),
+                    ]
+                )
+                sc = _match_score(blob)
+                if sc > 0:
+                    tid = str(t.get("turn_id") or "")
+                    seen_keys.add(tid)
+                    hits.append(
+                        (
+                            sc + 1,
+                            f"- **[{tid} | rev {int(t.get('rev') or 0)}]** Q: {t.get('user_q') or ''}\n"
+                            f"  Snippet: {_make_snippet(blob)}",
+                        )
+                    )
+
+        # Tìm mở rộng trong panel_chats_history.json (các lượt cũ đã trôi khỏi ring-buffer 24 lượt)
+        hist_path = cl._PANEL_CHATS_FILE.parent / "panel_chats_history.json"
+        if hist_path.exists():
+            hist_data = cl._read_json_dict(hist_path)
+            for ck in ([key, inherited_from] if inherited_from else [key]):
+                conv_rec = hist_data.get(ck)
+                if not isinstance(conv_rec, dict):
+                    continue
+                threads = conv_rec.get("threads")
+                if not isinstance(threads, dict):
+                    continue
+                for th_id, th in threads.items():
+                    msgs = th.get("messages") if isinstance(th, dict) else None
+                    if not isinstance(msgs, list):
+                        continue
+                    for idx, m in enumerate(msgs):
+                        if not isinstance(m, dict):
+                            continue
+                        txt = str(m.get("text") or "")
+                        sc = _match_score(txt)
+                        if sc > 0:
+                            dedup = f"{ck}:{th_id}:{idx}"
+                            if dedup in seen_keys:
+                                continue
+                            seen_keys.add(dedup)
+                            role_lbl = "User" if m.get("role") == "user" else "Gemini Web"
+                            hits.append(
+                                (
+                                    sc,
+                                    f"- **[Lịch sử {th_id} | {role_lbl}]** {_make_snippet(txt)}",
+                                )
+                            )
+
+        if not hits:
+            return {
+                "ok": True,
+                "conversation_id": key,
+                "count": 0,
+                "text": f"WebSync Search: Không tìm thấy kết quả khớp '{q_raw}' trong phiên #{key[:8]}.",
+            }
+
+        hits.sort(key=lambda item: item[0], reverse=True)
+        top_lines = [h[1] for h in hits[:cap_res]]
+        out_text = transcript_reader.redact_secrets(
+            f"[WebSync Search | phiên #{key[:8]} | query='{q_raw}' | {len(top_lines)} kết quả]\n"
+            + "\n".join(top_lines)
+        )
+        if len(out_text) > cap_chars:
+            out_text = out_text[: cap_chars - 24].rstrip() + "\n...[đã rút gọn]"
+        return {
+            "ok": True,
+            "conversation_id": key,
+            "count": len(top_lines),
+            "text": out_text,
+        }
+
+
+def mark_shared_memory_turns_superseded(
+    cid: str,
+    *,
+    from_msg_ts: int = 0,
+    thread_id: str = "",
+) -> Dict[str, Any]:
+    """Đánh dấu `superseded=True` các lượt Panel bị Hoàn tác (Undo) và tăng `rev += 1` đơn điệu."""
+    key = (cid or "").strip()
+    if not key or key in ("standalone", "unpinned"):
+        return {}
+    cl, mem_path = _get_shared_memory_storage_helpers()
+    now_ts = int(time.time())
+    with cl._FILE_THREAD_LOCK:
+        data = cl._read_json_dict(mem_path)
+        rec = data.get(key)
+        if not isinstance(rec, dict):
+            return {}
+        turns = list(rec.get("turns") or [])
+        changed = False
+        for t in turns:
+            if not isinstance(t, dict) or t.get("superseded"):
+                continue
+            if str(t.get("source") or "panel").lower() != "panel":
+                continue
+            full_ref = t.get("full_ref") if isinstance(t.get("full_ref"), dict) else {}
+            t_tid = str(full_ref.get("thread_id") or t.get("thread_id") or "")
+            t_ts = int(full_ref.get("msg_ts") or 0)
+            if thread_id and t_tid and t_tid != thread_id:
+                continue
+            if from_msg_ts > 0 and t_ts > 0 and t_ts >= from_msg_ts:
+                t["superseded"] = True
+                changed = True
+            elif from_msg_ts <= 0 and (not thread_id or t_tid == thread_id):
+                t["superseded"] = True
+                changed = True
+        if changed:
+            rec["rev"] = int(rec.get("rev") or 0) + 1
+            rec["updated_at"] = now_ts
+            rec["turns"] = turns
+            data[key] = rec
+            try:
+                cl._atomic_write_json(mem_path, data)
+            except Exception:
+                pass
+        return copy.deepcopy(rec)
+
+
+def clone_shared_memory_for_handover(old_cid: str, new_cid: str) -> Dict[str, Any]:
+    """
+    Sao chép độc lập (deep-clone) `summary_state` + tối đa 5 lượt chốt cuối từ `old_cid` sang `new_cid`.
+    Đặt `rev = 1, agy_last_rev = 1` (vì AGY vừa nhận bản handover ở tin nhắn mở đầu) và `web_last_step_index = 0`.
+    An toàn tuyệt đối kể cả khi người dùng xóa phiên cũ trên Antigravity sau đó.
+    """
+    src_key = (old_cid or "").strip()
+    dst_key = (new_cid or "").strip()
+    if not src_key or not dst_key or src_key.lower() == dst_key.lower():
+        return {}
+    cl, mem_path = _get_shared_memory_storage_helpers()
+    now_ts = int(time.time())
+    with cl._FILE_THREAD_LOCK:
+        data = cl._read_json_dict(mem_path)
+        src_rec = data.get(src_key)
+        if not isinstance(src_rec, dict):
+            src_rec = _lazy_migrate_digest_unlocked(cl, data, src_key)
+        if not isinstance(src_rec, dict):
+            return {}
+
+        cloned = _new_shared_memory_record(dst_key, now_ts=now_ts)
+        cloned["inherited_from"] = src_key
+        cloned["rev"] = 1
+        cloned["cursors"]["agy_last_rev"] = 1
+        cloned["cursors"]["agy_last_sync_at"] = now_ts
+        cloned["cursors"]["web_last_step_index"] = 0
+        cloned["summary_state"] = copy.deepcopy(src_rec.get("summary_state") or cloned["summary_state"])
+        if src_rec.get("workspace_roots"):
+            cloned["workspace_roots"] = list(src_rec.get("workspace_roots") or [])[:6]
+        valid_turns = [
+            copy.deepcopy(t)
+            for t in (src_rec.get("turns") or [])
+            if isinstance(t, dict) and not t.get("superseded")
+        ][-5:]
+        for idx, t in enumerate(valid_turns, start=1):
+            t["turn_id"] = f"h_{idx:04d}"
+            t["rev"] = 1
+        cloned["turns"] = valid_turns
+        data[dst_key] = cloned
+        data = _evict_shared_memory_map(data)
+        try:
+            cl._atomic_write_json(mem_path, data)
+        except Exception:
+            pass
+        return copy.deepcopy(cloned)
+
+
+def try_auto_inherit_shared_memory(new_cid: str, first_user_text: str) -> Dict[str, Any]:
+    """
+    Nếu phiên `new_cid` chưa có bộ nhớ chung (`rev == 0`) và tin nhắn đầu chứa tham chiếu chuẩn
+    `conversation://<old_cid>` trỏ tới một phiên cũ còn tồn tại trong `panel_shared_memory.json`
+    (kể cả khi `brain/<old_cid>` đã bị Antigravity xóa), tự động kế thừa `summary_state`.
+    """
+    dst_key = (new_cid or "").strip()
+    if not dst_key or dst_key in ("standalone", "unpinned") or not first_user_text:
+        return {}
+    m = _CONV_REF_URI_RE.search(first_user_text)
+    if not m:
+        return {}
+    old_cid = m.group(1).strip()
+    if not old_cid or old_cid.lower() == dst_key.lower():
+        return {}
+    existing = load_shared_memory(dst_key)
+    if existing and int(existing.get("rev") or 0) > 0:
+        return existing
+    return clone_shared_memory_for_handover(old_cid, dst_key)
+
+
+def format_shared_memory_for_web(cid: str, max_chars: int = MAX_SHARED_SESSION_DIGEST_CHARS) -> str:
+    """Định dạng sổ tay phiên chung từ `panel_shared_memory.json` để bơm sang Gemini Web (fallback digest cũ)."""
+    rec = load_shared_memory(cid)
+    if not rec:
+        return format_shared_digest_block(cid, max_chars=max_chars)
+    ss = rec.get("summary_state") if isinstance(rec.get("summary_state"), dict) else {}
+    turns = [t for t in (rec.get("turns") or []) if isinstance(t, dict) and not t.get("superseded")]
+    if not turns and not ss.get("decisions") and not ss.get("current_goal"):
+        return format_shared_digest_block(cid, max_chars=max_chars)
+
+    lines: List[str] = [f"[SỔ TAY PHIÊN CHUNG (PANEL + MCP)] (Shared Memory rev={int(rec.get('rev') or 0)})"]
+    if rec.get("inherited_from"):
+        lines.append(f"- Kế thừa từ phiên #{str(rec['inherited_from'])[:8]}")
+    if ss.get("current_goal"):
+        lines.append(f"- Mục tiêu: {ss['current_goal']}")
+    decs = [d for d in (ss.get("decisions") or []) if isinstance(d, dict) and d.get("text")]
+    if decs:
+        lines.append("- Quyết định đã chốt: " + " | ".join(str(d["text"]) for d in decs[-5:]))
+    if ss.get("active_files"):
+        lines.append("- Tệp trọng tâm: " + ", ".join(str(f) for f in ss["active_files"][:8]))
+    if ss.get("next_action"):
+        lines.append(f"- Bước tiếp theo: {ss['next_action']}")
+    for t in turns[-MAX_SHARED_DIGEST_ENTRIES:]:
+        src = "Panel" if str(t.get("source") or "panel").lower() == "panel" else "MCP"
+        q_txt = _collapse_ws(transcript_reader.redact_secrets(str(t.get("user_q") or "")), 140)
+        a_txt = _collapse_ws(transcript_reader.redact_secrets(str(t.get("assistant_digest") or "")), 220)
+        files = [str(f) for f in (t.get("files") or []) if f][:4]
+        f_note = f" [tệp: {', '.join(files)}]" if files else ""
+        lines.append(f"- [{src}|r{int(t.get('rev') or 0)}] Q: {q_txt} → A: {a_txt}{f_note}")
+
+    text = transcript_reader.redact_secrets("\n".join(lines).strip())
+    if len(text) > max_chars:
+        text = text[: max(1, max_chars - 14)].rstrip() + "\n...[rút gọn]"
+    return text
+
+
+def clear_shared_memory(cid: str = "", clear_all: bool = False) -> None:
+    cl, mem_path = _get_shared_memory_storage_helpers()
+    with cl._FILE_THREAD_LOCK:
+        if clear_all:
+            if mem_path.exists():
+                try:
+                    cl._atomic_write_json(mem_path, {})
+                except Exception:
+                    pass
+            return
+        key = (cid or "").strip()
+        if not key or not mem_path.exists():
+            return
+        data = cl._read_json_dict(mem_path)
+        if key in data:
+            data.pop(key, None)
+            try:
+                cl._atomic_write_json(mem_path, data)
+            except Exception:
+                pass
+
+
+async def async_load_shared_memory(cid: str) -> Dict[str, Any]:
+    cl, _ = _get_shared_memory_storage_helpers()
+    async with cl.get_persist_lock():
+        return load_shared_memory(cid)
+
+
+async def async_get_shared_memory_sync_badge(cid: str) -> Dict[str, Any]:
+    cl, _ = _get_shared_memory_storage_helpers()
+    async with cl.get_persist_lock():
+        return get_shared_memory_sync_badge(cid)
+
+
+async def async_record_shared_memory_turn(cid: str, **kwargs: Any) -> Dict[str, Any]:
+    cl, _ = _get_shared_memory_storage_helpers()
+    async with cl.get_persist_lock():
+        return record_shared_memory_turn(cid, **kwargs)
+
+
+async def async_update_shared_memory_runtime(cid: str, **kwargs: Any) -> Dict[str, Any]:
+    cl, _ = _get_shared_memory_storage_helpers()
+    async with cl.get_persist_lock():
+        return update_shared_memory_runtime(cid, **kwargs)
+
+
+async def async_pull_shared_memory_delta(cid: str, **kwargs: Any) -> Dict[str, Any]:
+    cl, _ = _get_shared_memory_storage_helpers()
+    async with cl.get_persist_lock():
+        return pull_shared_memory_delta(cid, **kwargs)
+
+
+async def async_get_shared_memory_full_turn(cid: str, turn_id: str, **kwargs: Any) -> Dict[str, Any]:
+    cl, _ = _get_shared_memory_storage_helpers()
+    async with cl.get_persist_lock():
+        return get_shared_memory_full_turn(cid, turn_id, **kwargs)
+
+
+async def async_search_shared_memory(cid: str, query: str, **kwargs: Any) -> Dict[str, Any]:
+    cl, _ = _get_shared_memory_storage_helpers()
+    async with cl.get_persist_lock():
+        return search_shared_memory(cid, query, **kwargs)
+
+
+async def async_mark_shared_memory_turns_superseded(cid: str, **kwargs: Any) -> Dict[str, Any]:
+    cl, _ = _get_shared_memory_storage_helpers()
+    async with cl.get_persist_lock():
+        return mark_shared_memory_turns_superseded(cid, **kwargs)
+
+
+async def async_clone_shared_memory_for_handover(old_cid: str, new_cid: str) -> Dict[str, Any]:
+    cl, _ = _get_shared_memory_storage_helpers()
+    async with cl.get_persist_lock():
+        return clone_shared_memory_for_handover(old_cid, new_cid)
+
+
+async def async_clear_shared_memory(cid: str = "", clear_all: bool = False) -> None:
+    cl, _ = _get_shared_memory_storage_helpers()
+    async with cl.get_persist_lock():
+        clear_shared_memory(cid=cid, clear_all=clear_all)

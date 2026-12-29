@@ -232,6 +232,9 @@ const state = {
   delegationMatrix: null,
   lastPillSignature: "",
   lastPillRiskKey: "",
+  lastPillSyncKey: "",
+  sharedMemorySync: null,
+  hostRuntime: null,
   slashMatrixExpanded: false,
   savePrefsSeq: 0,
   contextHealth: null,
@@ -767,6 +770,12 @@ function applyPayload(payload, { fromPinnedFetch = false, accountOnly = false } 
   if ("session_telemetry" in payload) {
     state.sessionTelemetry = payload.session_telemetry || null;
   }
+  if ("shared_memory_sync" in payload) {
+    state.sharedMemorySync = payload.shared_memory_sync || null;
+  }
+  if ("host_runtime" in payload) {
+    state.hostRuntime = payload.host_runtime || null;
+  }
   if (payload.routing_advisory && typeof payload.routing_advisory === "object") {
     state.routingAdvisory = payload.routing_advisory;
   }
@@ -925,6 +934,12 @@ function applyPayload(payload, { fromPinnedFetch = false, accountOnly = false } 
   if ("session_telemetry" in payload) {
     state.sessionTelemetry = payload.session_telemetry || null;
   }
+  if ("shared_memory_sync" in payload) {
+    state.sharedMemorySync = payload.shared_memory_sync || null;
+  }
+  if ("host_runtime" in payload) {
+    state.hostRuntime = payload.host_runtime || null;
+  }
   if (payload.routing_advisory && typeof payload.routing_advisory === "object") {
     state.routingAdvisory = payload.routing_advisory;
   }
@@ -941,6 +956,7 @@ function applyPayload(payload, { fromPinnedFetch = false, accountOnly = false } 
   if (!state.prefs.attach_pill) {
     state.lastPillSignature = "";
     state.lastPillRiskKey = "";
+    state.lastPillSyncKey = "";
     if (hadPill && state.hostCaps?.updateModelContext) {
       syncComposerPill(false);
     }
@@ -1107,7 +1123,24 @@ function resolvePillRiskWarningLocal(riskContext, selectedModel, thinkingLevel) 
   return { summary, riskKey, level: advisory.overall_level };
 }
 
-function buildPillDirectiveLocal(prefs = state.prefs, riskContext = null) {
+function formatWebSyncLineLocal(syncBadge) {
+  if (!syncBadge || typeof syncBadge !== "object") {
+    return { line: "", syncKey: "" };
+  }
+  const curRev = Number(syncBadge.current_rev || 0);
+  const agyRev = Number(syncBadge.agy_last_rev || 0);
+  const deltaCount = Number(syncBadge.delta_count || 0);
+  if (deltaCount <= 0 || curRev <= agyRev) {
+    return { line: "", syncKey: "" };
+  }
+  const cid = String(syncBadge.conversation_id || "").trim();
+  const cidArg = cid ? `conversation_id="${cid}"` : "";
+  const line = `[WebSync: rev=${curRev} (+${deltaCount} lượt Panel mới). Gọi gemini_web_sync_memory(${cidArg}) nếu cần ngữ cảnh.]`;
+  const syncKey = `${cid}|${curRev}|${agyRev}|${deltaCount}`;
+  return { line, syncKey };
+}
+
+function buildPillDirectiveLocal(prefs = state.prefs, riskContext = null, syncBadge = null) {
   const src = prefs && typeof prefs === "object" ? prefs : {};
   const rawModel = String(src.selected_model || "auto").trim() || "auto";
   const selKey = rawModel.toLowerCase();
@@ -1146,39 +1179,37 @@ function buildPillDirectiveLocal(prefs = state.prefs, riskContext = null) {
 
   const label = `Gemini Web · ${modelInfo.short} (${thinkLabel}) · ${tier.badge}`;
   const description = `Phân quyền ${tier.label} — ${tier.description}`;
-  const cfgNote = `Cấu hình: ${modelInfo.name}, Thinking: ${thinkLabel}.`;
-  const kg4Note =
-    'Chung cho Pill dùng model="panel"; riêng lệnh /kg4 (/g4, kg4:) giữ model="gemini-4", extended_thinking=True.';
-  const boundaryNote =
-    "Giới hạn thực: Gemini Web chỉ suy luận/nghiên cứu và đọc chỉ-đọc; " +
-    "AGY giữ toàn quyền ghi file, chạy shell/test, /browser, /schedule, /compact và điều phối subagent /teamwork.";
+  const metaLine =
+    `Model: ${modelInfo.name} (${thinkLabel}) · Pill dùng model="panel"; ` +
+    `/kg4 giữ model="gemini-4", extended_thinking=True. ` +
+    "Web chỉ-đọc; AGY giữ ghi file, shell/test, /browser, /schedule, /compact, /teamwork.";
 
   let coreRule = "";
   if (normPerm === "low") {
     coreRule =
       "[PILL GEMINI WEB · QUYỀN THẤP (TƯ VẤN)] " +
-      "AGY chủ trì đọc repo, lập kế hoạch, sửa file, gỡ lỗi và chạy test. " +
-      'Chỉ gọi `gemini_web_ask` (`model="panel"`, kèm `conversation_id`, `workspace_dir`) ' +
-      "hoặc `gemini_web_deep_research` khi người dùng yêu cầu, cần nghiên cứu ngoài hoặc tham khảo ý kiến thứ 2.";
+      'AGY chủ trì đọc/sửa/test; chỉ gọi `gemini_web_ask` (`model="panel"`, `conversation_id`, `workspace_dir`) ' +
+      "hoặc `gemini_web_deep_research` khi cần ý kiến thứ 2 hoặc tra cứu ngoài.";
   } else if (normPerm === "medium") {
     coreRule =
       "[PILL GEMINI WEB · QUYỀN TRUNG BÌNH (ĐỒNG DẪN)] " +
-      "Với tác vụ thiết kế, lập kế hoạch, refactor nhiều file hoặc gỡ lỗi phức tạp, " +
-      'hãy gọi `gemini_web_ask` (hoặc `gemini_web_chat` nếu đa lượt; truyền `model="panel"`, `conversation_id`, `workspace_dir`) ' +
-      "để Gemini Web suy luận/viết code mẫu trước khi AGY tinh chỉnh theo repo và sửa file. Sửa nhỏ 1 dòng làm trực tiếp.";
+      "Thiết kế, lập kế hoạch, refactor nhiều file, gỡ lỗi khó: gọi `gemini_web_ask`/`gemini_web_chat` " +
+      '(`model="panel"`, `conversation_id`, `workspace_dir`) xuất patch trước, rồi AGY áp & test. Việc nhỏ làm trực tiếp.';
   } else {
     coreRule =
-      "[PILL GEMINI WEB · QUYỀN CAO (WEB CHỦ TRÌ SUY LUẬN)] " +
-      "Gemini Web là Brain, AGY chỉ là Hands. Với mọi tác vụ không tầm thường, KHÔNG tự suy luận hay tự thiết kế cục bộ: " +
-      "chỉ đọc dữ liệu thô còn thiếu để cung cấp sự thật nền, rồi gọi `gemini_web_ask`/`gemini_web_chat` " +
-      '(`model="panel"`, `conversation_id`, `workspace_dir`). ' +
-      "AGY áp dụng đúng patch/bước Web trả về, bắt buộc chạy build/test thật để kiểm chứng và gửi lại lỗi thô cho Web nếu thất bại.";
+      "[PILL GEMINI WEB · QUYỀN CAO (WEB CHỦ TRÌ)] " +
+      "Web là Brain, AGY là Hands: không tự thiết kế cục bộ cho việc khó — chỉ gom dữ liệu thô thiếu, " +
+      'gọi `gemini_web_ask`/`gemini_web_chat` (`model="panel"`, `conversation_id`, `workspace_dir`), ' +
+      "áp đúng patch & chạy test kiểm chứng.";
   }
 
-  let text = `${coreRule}\n${cfgNote} ${kg4Note}\n${boundaryNote}\nPhân bổ slash: ${summaryLine}`;
+  let text = `${coreRule}\n${metaLine}\nPhân bổ slash: ${summaryLine}`;
   if (cpLen(text) > MAX_PILL_DIRECTIVE_CHARS) {
     text = cpSlice(text, 0, MAX_PILL_DIRECTIVE_CHARS - 1).trimEnd() + "…";
   }
+
+  const { line: websyncLine } = formatWebSyncLineLocal(syncBadge);
+  const websyncReserve = websyncLine ? cpLen(websyncLine) + 1 : 0;
 
   const { summary: riskSummary, level: riskLevel } = resolvePillRiskWarningLocal(
     riskContext,
@@ -1187,7 +1218,7 @@ function buildPillDirectiveLocal(prefs = state.prefs, riskContext = null) {
   );
   if ((riskLevel === "warn" || riskLevel === "critical") && riskSummary) {
     const summaryClean = riskSummary.replace(/\s+/g, " ").trim().replace(/[.\s]+$/, "");
-    const remaining = MAX_PILL_DIRECTIVE_CHARS - cpLen(text) - 1;
+    const remaining = MAX_PILL_DIRECTIVE_CHARS - cpLen(text) - 1 - websyncReserve;
     if (remaining > cpLen("Preflight: …")) {
       const prefix = "Preflight: ";
       const mid = `. ${PREFLIGHT_ACTION_GUIDANCE}`;
@@ -1202,6 +1233,15 @@ function buildPillDirectiveLocal(prefs = state.prefs, riskContext = null) {
         }
       }
       text = `${text}\n${preflightLine}`;
+    }
+  }
+
+  if (websyncLine) {
+    const remWs = MAX_PILL_DIRECTIVE_CHARS - cpLen(text) - 1;
+    if (remWs >= cpLen(websyncLine)) {
+      text = `${text}\n${websyncLine}`;
+    } else if (remWs > 24) {
+      text = `${text}\n${cpSlice(websyncLine, 0, remWs - 1).trimEnd()}…`;
     }
   }
 
@@ -1246,9 +1286,19 @@ function getActivePillRiskContext() {
   return null;
 }
 
+function getActivePillSyncBadge() {
+  if (!state.syncTranscript || !state.pinnedConversationId) return null;
+  const sb = state.sharedMemorySync;
+  if (!sb || typeof sb !== "object") return null;
+  return sb;
+}
+
 function buildPillText() {
   const sig = computePillSignatureLocal(state.prefs);
   const riskContext = getActivePillRiskContext();
+  const syncBadge = getActivePillSyncBadge();
+  const { syncKey } = formatWebSyncLineLocal(syncBadge);
+  const matrixSyncKey = String(state.delegationMatrix?.sync_key || "");
   const selModel = String(state.prefs?.selected_model || "auto").trim().toLowerCase() || "auto";
   const thinkLevel = String(state.prefs?.thinking_level || "high").trim().toLowerCase() || "high";
   const { riskKey, level } = resolvePillRiskWarningLocal(riskContext, selModel, thinkLevel);
@@ -1257,6 +1307,7 @@ function buildPillText() {
   if (
     state.delegationMatrix?.pill_preview &&
     state.delegationMatrix.signature === sig &&
+    matrixSyncKey === syncKey &&
     !isRiskActive &&
     !matrixRiskKey
   ) {
@@ -1265,13 +1316,14 @@ function buildPillText() {
   if (
     state.delegationMatrix?.pill_preview &&
     state.delegationMatrix.signature === sig &&
+    matrixSyncKey === syncKey &&
     isRiskActive &&
     riskKey &&
     matrixRiskKey === riskKey
   ) {
     return state.delegationMatrix.pill_preview;
   }
-  return buildPillDirectiveLocal(state.prefs, riskContext);
+  return buildPillDirectiveLocal(state.prefs, riskContext, syncBadge);
 }
 
 async function syncComposerPill(enable, { force = false } = {}) {
@@ -1280,10 +1332,19 @@ async function syncComposerPill(enable, { force = false } = {}) {
     if (enable) {
       const sig = computePillSignatureLocal(state.prefs);
       const riskContext = getActivePillRiskContext();
+      const syncBadge = getActivePillSyncBadge();
+      const { syncKey } = formatWebSyncLineLocal(syncBadge);
       const selModel = String(state.prefs?.selected_model || "auto").trim().toLowerCase() || "auto";
       const thinkLevel = String(state.prefs?.thinking_level || "high").trim().toLowerCase() || "high";
       const { riskKey } = resolvePillRiskWarningLocal(riskContext, selModel, thinkLevel);
-      if (!force && state.lastPillSignature === sig && state.lastPillRiskKey === riskKey) return;
+      if (
+        !force &&
+        state.lastPillSignature === sig &&
+        state.lastPillRiskKey === riskKey &&
+        state.lastPillSyncKey === syncKey
+      ) {
+        return;
+      }
       const { label, description, text } = buildPillText();
       await app.updateModelContext({
         content: [
@@ -1301,9 +1362,11 @@ async function syncComposerPill(enable, { force = false } = {}) {
       });
       state.lastPillSignature = sig;
       state.lastPillRiskKey = riskKey;
+      state.lastPillSyncKey = syncKey;
     } else {
       state.lastPillSignature = "";
       state.lastPillRiskKey = "";
+      state.lastPillSyncKey = "";
       await app.updateModelContext({ content: [] });
     }
   } catch (err) {
@@ -1900,7 +1963,7 @@ function evaluateRoutingRiskLocal({
       severity: "medium",
       title: `Host Antigravity đang chạy model nặng (${hostLabel})`,
       reason:
-        "Giao Agent lúc này sẽ đốt mạnh quota Antigravity. Khuyên đổi model ở góc dưới trái Antigravity sang Helium (Thấp/TB) hoặc Flash để làm Hands.",
+        "Giao Agent lúc này sẽ đốt mạnh quota Antigravity (Google AI Pro). Khuyên hạ model Antigravity ở góc dưới trái sang Gemini Helium Medium hoặc Hydrogen Medium để làm Hands (giữ nguyên sức mạnh suy luận trên Gemini Web).",
       meta: {
         host_raw_model: hostRawModel,
         host_label: hostLabel,
@@ -2326,6 +2389,12 @@ function applyDirectChatPayload(payload) {
   if ("session_telemetry" in payload) {
     state.sessionTelemetry = payload.session_telemetry || null;
   }
+  if ("shared_memory_sync" in payload) {
+    state.sharedMemorySync = payload.shared_memory_sync || null;
+  }
+  if ("host_runtime" in payload) {
+    state.hostRuntime = payload.host_runtime || null;
+  }
   if (payload.routing_advisory && typeof payload.routing_advisory === "object") {
     state.routingAdvisory = payload.routing_advisory;
   }
@@ -2333,6 +2402,9 @@ function applyDirectChatPayload(payload) {
     state.messages = payload.chat_history;
   } else {
     state.messages.push(msgEntry);
+  }
+  if ("shared_memory_sync" in payload && state.prefs.attach_pill && state.hostCaps?.updateModelContext) {
+    syncComposerPill(true);
   }
 }
 
@@ -2564,6 +2636,7 @@ async function syncHost({ force = false } = {}) {
     const prevAdvisoryKey = state.routingAdvisory
       ? `${state.routingAdvisory.overall_level || ""}|${state.routingAdvisory.snooze_key || ""}`
       : "";
+    const prevSyncKey = formatWebSyncLineLocal(state.sharedMemorySync).syncKey;
     state.sidebar = payload.sidebar || { projects: [], conversations: [] };
     if (Array.isArray(payload.degraded_models)) {
       state.degradedModels = payload.degraded_models;
@@ -2576,6 +2649,12 @@ async function syncHost({ force = false } = {}) {
     }
     if ("session_telemetry" in payload) {
       state.sessionTelemetry = payload.session_telemetry || null;
+    }
+    if ("shared_memory_sync" in payload) {
+      state.sharedMemorySync = payload.shared_memory_sync || null;
+    }
+    if ("host_runtime" in payload) {
+      state.hostRuntime = payload.host_runtime || null;
     }
     if (payload.client_health && typeof payload.client_health === "object") {
       state.clientHealth = payload.client_health;
@@ -2595,6 +2674,7 @@ async function syncHost({ force = false } = {}) {
     const nextAdvisoryKey = state.routingAdvisory
       ? `${state.routingAdvisory.overall_level || ""}|${state.routingAdvisory.snooze_key || ""}`
       : "";
+    const nextSyncKey = formatWebSyncLineLocal(state.sharedMemorySync).syncKey;
     const hm = payload.host_mode || null;
     const degradedKey = state.degradedModels.join(",");
     const key = hm ? `${state.pinnedConversationId}|${hm.raw_model}|${hm.step_index}|${degradedKey}` : "";
@@ -2685,6 +2765,7 @@ async function syncHost({ force = false } = {}) {
       prevWebHealthKey !== nextWebHealthKey ||
       prevClientKey !== nextClientKey ||
       prevAdvisoryKey !== nextAdvisoryKey ||
+      prevSyncKey !== nextSyncKey ||
       prevSidebar !== JSON.stringify(state.sidebar)
     ) {
       renderHostModeBar();
@@ -3209,6 +3290,12 @@ async function revertToUserMessage(userIdx, { restoreToComposer = true } = {}) {
     }
     if (payload?.web_context_health && typeof payload.web_context_health === "object") {
       state.webContextHealth = payload.web_context_health;
+    }
+    if ("shared_memory_sync" in (payload || {})) {
+      state.sharedMemorySync = payload.shared_memory_sync || null;
+      if (state.prefs.attach_pill && state.hostCaps?.updateModelContext) {
+        syncComposerPill(true);
+      }
     }
   } catch {
     state.messages = state.messages.slice(0, userIdx);
@@ -6859,19 +6946,26 @@ function renderHostModeBar() {
   }
   const heavySteps = Number(state.sessionTelemetry?.transcript_metrics?.heavy_steps || 0);
   const hasHeavyHostPressure =
-    heavySteps >= 5 ||
+    heavySteps >= 1 ||
     Boolean(state.sessionTelemetry?.diagnostics?.web_delegation_gap) ||
-    Boolean(ch && Number(ch.usage_pct || 0) >= 35);
+    Boolean(ch && Number(ch.usage_pct || 0) >= 25);
   if (
     isPinned &&
     hm &&
     isHeavyHostModeLocal(hm) &&
-    state.prefs.attach_pill &&
     state.prefs.warn_heavy_host_burn !== false &&
     hasHeavyHostPressure
   ) {
     riskBadges.push(
-      `<span class="risk-pill warn" title="Host Antigravity đang chạy model nặng (${escapeHtml(hm.raw_model || hm.label)}) — đổi model ở góc dưới trái Antigravity xuống Helium/Flash để giảm 60-85% quota">Host nặng · Hạ model AGY</span>`
+      `<span class="risk-pill warn" title="Host Antigravity đang chạy model nặng (${escapeHtml(hm.raw_model || hm.label)}) — khuyên hạ model ở góc dưới trái Antigravity xuống Gemini Helium Medium hoặc Hydrogen Medium để tiết kiệm 70–90% quota Pro (giữ nguyên sức mạnh suy luận trên Gemini Web)">Host nặng · Hạ AGY → Helium/Hydrogen</span>`
+    );
+  }
+  const syncBadge = getActivePillSyncBadge();
+  if (syncBadge && Number(syncBadge.delta_count || 0) > 0) {
+    const dc = Number(syncBadge.delta_count || 0);
+    const rv = Number(syncBadge.current_rev || 0);
+    riskBadges.push(
+      `<span class="ctx-health-pill ok" title="Có ${dc} lượt Panel mới (rev=${rv}) chưa kéo sang Antigravity — khi chuyển sang AGY, Agent sẽ tự thấy tín hiệu [WebSync] và gọi gemini_web_sync_memory để đồng bộ">WebSync: +${dc} mới</span>`
     );
   }
   if (

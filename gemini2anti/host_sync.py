@@ -84,7 +84,11 @@ _EFFORT_LABELS = {
     "xhigh": "Rất cao",
     "extra": "Rất cao",
 }
-_EFFORT_RE = re.compile(r"[-_ ](xhigh|extra|high|medium|low)$", re.I)
+_EFFORT_RE = re.compile(r"[-_ (]+(xhigh|extra|high|medium|low)\)?$", re.I)
+_MODEL_SETTING_CHANGE_RE = re.compile(
+    r"<USER_SETTINGS_CHANGE>[\s\S]*?Model Selection[^.\r\n]*?\bto\s+([A-Za-z0-9 _()./+-]{3,64})",
+    re.IGNORECASE,
+)
 
 
 def _antigravity_root() -> Path:
@@ -140,7 +144,11 @@ def parse_model_id(raw_model: str) -> Dict[str, Any]:
 
 
 def read_host_mode(conversation_id: str) -> Optional[Dict[str, Any]]:
-    """Đọc model/thinking Antigravity đang dùng ở đúng phiên (không bao giờ đọc phiên khác)."""
+    """
+    Đọc model/thinking Antigravity đang dùng ở đúng phiên (không bao giờ đọc phiên khác).
+    Ưu tiên lượt mới nhất trong `transcript.jsonl`: hỗ trợ cả `PLANNER_RESPONSE.model`
+    và `<USER_SETTINGS_CHANGE>` (`Model Selection`) ngay từ Step 0.
+    """
     tp = transcript_reader._transcript_path(conversation_id, full=False)
     if tp is None or not transcript_reader.is_user_conversation(conversation_id):
         return None
@@ -156,22 +164,38 @@ def read_host_mode(conversation_id: str) -> Optional[Dict[str, Any]]:
         return None
 
     for line in reversed(lines):
-        if not line.strip() or "PLANNER_RESPONSE" not in line:
+        if not line.strip():
+            continue
+        has_planner = "PLANNER_RESPONSE" in line
+        has_settings = "USER_SETTINGS_CHANGE" in line and "Model Selection" in line
+        if not has_planner and not has_settings:
             continue
         try:
             obj = json.loads(line)
         except Exception:
             continue
+        if not isinstance(obj, dict):
+            continue
         if (
-            isinstance(obj, dict)
-            and obj.get("source") == "MODEL"
+            obj.get("source") == "MODEL"
             and obj.get("type") == "PLANNER_RESPONSE"
             and isinstance(obj.get("model"), str)
             and obj["model"].strip()
         ):
             info = parse_model_id(obj["model"])
             info["step_index"] = obj.get("step_index")
+            info["source"] = "planner_response"
             return info
+        if obj.get("source") == "USER_EXPLICIT" and obj.get("type") == "USER_INPUT":
+            content = str(obj.get("content") or "")
+            m_set = _MODEL_SETTING_CHANGE_RE.search(content)
+            if m_set:
+                cand = m_set.group(1).strip().rstrip(".,;:")
+                if cand and cand.lower() != "none":
+                    info = parse_model_id(cand)
+                    info["step_index"] = obj.get("step_index")
+                    info["source"] = "user_settings_change"
+                    return info
     return None
 
 
@@ -424,9 +448,18 @@ def _scan_context_health_stream(f: Any, acc: Dict[str, Any], fast_large: bool) -
         if not line or not line.strip():
             continue
         last_non_empty = line
-        if fast_large and acc["pending_slash_step"] < 0 and "CHECKPOINT" not in line and "/compact" not in line:
+        is_planner_tok_line = ("PLANNER_RESPONSE" in line) and ("input_tokens" in line or "cache_read_tokens" in line)
+        if (
+            fast_large
+            and acc["pending_slash_step"] < 0
+            and "CHECKPOINT" not in line
+            and "/compact" not in line
+            and not is_planner_tok_line
+        ):
             acc["active_steps"] += 1
             acc["active_chars"] += len(line)
+            if acc.get("exact_planner_tokens", 0) > 0:
+                acc["chars_since_planner"] = int(acc.get("chars_since_planner") or 0) + len(line)
             m_step = _STEP_IDX_RE.search(line[:200])
             if m_step:
                 acc["latest_step_index"] = int(m_step.group(1))
@@ -437,6 +470,8 @@ def _scan_context_health_stream(f: Any, acc: Dict[str, Any], fast_large: bool) -
             if fast_large:
                 acc["active_steps"] += 1
                 acc["active_chars"] += len(line)
+                if acc.get("exact_planner_tokens", 0) > 0:
+                    acc["chars_since_planner"] = int(acc.get("chars_since_planner") or 0) + len(line)
             continue
         if not isinstance(obj, dict):
             continue
@@ -452,22 +487,31 @@ def _scan_context_health_stream(f: Any, acc: Dict[str, Any], fast_large: bool) -
             acc["last_checkpoint_step"] = acc["latest_step_index"]
             acc["active_chars"] = 0
             acc["active_steps"] = 0
+            acc["exact_planner_tokens"] = 0
+            acc["chars_since_planner"] = 0
             acc["pending_slash_step"] = -1
             acc["slash_literal_step"] = -1
             continue
         acc["active_steps"] += 1
         acc["active_chars"] += len(line)
-        if last_source == "USER_EXPLICIT" and last_type == "USER_INPUT":
-            user_txt = transcript_reader._extract_user_text(str(obj.get("content") or ""))
-            if user_txt.strip().lower() == "/compact":
-                acc["pending_slash_step"] = acc["latest_step_index"]
-        elif (
-            acc["pending_slash_step"] >= 0
-            and last_source == "MODEL"
-            and last_type == "PLANNER_RESPONSE"
-        ):
-            acc["slash_literal_step"] = acc["pending_slash_step"]
-            acc["pending_slash_step"] = -1
+        if last_source == "MODEL" and last_type == "PLANNER_RESPONSE":
+            in_tok = _safe_nonneg_int(obj.get("input_tokens"))
+            cache_tok = _safe_nonneg_int(obj.get("cache_read_tokens"))
+            if in_tok + cache_tok > 0:
+                acc["exact_planner_tokens"] = in_tok + cache_tok
+                acc["chars_since_planner"] = 0
+            elif acc.get("exact_planner_tokens", 0) > 0:
+                acc["chars_since_planner"] = int(acc.get("chars_since_planner") or 0) + len(line)
+            if acc["pending_slash_step"] >= 0:
+                acc["slash_literal_step"] = acc["pending_slash_step"]
+                acc["pending_slash_step"] = -1
+        else:
+            if acc.get("exact_planner_tokens", 0) > 0:
+                acc["chars_since_planner"] = int(acc.get("chars_since_planner") or 0) + len(line)
+            if last_source == "USER_EXPLICIT" and last_type == "USER_INPUT":
+                user_txt = transcript_reader._extract_user_text(str(obj.get("content") or ""))
+                if user_txt.strip().lower() == "/compact":
+                    acc["pending_slash_step"] = acc["latest_step_index"]
 
     if fast_large and last_non_empty:
         try:
@@ -543,6 +587,8 @@ def read_context_health(conversation_id: str, threshold_pct: int = 75) -> Option
         acc = {
             "active_chars": 0,
             "active_steps": 0,
+            "exact_planner_tokens": 0,
+            "chars_since_planner": 0,
             "checkpoint_count": 0,
             "last_checkpoint_step": -1,
             "latest_step_index": -1,
@@ -566,7 +612,14 @@ def read_context_health(conversation_id: str, threshold_pct: int = 75) -> Option
         _CONTEXT_HEALTH_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, head_sig, dict(raw))
 
     thr = max(40, min(95, int(threshold_pct or 75)))
-    estimated_tokens = int(math.ceil(raw["active_chars"] / 4.0))
+    exact_tok = int(raw.get("exact_planner_tokens") or 0)
+    if exact_tok > 0:
+        estimated_tokens = exact_tok + int(math.ceil(int(raw.get("chars_since_planner") or 0) / 4.0))
+        context_source = "exact_plus_delta"
+    else:
+        estimated_tokens = int(math.ceil(raw["active_chars"] / 4.0))
+        context_source = "chars_estimate"
+    remaining_tokens = max(0, int(raw["ceiling_tokens"]) - estimated_tokens)
     usage_pct = min(100.0, round((estimated_tokens * 100.0) / float(raw["ceiling_tokens"]), 1))
     near_limit = bool(usage_pct >= thr)
     level = "critical" if usage_pct >= 88.0 else ("warn" if near_limit else "ok")
@@ -574,6 +627,8 @@ def read_context_health(conversation_id: str, threshold_pct: int = 75) -> Option
         "conversation_id": conversation_id,
         "usage_pct": usage_pct,
         "estimated_tokens": estimated_tokens,
+        "remaining_tokens": remaining_tokens,
+        "context_source": context_source,
         "ceiling_tokens": raw["ceiling_tokens"],
         "active_steps": raw["active_steps"],
         "checkpoint_count": raw["checkpoint_count"],
@@ -771,3 +826,224 @@ def read_session_telemetry(
         "panel_metrics": panel_metrics,
         "diagnostics": diagnostics,
     }
+
+
+def _read_summary_runtime_row(conversation_id: str) -> Dict[str, Any]:
+    """Đọc trạng thái thời gian thực từ `conversation_summaries.db` (chỉ-đọc, an toàn với mọi phiên bản schema)."""
+    cid = (conversation_id or "").strip()
+    if not cid or not transcript_reader._CONV_ID_RE.fullmatch(cid):
+        return {}
+    db_path = _antigravity_root() / "conversation_summaries.db"
+    if not db_path.is_file():
+        return {}
+    con = None
+    try:
+        con = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=0.5)
+        con.row_factory = sqlite3.Row
+        cols = {
+            str(r[1])
+            for r in con.execute("PRAGMA table_info(conversation_summaries)").fetchall()
+            if len(r) > 1
+        }
+        wanted = [
+            c
+            for c in (
+                "title",
+                "status",
+                "not_fully_idle",
+                "has_waiting_steps",
+                "killed",
+                "step_count",
+                "agent_name",
+                "coordinator",
+            )
+            if c in cols
+        ]
+        if not wanted:
+            return {}
+        row = con.execute(
+            f"SELECT {', '.join(wanted)} FROM conversation_summaries WHERE conversation_id = ? LIMIT 1",
+            (cid,),
+        ).fetchone()
+        return dict(row) if row is not None else {}
+    except Exception:
+        return {}
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
+
+
+def _read_annotation_flags(conversation_id: str) -> Dict[str, Any]:
+    p = _antigravity_root() / "annotations" / f"{conversation_id}.pbtxt"
+    try:
+        txt = p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    return {
+        "plan_execute": bool(re.search(r"\bplan_execute:\s*true\b", txt)),
+        "archived": bool(re.search(r"\barchived:\s*true\b", txt)),
+    }
+
+
+def read_host_runtime_state(
+    conversation_id: str,
+    *,
+    panel_chats: Optional[List[Dict[str, Any]]] = None,
+    web_quota: Optional[Dict[str, Any]] = None,
+    threshold_pct: int = 75,
+) -> Optional[Dict[str, Any]]:
+    """
+    Hợp nhất dữ liệu thực tế (chỉ-đọc, KHÔNG sinh dữ liệu ảo) về trạng thái Antigravity cho Bộ não thứ 2:
+    - Model đang chọn (`PLANNER_RESPONSE.model` + `<USER_SETTINGS_CHANGE>`),
+    - Trạng thái thực thi (`conversation_summaries.db`: RUNNING/IDLE/waiting/coordinator),
+    - Ngữ cảnh & token còn lại (`exact_plus_delta` hoặc `chars_estimate`),
+    - Tổng token tiêu thụ trong phiên (`quota_visibility="session_consumption_only"` — không bịa `View Usage`).
+    """
+    import hashlib
+
+    cid = (conversation_id or "").strip()
+    if not cid or not transcript_reader.is_user_conversation(cid):
+        return None
+
+    hm = read_host_mode(cid)
+    ch = read_context_health(cid, threshold_pct=threshold_pct)
+    tel = read_session_telemetry(cid, panel_chats=panel_chats)
+    srow = _read_summary_runtime_row(cid)
+    aflags = _read_annotation_flags(cid)
+
+    raw_status = str(srow.get("status") or "").strip()
+    if "RUNNING" in raw_status.upper() or bool(srow.get("not_fully_idle")):
+        run_status = "RUNNING"
+    elif raw_status:
+        run_status = "IDLE"
+    else:
+        run_status = "UNKNOWN"
+
+    has_waiting = bool(srow.get("has_waiting_steps"))
+    is_coordinator = bool(srow.get("coordinator")) or (
+        isinstance(hm, dict) and hm.get("family") == "orchestrator"
+    )
+    model_raw = str((hm or {}).get("raw_model") or "")
+    model_label = str((hm or {}).get("label") or "Chưa xác định")
+    effort_label = str((hm or {}).get("effort_label") or "")
+    if effort_label:
+        model_label = f"{model_label} ({effort_label})"
+    is_heavy_host = bool((hm or {}).get("is_heavy_host")) or is_coordinator
+
+    ctx_used = int((ch or {}).get("estimated_tokens") or 0)
+    ctx_ceil = int((ch or {}).get("ceiling_tokens") or FULL_TRANSCRIPT_CEILING_TOKENS)
+    ctx_rem = int((ch or {}).get("remaining_tokens") if ch and "remaining_tokens" in ch else max(0, ctx_ceil - ctx_used))
+    ctx_pct = float((ch or {}).get("usage_pct") or 0.0)
+    ctx_source = str((ch or {}).get("context_source") or "chars_estimate")
+
+    tm = (tel or {}).get("transcript_metrics") or {}
+    session_tokens_total = {
+        "fresh_input": int(tm.get("fresh_input_tokens") or 0),
+        "cache_read": int(tm.get("cache_read_tokens") or 0),
+        "output": int(tm.get("output_tokens") or 0),
+        "heavy_steps": int(tm.get("heavy_steps") or 0),
+        "planner_steps": int(tm.get("planner_steps") or 0),
+    }
+
+    title = str(srow.get("title") or "").strip()
+    if not title:
+        meta = transcript_reader.get_conversation_meta(cid)
+        title = str((meta or {}).get("title") or "").strip()
+    current_task_summary = " ".join(transcript_reader.redact_secrets(title).split())[:120]
+
+    wq_clean: Dict[str, Any] = {}
+    if isinstance(web_quota, dict):
+        c5h = (web_quota.get("current_5h") or {}).get("left_pct")
+        wk = (web_quota.get("weekly") or {}).get("left_pct")
+        if c5h is not None:
+            wq_clean["current_5h_left_pct"] = c5h
+        if wk is not None:
+            wq_clean["weekly_left_pct"] = wk
+
+    pct_bucket = int(ctx_pct // 10)
+    sig_src = (
+        f"{model_raw}|{is_heavy_host}|{is_coordinator}|{run_status}|"
+        f"{has_waiting}|{pct_bucket}|{bool((ch or {}).get('near_limit'))}"
+    )
+    state_hash = hashlib.sha256(sig_src.encode("utf-8")).hexdigest()[:10]
+
+    return {
+        "conversation_id": cid,
+        "model_raw": model_raw,
+        "model_label": model_label,
+        "is_heavy_host": is_heavy_host,
+        "is_coordinator": is_coordinator,
+        "plan_execute": bool(aflags.get("plan_execute")),
+        "run_status": run_status,
+        "has_waiting_steps": has_waiting,
+        "context_used_tokens": ctx_used,
+        "context_remaining_tokens": ctx_rem,
+        "context_ceiling_tokens": ctx_ceil,
+        "context_usage_pct": ctx_pct,
+        "context_source": ctx_source,
+        "session_tokens_total": session_tokens_total,
+        "quota_visibility": "session_consumption_only",
+        "current_task_summary": current_task_summary,
+        "web_quota": wq_clean,
+        "state_hash": state_hash,
+    }
+
+
+def format_host_runtime_block(runtime_state: Optional[Dict[str, Any]]) -> str:
+    """
+    Sinh khối `[BỘ NÃO THỨ 2 · HOST AGY]` cực gọn (~45-65 token) từ dữ liệu thực tế.
+    Nguyên tắc: tối ưu tiết kiệm token AGY, chỉ khuyên hạ model AGY (Helium/Hydrogen) khi AGY
+    đang dùng model nặng cho việc đơn giản/áp patch; tuyệt đối không khuyên hạ model Web.
+    """
+    if not isinstance(runtime_state, dict) or not runtime_state.get("conversation_id"):
+        return ""
+    model_lbl = str(runtime_state.get("model_label") or "Chưa xác định")
+    heavy_tag = " [Nặng]" if runtime_state.get("is_heavy_host") else ""
+    coord_tag = " · Orchestrator" if runtime_state.get("is_coordinator") else ""
+    status = str(runtime_state.get("run_status") or "UNKNOWN")
+    if runtime_state.get("has_waiting_steps"):
+        status += " (chờ duyệt)"
+
+    used_k = round(int(runtime_state.get("context_used_tokens") or 0) / 1000.0, 1)
+    ceil_k = round(int(runtime_state.get("context_ceiling_tokens") or FULL_TRANSCRIPT_CEILING_TOKENS) / 1000.0, 0)
+    rem_k = round(int(runtime_state.get("context_remaining_tokens") or 0) / 1000.0, 1)
+    pct = float(runtime_state.get("context_usage_pct") or 0.0)
+
+    st = runtime_state.get("session_tokens_total") or {}
+    tot_k = round(
+        (int(st.get("fresh_input") or 0) + int(st.get("cache_read") or 0) + int(st.get("output") or 0)) / 1000.0,
+        1,
+    )
+    heavy_steps = int(st.get("heavy_steps") or 0)
+
+    parts = [
+        f"Model AGY: {model_lbl}{heavy_tag}{coord_tag}",
+        f"Trạng thái: {status}",
+        f"Ngữ cảnh AGY: {pct:g}% (~{used_k:g}k/{int(ceil_k)}k, còn ~{rem_k:g}k)",
+        f"Tiêu thụ phiên: {tot_k:g}k tok ({heavy_steps} bước nặng; chỉ đo cấp phiên)",
+    ]
+    task_sum = str(runtime_state.get("current_task_summary") or "").strip()
+    if task_sum:
+        parts.append(f"Việc: {task_sum}")
+    wq = runtime_state.get("web_quota") or {}
+    if wq:
+        w_bits = []
+        if "current_5h_left_pct" in wq:
+            w_bits.append(f"5h {wq['current_5h_left_pct']}%")
+        if "weekly_left_pct" in wq:
+            w_bits.append(f"Week {wq['weekly_left_pct']}%")
+        if w_bits:
+            parts.append("Quota Web: " + " / ".join(w_bits))
+
+    guidance = (
+        "Vai trò Bộ não thứ 2: xuất Patch-First/Unified Diff cô đọng kèm lệnh test tối thiểu để tiết kiệm token AGY."
+    )
+    if runtime_state.get("is_heavy_host"):
+        guidance += (
+            " AGY đang chạy model nặng — nếu tác vụ hiện tại đơn giản hoặc chỉ áp patch sẵn, "
+            "thêm 1 dòng nhắc người dùng hạ model AGY sang Gemini Helium/Hydrogen Medium để tiết kiệm quota Pro."
+        )
+    return f"[BỘ NÃO THỨ 2 · HOST AGY] {' | '.join(parts)}.\n{guidance}"

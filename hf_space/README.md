@@ -21,10 +21,11 @@ tags:
 MCP Server + offline strict-CSP UI Panel and built-in 0-token OpenAI-compatible bridge (`http://127.0.0.1:8781/v1`) connecting **Google Gemini Web** with **Google Antigravity** (IDE, App & CLI).
 
 ### Highlights (`v0.5.1` + latest `main`)
-- **4-Layer Web Context Anti-Overflow:** Ephemeral tool scratchpad, double-echo suppression, 75% rolling epoch, and shared session digest.
+- **Shared Memory Store + Monotonic `rev` + Lazy Delta Pull (`gemini_web_sync_memory`):** Two-way coordination between Gemini Web Panel and Antigravity (`delta` / `full_turn` / `search`), 0 extra Pill characters when synced, ~15–22 token `[WebSync]` signal only for unread Panel turns, echo suppression, and handover/deletion-safe `summary_state` cloning.
+- **Second-Brain Runtime Awareness & Antigravity-First Quota Optimization:** Feeds Gemini Web real verified local Antigravity telemetry (Step-0 `<USER_SETTINGS_CHANGE>` & `PLANNER_RESPONSE.model`, `conversation_summaries.db` `RUNNING`/`IDLE` status, exact `input_tokens + cache_read_tokens` + delta context tracking) while recommending lowering Antigravity's host model (`Gemini Helium/Hydrogen Medium`) and keeping full reasoning power on Gemini Web.
+- **Compact Pill Mode & 5-Layer Context Anti-Overflow:** Cuts passive Antigravity Pill tokens by ~40–50%, paired with ephemeral tool scratchpads, double-echo suppression, 75% rolling epoch rotation, and shared session memory.
 - **Unified 6-Item Add Context Menu:** `Files`, `Folder`, `Mentions`, `Actions`, `Browser`, and `Drive` with strict read-only sandbox & secret redaction.
-- **Quota-Reduction Suite:** Patch-First Unified Diff contract, Heavy-Host burn guard (with Settings toggle), read-only Session Telemetry, and Git-aware 1-click handover.
-- **Neon Stream Preflight Guard & Durable Checkpoint/Resume:** `>= 45%` safe context threshold, atomic `cursor_offset` + `input_hash` checkpoints, and overlap stitching.
+- **Neon Stream Preflight Guard, 300s Watchdog Diagnostics & 1-Click Auth Recovery:** `>= 45%` safe context threshold, atomic `cursor_offset` + `input_hash` checkpoints, overlap stitching, cookie-cache invalidation, and 1-click Gemini Web re-authentication.
 - **HTTP/2 Idle Keepalive & Persisted Mirror Mode:** Non-blocking background idle recycle, 1-click connection refresh, and persisted `Đồng bộ` Host mirror mode.
 
 - **GitHub:** https://github.com/tanvse161507/gemini-web-mcp-bridge

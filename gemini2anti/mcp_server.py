@@ -266,6 +266,20 @@ from gemini2anti.web_context_budget import (
     async_copy_shared_digest,
     async_clear_shared_digest,
     format_shared_digest_block,
+    async_load_shared_memory,
+    async_get_shared_memory_sync_badge,
+    async_record_shared_memory_turn,
+    async_update_shared_memory_runtime,
+    async_pull_shared_memory_delta,
+    async_get_shared_memory_full_turn,
+    async_search_shared_memory,
+    async_mark_shared_memory_turns_superseded,
+    async_clone_shared_memory_for_handover,
+    async_clear_shared_memory,
+    format_shared_memory_for_web,
+    get_shared_memory_sync_badge,
+    load_shared_memory,
+    try_auto_inherit_shared_memory,
 )
 
 # Cấu hình logging
@@ -990,6 +1004,11 @@ def _safe_status_payload_from_ctx_state(
         1 for m in chat_hist if isinstance(m, dict) and m.get("role") == "user"
     )
     sync_on = ctx_state.get("pin_status") != "unpinned"
+    sync_badge = (
+        get_shared_memory_sync_badge(conv_key)
+        if (sync_on and conv_key and conv_key not in ("standalone", "unpinned"))
+        else None
+    )
     routing_advisory = _evaluate_baseline_advisory(
         prefs,
         action="direct_chat",
@@ -1017,7 +1036,12 @@ def _safe_status_payload_from_ctx_state(
         "default_model": status.get("default_model", "gemini-4"),
         "usage_summary": usage_summary,
         "prefs": prefs,
-        "delegation_matrix": get_delegation_matrix_payload(prefs, risk_context=routing_advisory),
+        "delegation_matrix": get_delegation_matrix_payload(
+            prefs,
+            risk_context=routing_advisory,
+            sync_badge=sync_badge,
+        ),
+        "shared_memory_sync": sync_badge,
         "recent_conversations": ctx_state["recent_conversations"],
         "active_conversation": ac,
         "pin_status": ctx_state["pin_status"],
@@ -1160,6 +1184,11 @@ async def _build_panel_payload(
             web_context_health=web_context_health,
             session_telemetry=session_telemetry,
         )
+        sync_badge_err = (
+            get_shared_memory_sync_badge(conv_key)
+            if (sync_on and conv_key and conv_key not in ("standalone", "unpinned"))
+            else None
+        )
         payload = {
             "bridge_version": BRIDGE_VERSION,
             "status": "error",
@@ -1176,7 +1205,12 @@ async def _build_panel_payload(
             "available_models": [],
             "default_model": "gemini-4",
             "prefs": prefs,
-            "delegation_matrix": get_delegation_matrix_payload(prefs, risk_context=routing_advisory),
+            "delegation_matrix": get_delegation_matrix_payload(
+                prefs,
+                risk_context=routing_advisory,
+                sync_badge=sync_badge_err,
+            ),
+            "shared_memory_sync": sync_badge_err,
             "recent_conversations": ctx_state["recent_conversations"],
             "active_conversation": ctx_state["active_conversation"],
             "pin_status": ctx_state["pin_status"],
@@ -1366,6 +1400,8 @@ async def app_sync_host(conversation_id: str = "") -> mcp_types.CallToolResult:
     host_mode = None
     context_health = None
     session_telemetry = None
+    host_runtime = None
+    sync_badge = None
     pinned_id = ""
     if cid and cid.lower() not in ("auto", "unpinned", "none", "off"):
         res = await asyncio.to_thread(resolve_conversation_id_strict, cid)
@@ -1381,6 +1417,13 @@ async def app_sync_host(conversation_id: str = "") -> mcp_types.CallToolResult:
             session_telemetry = await asyncio.to_thread(
                 host_sync.read_session_telemetry, pinned_id, panel_hist
             )
+            host_runtime = await asyncio.to_thread(
+                host_sync.read_host_runtime_state,
+                pinned_id,
+                panel_chats=panel_hist,
+                threshold_pct=int(prefs.get("compact_threshold_pct", 75)),
+            )
+            sync_badge = await async_get_shared_memory_sync_badge(pinned_id)
     ch = _get_bridge_client_health_safe()
     _maybe_schedule_bg_client_recycle(ch)
     degraded = bridge.list_degraded_models()
@@ -1410,6 +1453,8 @@ async def app_sync_host(conversation_id: str = "") -> mcp_types.CallToolResult:
             "bridge_version": BRIDGE_VERSION,
             "ok": True,
             "host_mode": host_mode,
+            "host_runtime": host_runtime,
+            "shared_memory_sync": sync_badge,
             "context_health": context_health,
             "web_context_health": web_context_health,
             "session_telemetry": session_telemetry,
@@ -1727,7 +1772,7 @@ async def _build_session_handover_payload(conv_id: str) -> Dict[str, Any]:
     panel_hist = await async_load_panel_chat_history(pinned_id)
     telemetry = await asyncio.to_thread(host_sync.read_session_telemetry, pinned_id, panel_hist)
     panel_block = _format_prior_panel_history(panel_hist, max_messages=6, max_chars=1200)
-    shared_digest_block = await asyncio.to_thread(format_shared_digest_block, pinned_id, 1200)
+    shared_digest_block = await asyncio.to_thread(format_shared_memory_for_web, pinned_id, 1200)
 
     sections: List[str] = [
         f"### Bàn giao ngữ cảnh gọn từ phiên #{short_id} ({title})",
@@ -1854,6 +1899,7 @@ async def app_finalize_new_session_handover(
     if ws_roots:
         await async_save_session_workspaces(new_cid, ws_roots)
     await async_copy_shared_digest(old_cid, new_cid)
+    await async_clone_shared_memory_for_handover(old_cid, new_cid)
 
     max_wait = min(max(0.0, float(wait_sec)), 8.0)
     deadline = time.monotonic() + max_wait
@@ -1914,6 +1960,7 @@ async def app_finalize_new_session_handover(
         "chat_threads": (ctx_state.get("thread_state") or {}).get("threads") or [],
         "degraded_models": bridge.list_degraded_models(),
         "context_health": context_health,
+        "shared_memory_sync": await async_get_shared_memory_sync_badge(new_cid),
         "viewed_conversation_id": viewed_cid,
         "viewed_conversation_source": str(viewed_info.get("source") or ""),
         "viewed_annotation_ns": int(viewed_info.get("ann_view_ns") or 0),
@@ -2952,13 +2999,49 @@ async def _execute_direct_chat_core(
                 pass
 
     snap_meta: Dict[str, Any] = {}
+    runtime_state: Optional[Dict[str, Any]] = None
     if active_conv:
         _emit_live("preparing", f"Đang đọc ngữ cảnh phiên #{active_conv['short_id']}...")
         saved_ws = await async_load_session_workspaces(conv_key)
         prev_step = bridge.get_synced_step(eff_session_id)
         use_compact_rollover_delta = bool(will_epoch_rollover and not will_reset_remote and prev_step is not None)
         is_initial = False if use_compact_rollover_delta else (will_reset_remote or (prev_step is None))
-        shared_digest_txt = await asyncio.to_thread(format_shared_digest_block, conv_key)
+
+        def _prep_second_brain_and_memory() -> Tuple[str, str, Optional[Dict[str, Any]]]:
+            mem_rec = load_shared_memory(conv_key)
+            if not mem_rec or int(mem_rec.get("rev") or 0) == 0:
+                first_turns, _ = read_conversation_turns(
+                    conv_key,
+                    min_step_index=-1,
+                    max_turns=2,
+                    max_chars=1200,
+                    include_tools=False,
+                    suppress_web_echo=True,
+                )
+                first_u = next(
+                    (str(t.get("text") or "") for t in first_turns if t.get("role") == "Người dùng"),
+                    "",
+                )
+                if first_u:
+                    inherited = try_auto_inherit_shared_memory(conv_key, first_u)
+                    if inherited:
+                        mem_rec = inherited
+            rt_state = host_sync.read_host_runtime_state(
+                conv_key,
+                threshold_pct=int(prefs.get("compact_threshold_pct", 75)),
+            )
+            prev_hash = str(((mem_rec or {}).get("host_snapshot") or {}).get("state_hash") or "")
+            new_hash = str((rt_state or {}).get("state_hash") or "")
+            want_rt_block = bool(
+                rt_state and (is_initial or use_compact_rollover_delta or not prev_hash or new_hash != prev_hash)
+            )
+            rt_block = host_sync.format_host_runtime_block(rt_state) if want_rt_block else ""
+            sd_txt = format_shared_memory_for_web(conv_key)
+            return sd_txt, rt_block, rt_state
+
+        shared_digest_txt, host_runtime_block, runtime_state = await asyncio.to_thread(
+            _prep_second_brain_and_memory
+        )
 
         def _prep_session_context() -> Tuple[SafeSessionReader, str, List[str], List[Dict[str, Any]], Dict[str, Any]]:
             ws_roots = discover_session_workspaces(conv_key, explicit_dirs=saved_ws or None)
@@ -2977,6 +3060,7 @@ async def _execute_direct_chat_core(
                 is_initial=is_initial,
                 suppress_web_echo=True,
                 shared_digest_block=shared_digest_txt if (is_initial or use_compact_rollover_delta) else "",
+                host_runtime_block=host_runtime_block,
                 include_readonly_appendix=use_compact_rollover_delta,
             )
             return r, att_txt, att_bins, att_items, sn
@@ -3242,6 +3326,7 @@ async def _execute_direct_chat_core(
             assistant_entry["input_hash"] = input_hash
         saved_chats = await async_append_panel_chat_exchange(conv_key, user_entry, assistant_entry)
         tstate = await async_list_panel_chat_threads(conv_key)
+        sync_badge_after = None
         if active_conv:
             await async_update_shared_digest(
                 conv_key,
@@ -3252,6 +3337,22 @@ async def _execute_direct_chat_core(
                 last_step_index=latest_step,
                 workspace_roots=snap_meta.get("workspace_roots") or [],
             )
+            await async_record_shared_memory_turn(
+                conv_key,
+                source="panel",
+                question=message,
+                answer=reply_text,
+                inspected_items=inspected_items,
+                last_step_index=latest_step,
+                workspace_roots=snap_meta.get("workspace_roots") or [],
+                thread_id=str(tstate.get("active_thread_id") or ""),
+                msg_ts=int(assistant_entry.get("ts") or 0),
+                model=effective_model,
+                patch_readiness=str((patch_readiness or {}).get("readiness") or ""),
+                target_files=list((patch_readiness or {}).get("target_files") or []),
+                host_snapshot=runtime_state,
+            )
+            sync_badge_after = await async_get_shared_memory_sync_badge(conv_key)
         web_context_health = res.get("web_context_health") or _get_panel_web_health(conv_key, saved_chats)
 
         payload: Dict[str, Any] = {
@@ -3275,6 +3376,7 @@ async def _execute_direct_chat_core(
             "is_new_empty": tstate["is_new_empty"],
             "chat_threads": tstate["threads"],
             "web_context_health": web_context_health,
+            "shared_memory_sync": sync_badge_after,
             "epoch_rolled_over": bool(res.get("epoch_rolled_over")),
             "patch_readiness": patch_readiness,
         }
@@ -3681,8 +3783,15 @@ async def app_revert_chat(
             bridge._web_budget.reset(eff_session_id)
     web_context_health = _get_panel_web_health(conv_key, rev["kept"])
     tstate = await async_list_panel_chat_threads(conv_key)
-
     target_user = rev.get("target_user") or {}
+    sync_badge_rev = None
+    if rev["found"] and conv_key and conv_key not in ("standalone", "unpinned"):
+        await async_mark_shared_memory_turns_superseded(
+            conv_key,
+            from_msg_ts=int(target_user.get("ts") or 0),
+            thread_id=str(tstate.get("active_thread_id") or ""),
+        )
+        sync_badge_rev = await async_get_shared_memory_sync_badge(conv_key)
     return mcp_types.CallToolResult(
         content=[
             mcp_types.TextContent(
@@ -3705,6 +3814,7 @@ async def app_revert_chat(
             "is_new_empty": tstate["is_new_empty"],
             "chat_threads": tstate["threads"],
             "web_context_health": web_context_health,
+            "shared_memory_sync": sync_badge_rev,
             "conv_key": conv_key,
         },
     )
@@ -3859,6 +3969,7 @@ async def app_clear_chat_history(
                 await _cancel_active_jobs_for_conv(ck)
         cleared = await async_clear_all_panel_chat_histories()
         await async_clear_shared_digest(clear_all=True)
+        await async_clear_shared_memory(clear_all=True)
         for sid in list(bridge._sessions.keys()):
             if sid.startswith("panel_"):
                 await bridge.reset_session(session_id=sid)
@@ -3891,6 +4002,7 @@ async def app_clear_chat_history(
     remote_cids = await async_clear_panel_chat_history(conv_key)
     if conv_key and conv_key not in ("standalone", "unpinned"):
         await async_clear_shared_digest(cid=conv_key)
+        await async_clear_shared_memory(cid=conv_key)
     await bridge.reset_session(session_id=eff_session_id)
     remote_deleted = []
     if delete_remote and remote_cids:
@@ -3981,6 +4093,7 @@ async def app_reset_chat(
     await async_clear_panel_chat_history(conv_key)
     if conv_key and conv_key not in ("standalone", "unpinned"):
         await async_clear_shared_digest(cid=conv_key)
+        await async_clear_shared_memory(cid=conv_key)
     success = await bridge.reset_session(session_id=eff_session_id)
     return mcp_types.CallToolResult(
         content=[mcp_types.TextContent(type="text", text="Reset done")],
@@ -4380,21 +4493,29 @@ async def gemini_web_ask(
                 )
                 reader = SafeSessionReader(bound_cid, workspace_roots=ws_roots)
                 digest = await async_load_shared_digest(bound_cid)
-                digest_txt = await asyncio.to_thread(format_shared_digest_block, bound_cid)
+                mem_ask = await async_load_shared_memory(bound_cid)
+                digest_txt = await asyncio.to_thread(format_shared_memory_for_web, bound_cid)
+                ask_rt_state = await asyncio.to_thread(host_sync.read_host_runtime_state, bound_cid)
+                ask_rt_block = host_sync.format_host_runtime_block(ask_rt_state) if ask_rt_state else ""
                 digest_step = digest.get("last_step_index") if isinstance(digest, dict) else None
-                use_digest_delta = bool(
-                    isinstance(digest_step, int)
-                    and digest_step >= 0
-                    and isinstance(digest.get("entries"), list)
-                    and len(digest["entries"]) > 0
+                mem_step = ((mem_ask.get("cursors") or {}).get("web_last_step_index")) if isinstance(mem_ask, dict) else None
+                eff_digest_step = max(
+                    digest_step if isinstance(digest_step, int) else -1,
+                    mem_step if isinstance(mem_step, int) else -1,
                 )
+                has_mem_entries = bool(
+                    (isinstance(digest, dict) and isinstance(digest.get("entries"), list) and len(digest["entries"]) > 0)
+                    or (isinstance(mem_ask, dict) and int(mem_ask.get("rev") or 0) > 0)
+                )
+                use_digest_delta = bool(eff_digest_step >= 0 and has_mem_entries)
                 snap = build_session_snapshot(
                     bound_cid,
                     workspace_roots=ws_roots,
-                    min_step_index=digest_step if use_digest_delta else -1,
+                    min_step_index=eff_digest_step if use_digest_delta else -1,
                     is_initial=not use_digest_delta,
                     suppress_web_echo=True,
                     shared_digest_block=digest_txt,
+                    host_runtime_block=ask_rt_block,
                     include_readonly_appendix=use_digest_delta,
                 )
                 latest_step = (snap.get("meta") or {}).get("latest_step_index")
@@ -4458,6 +4579,20 @@ async def gemini_web_ask(
                     inspected_items=res.get("inspected_items"),
                     last_step_index=latest_step,
                     workspace_roots=ws_roots,
+                )
+                ask_patch_info = analyze_reply_patch_readiness(res.get("text", ""))
+                await async_record_shared_memory_turn(
+                    bound_cid,
+                    source="mcp",
+                    question=use_prompt,
+                    answer=res.get("text", ""),
+                    inspected_items=res.get("inspected_items"),
+                    last_step_index=latest_step,
+                    workspace_roots=ws_roots,
+                    model=use_model,
+                    patch_readiness=str(ask_patch_info.get("readiness") or ""),
+                    target_files=list(ask_patch_info.get("target_files") or []),
+                    host_snapshot=ask_rt_state,
                 )
 
             text = res.get("text", "")
@@ -4611,8 +4746,16 @@ async def gemini_web_chat(
                 use_compact_rollover_delta = bool(will_epoch_rollover and prev_step is not None)
                 is_initial = False if use_compact_rollover_delta else ((not bridge.has_session(eff_session_id)) or (prev_step is None))
                 digest_txt = (
-                    await asyncio.to_thread(format_shared_digest_block, bound_cid)
+                    await asyncio.to_thread(format_shared_memory_for_web, bound_cid)
                     if (is_initial or will_epoch_rollover)
+                    else ""
+                )
+                chat_rt_state = await asyncio.to_thread(host_sync.read_host_runtime_state, bound_cid)
+                chat_mem = await async_load_shared_memory(bound_cid)
+                chat_prev_hash = str(((chat_mem or {}).get("host_snapshot") or {}).get("state_hash") or "")
+                chat_rt_block = (
+                    host_sync.format_host_runtime_block(chat_rt_state)
+                    if (chat_rt_state and (is_initial or will_epoch_rollover or chat_rt_state.get("state_hash") != chat_prev_hash))
                     else ""
                 )
                 snap = build_session_snapshot(
@@ -4622,6 +4765,7 @@ async def gemini_web_chat(
                     is_initial=is_initial,
                     suppress_web_echo=True,
                     shared_digest_block=digest_txt,
+                    host_runtime_block=chat_rt_block,
                     include_readonly_appendix=bool(will_epoch_rollover and not is_initial),
                 )
                 latest_step = (snap.get("meta") or {}).get("latest_step_index")
@@ -4665,6 +4809,20 @@ async def gemini_web_chat(
                     last_step_index=latest_step,
                     workspace_roots=ws_roots,
                 )
+                chat_patch_info = analyze_reply_patch_readiness(res.get("text", ""))
+                await async_record_shared_memory_turn(
+                    bound_cid,
+                    source="mcp",
+                    question=use_msg,
+                    answer=res.get("text", ""),
+                    inspected_items=res.get("inspected_items"),
+                    last_step_index=latest_step,
+                    workspace_roots=ws_roots,
+                    model=use_model,
+                    patch_readiness=str(chat_patch_info.get("readiness") or ""),
+                    target_files=list(chat_patch_info.get("target_files") or []),
+                    host_snapshot=chat_rt_state,
+                )
 
             text = res.get("text", "")
             images = res.get("images", [])
@@ -4698,6 +4856,73 @@ async def gemini_web_chat(
         )
         logger.error(f"Lỗi khi gọi gemini_web_chat: {err_txt}")
         return err_txt
+
+
+@mcp.tool()
+async def gemini_web_sync_memory(
+    conversation_id: str = "",
+    mode: str = "delta",
+    turn_id: str = "",
+    query: str = "",
+    since_rev: Optional[int] = None,
+    max_turns: int = 6,
+    max_chars: int = 6000,
+    ctx: Context = None,
+) -> str:
+    """
+    Kéo bộ nhớ chung theo nhu cầu (Lazy Delta Pull) từ Gemini Web Panel sang Antigravity cho ĐÚNG phiên `conversation_id`.
+    Tiết kiệm tối đa token Antigravity bằng cách chỉ lấy các lượt Panel mới (`rev > agy_last_rev`) thay vì đọc lại cả phiên.
+
+    Args:
+        conversation_id: ID phiên Antigravity hiện tại (bắt buộc để cách ly tuyệt đối theo phiên).
+        mode: Chế độ đọc:
+            - "delta" (mặc định): kéo các lượt Panel chưa đọc kể từ `agy_last_rev` (hoặc `since_rev`), kèm `summary_state`, rồi cập nhật `agy_last_rev`.
+            - "full_turn": kéo nguyên văn 1 lượt cụ thể theo `turn_id` (tối đa 16,000 ký tự).
+            - "search": tìm kiếm theo từ khóa `query` trong quyết định & lịch sử Panel của duy nhất phiên này.
+        turn_id: Mã lượt (ví dụ "t_0004"), bắt buộc khi `mode="full_turn"`.
+        query: Từ khóa tìm kiếm, bắt buộc khi `mode="search"`.
+        since_rev: (Tùy chọn) mốc `rev` thủ công khi `mode="delta"` (không ghi đè `agy_last_rev`).
+        max_turns: Số lượt / kết quả tối đa trả về (1–24, mặc định 6).
+        max_chars: Ngân sách ký tự tối đa (mặc định 6000, tối đa 16000).
+    """
+    bound_cid, bind_err = await _resolve_model_tool_session(
+        conversation_id=conversation_id,
+        include_session_context=True,
+        ctx=ctx,
+    )
+    if bind_err:
+        return f"Lỗi đồng bộ bộ nhớ chung (WebSync): {bind_err}"
+
+    norm_mode = (mode or "delta").strip().lower()
+    if norm_mode == "delta":
+        res = await async_pull_shared_memory_delta(
+            bound_cid,
+            since_rev=since_rev,
+            max_turns=max_turns,
+            max_chars=max_chars,
+        )
+    elif norm_mode == "full_turn":
+        res = await async_get_shared_memory_full_turn(
+            bound_cid,
+            turn_id=turn_id,
+            max_chars=max_chars,
+        )
+    elif norm_mode == "search":
+        res = await async_search_shared_memory(
+            bound_cid,
+            query=query,
+            max_results=max_turns,
+            max_chars=max_chars,
+        )
+    else:
+        return (
+            f"Lỗi đồng bộ bộ nhớ chung (WebSync): mode='{mode}' không hợp lệ. "
+            "Chỉ hỗ trợ: 'delta', 'full_turn', 'search'."
+        )
+
+    if not res.get("ok"):
+        return f"Lỗi đồng bộ bộ nhớ chung (WebSync): {res.get('error') or 'Không rõ nguyên nhân'}"
+    return str(res.get("text") or "")
 
 
 @mcp.tool()

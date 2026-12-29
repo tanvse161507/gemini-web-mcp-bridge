@@ -797,8 +797,9 @@ def evaluate_routing_risk(
                 "severity": "medium",
                 "title": f"Host Antigravity đang chạy model nặng ({host_label})",
                 "reason": (
-                    "Giao Agent lúc này sẽ đốt mạnh quota Antigravity. "
-                    "Khuyên đổi model ở góc dưới trái Antigravity sang Helium (Thấp/TB) hoặc Flash để làm Hands."
+                    "Giao Agent lúc này sẽ đốt mạnh quota Antigravity (Google AI Pro). "
+                    "Khuyên hạ model Antigravity ở góc dưới trái sang Gemini Helium Medium hoặc Hydrogen Medium "
+                    "để làm Hands (giữ nguyên sức mạnh suy luận trên Gemini Web)."
                 ),
                 "meta": {
                     "host_raw_model": host_raw_model,

@@ -42,7 +42,11 @@ _EXCLUDED_DIR_NAMES = {
 _DENYLIST_EXACT_NAMES = {
     "panel_state.json",
     "panel_chats.json",
+    "panel_chats_history.json",
     "panel_workspaces.json",
+    "panel_digests.json",
+    "panel_shared_memory.json",
+    "panel_stream_checkpoints.json",
 }
 _DENYLIST_EXTS = (".pem", ".key", ".p12", ".pfx")
 _DENYLIST_SUBSTRS = ("id_rsa", "id_ed25519", "cookies")
@@ -1431,6 +1435,7 @@ def build_session_snapshot(
     *,
     suppress_web_echo: bool = True,
     shared_digest_block: str = "",
+    host_runtime_block: str = "",
     include_readonly_appendix: bool = False,
 ) -> Dict[str, Any]:
     """
@@ -1483,6 +1488,7 @@ def build_session_snapshot(
     want_appendix = bool(is_initial or include_readonly_appendix)
     budget = 14000 if is_initial else (9500 if include_readonly_appendix else 8000)
     digest_clean = (shared_digest_block or "").strip()
+    runtime_clean = (host_runtime_block or "").strip()
     sections: List[str] = []
 
     def _fmt_ws_roots() -> str:
@@ -1505,6 +1511,9 @@ def build_session_snapshot(
             f"- Workspace roots: {ws_str}\n"
             f"- Active Document: {doc_str}"
         )
+
+        if runtime_clean:
+            sections.append(runtime_clean)
 
         if digest_clean:
             sections.append(digest_clean)
@@ -1546,6 +1555,9 @@ def build_session_snapshot(
             cur = f" (line {meta['cursor_line']})" if meta["cursor_line"] is not None else ""
             header_lines.append(f"- Active Document: {meta['active_document']}{cur}")
         sections.append("\n".join(header_lines))
+
+        if runtime_clean:
+            sections.append(runtime_clean)
 
         if digest_clean:
             sections.append(digest_clean)

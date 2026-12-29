@@ -1165,6 +1165,7 @@ def read_conversation_turns(
             last_planner_had_web_tool = any(
                 ("gemini_web_ask" in str(t.get("summary") or ""))
                 or ("gemini_web_chat" in str(t.get("summary") or ""))
+                or ("gemini_web_sync_memory" in str(t.get("summary") or ""))
                 for t in tc_summaries
             )
             if not txt and not tc_summaries:
