@@ -64,6 +64,7 @@ _COMMAND_TOOL_NAMES = frozenset({
 })
 
 _FAMILY_LABELS = {
+    "orchestrator": "Orchestrator",
     "neon": "Gemini Neon",
     "carbon": "Gemini Carbon",
     "helium": "Gemini Helium",
@@ -75,7 +76,6 @@ _FAMILY_LABELS = {
     "opus": "Claude Opus",
     "claude": "Claude",
     "gpt": "GPT",
-    "orchestrator": "Orchestrator",
 }
 _EFFORT_LABELS = {
     "low": "Thấp",
@@ -84,11 +84,76 @@ _EFFORT_LABELS = {
     "xhigh": "Rất cao",
     "extra": "Rất cao",
 }
-_EFFORT_RE = re.compile(r"[-_ (]+(xhigh|extra|high|medium|low)\)?$", re.I)
+_EFFORT_DISPLAY_EN = {
+    "low": "Low",
+    "medium": "Medium",
+    "high": "High",
+    "xhigh": "Extra High",
+}
+_EFFORT_ORDER = ("low", "medium", "high", "xhigh")
+# Mỗi họ model trên Antigravity có tập mức Thinking effort khác nhau:
+# - Neon / Helium / Hydrogen / Pro / Argon: Low / Medium / High / Extra High (4 mức)
+# - Carbon / Opus / Sonnet / Claude / GPT / Flash: Low / Medium / High (3 mức)
+# - Orchestrator: chọn sub-model, không có menu Thinking effort độc lập
+_MODEL_EFFORT_PROFILES: Dict[str, Tuple[str, ...]] = {
+    "neon": ("low", "medium", "high", "xhigh"),
+    "carbon": ("low", "medium", "high"),
+    "helium": ("low", "medium", "high", "xhigh"),
+    "hydrogen": ("low", "medium", "high", "xhigh"),
+    "orchestrator": (),
+    "opus": ("low", "medium", "high"),
+    "sonnet": ("low", "medium", "high"),
+    "claude": ("low", "medium", "high"),
+    "pro": ("low", "medium", "high", "xhigh"),
+    "argon": ("low", "medium", "high", "xhigh"),
+    "gpt": ("low", "medium", "high"),
+    "flash": ("low", "medium", "high"),
+}
+_EFFORT_RE = re.compile(r"[-_ (]+(extra[-_ ]+high|xhigh|extra|high|medium|low)\)?$", re.I)
 _MODEL_SETTING_CHANGE_RE = re.compile(
     r"<USER_SETTINGS_CHANGE>[\s\S]*?Model Selection[^.\r\n]*?\bto\s+([A-Za-z0-9 _()./+-]{3,64})",
     re.IGNORECASE,
 )
+
+
+def _normalize_effort(raw_effort: str) -> str:
+    low = re.sub(r"[-_\s]+", " ", (raw_effort or "").strip().lower())
+    if low in ("xhigh", "extra", "extra high"):
+        return "xhigh"
+    if low in ("high", "medium", "low"):
+        return low
+    return ""
+
+
+def get_model_effort_profile(family: str, current_effort: str = "", *, is_heavy_host: bool = False) -> Dict[str, Any]:
+    """Trả về tập mức Thinking effort hợp lệ và mức đề xuất hạ theo đúng từng họ model."""
+    fam = (family or "").strip().lower()
+    eff = _normalize_effort(current_effort)
+    base = list(_MODEL_EFFORT_PROFILES.get(fam, ("low", "medium", "high") if fam else ()))
+    if eff and fam != "orchestrator" and eff not in base:
+        base.append(eff)
+    rank = {k: i for i, k in enumerate(_EFFORT_ORDER)}
+    supported = sorted(set(base), key=lambda k: rank.get(k, 99))
+
+    lower_options: List[str] = []
+    if eff and eff in supported:
+        cur_idx = supported.index(eff)
+        lower_options = list(reversed(supported[:cur_idx]))
+
+    recommended_lower = ""
+    if eff in ("high", "xhigh") and lower_options:
+        recommended_lower = "medium" if "medium" in lower_options else lower_options[0]
+    elif eff == "medium" and is_heavy_host and "low" in lower_options:
+        recommended_lower = "low"
+
+    is_high_effort = bool(eff in _HEAVY_EFFORTS and bool(supported) and bool(lower_options))
+    return {
+        "supported_efforts": supported,
+        "supported_efforts_display": [_EFFORT_DISPLAY_EN.get(e, e) for e in supported],
+        "lower_effort_options": lower_options,
+        "recommended_lower_effort": recommended_lower,
+        "is_high_effort_host": is_high_effort,
+    }
 
 
 def _antigravity_root() -> Path:
@@ -96,13 +161,13 @@ def _antigravity_root() -> Path:
 
 
 def parse_model_id(raw_model: str) -> Dict[str, Any]:
-    """Phân tích chuỗi model của Antigravity (vd `gemini-4-neon-high`) thành họ model + mức thinking."""
+    """Phân tích chuỗi model của Antigravity (vd `gemini-4-neon-high`, `Gemini Neon (Extra High)`) thành họ model + mức thinking."""
     raw = (raw_model or "").strip()
     low = raw.lower()
     effort = ""
     m = _EFFORT_RE.search(low)
     if m:
-        effort = m.group(1).lower()
+        effort = _normalize_effort(m.group(1))
     family = ""
     for key in _FAMILY_LABELS:
         if key in low:
@@ -128,6 +193,7 @@ def parse_model_id(raw_model: str) -> Dict[str, Any]:
         family in _HEAVY_ALWAYS_FAMILIES
         or (family in _HEAVY_HIGH_EFFORT_FAMILIES and effort in _HEAVY_EFFORTS)
     )
+    eff_profile = get_model_effort_profile(family, effort, is_heavy_host=is_heavy_host)
 
     label = _FAMILY_LABELS.get(family) or raw or "Không rõ"
     return {
@@ -140,6 +206,10 @@ def parse_model_id(raw_model: str) -> Dict[str, Any]:
         "panel_thinking": panel_thinking,
         "mapped": mapped,
         "is_heavy_host": is_heavy_host,
+        "is_high_effort_host": eff_profile["is_high_effort_host"],
+        "supported_efforts": eff_profile["supported_efforts"],
+        "lower_effort_options": eff_profile["lower_effort_options"],
+        "recommended_lower_effort": eff_profile["recommended_lower_effort"],
     }
 
 
@@ -691,6 +761,7 @@ def read_session_telemetry(
     else:
         planner_steps = 0
         heavy_steps = 0
+        high_effort_steps = 0
         fresh_input_tokens = 0
         cache_read_tokens = 0
         output_tokens = 0
@@ -701,6 +772,7 @@ def read_session_telemetry(
         command_calls = 0
         latest_model = ""
         latest_model_is_heavy = False
+        latest_model_is_high_effort = False
         models_used: Dict[str, int] = {}
         recent_web_window: deque = deque(maxlen=10)
 
@@ -728,10 +800,15 @@ def read_session_telemetry(
                         m_str = raw_model.strip()
                         latest_model = m_str
                         models_used[m_str] = models_used.get(m_str, 0) + 1
-                        is_h = bool(parse_model_id(m_str).get("is_heavy_host"))
+                        parsed_m = parse_model_id(m_str)
+                        is_h = bool(parsed_m.get("is_heavy_host"))
+                        is_he = bool(parsed_m.get("is_high_effort_host"))
                         latest_model_is_heavy = is_h
+                        latest_model_is_high_effort = is_he
                         if is_h:
                             heavy_steps += 1
+                        if is_he:
+                            high_effort_steps += 1
 
                     step_web_calls = 0
                     tool_calls = obj.get("tool_calls")
@@ -767,8 +844,10 @@ def read_session_telemetry(
         t_metrics = {
             "planner_steps": planner_steps,
             "heavy_steps": heavy_steps,
+            "high_effort_steps": high_effort_steps,
             "latest_model": latest_model,
             "latest_model_is_heavy": latest_model_is_heavy,
+            "latest_model_is_high_effort": latest_model_is_high_effort,
             "models_used": models_used,
             "fresh_input_tokens": fresh_input_tokens,
             "cache_read_tokens": cache_read_tokens,
@@ -814,6 +893,9 @@ def read_session_telemetry(
         ),
         "heavy_host_burn": bool(
             t_metrics["latest_model_is_heavy"] and t_metrics["planner_steps"] >= 1
+        ),
+        "high_effort_host_burn": bool(
+            t_metrics.get("latest_model_is_high_effort") and t_metrics["planner_steps"] >= 1
         ),
         "read_loop_heavy": bool(
             t_metrics["read_calls"] >= 15 and t_metrics["web_mcp_reasoning_calls"] == 0
@@ -928,10 +1010,14 @@ def read_host_runtime_state(
     )
     model_raw = str((hm or {}).get("raw_model") or "")
     model_label = str((hm or {}).get("label") or "Chưa xác định")
+    effort = str((hm or {}).get("effort") or "")
     effort_label = str((hm or {}).get("effort_label") or "")
     if effort_label:
         model_label = f"{model_label} ({effort_label})"
     is_heavy_host = bool((hm or {}).get("is_heavy_host")) or is_coordinator
+    is_high_effort_host = bool((hm or {}).get("is_high_effort_host")) and not is_coordinator
+    supported_efforts = list((hm or {}).get("supported_efforts") or [])
+    recommended_lower_effort = str((hm or {}).get("recommended_lower_effort") or "")
 
     ctx_used = int((ch or {}).get("estimated_tokens") or 0)
     ctx_ceil = int((ch or {}).get("ceiling_tokens") or FULL_TRANSCRIPT_CEILING_TOKENS)
@@ -965,7 +1051,7 @@ def read_host_runtime_state(
 
     pct_bucket = int(ctx_pct // 10)
     sig_src = (
-        f"{model_raw}|{is_heavy_host}|{is_coordinator}|{run_status}|"
+        f"{model_raw}|{is_heavy_host}|{is_high_effort_host}|{is_coordinator}|{run_status}|"
         f"{has_waiting}|{pct_bucket}|{bool((ch or {}).get('near_limit'))}"
     )
     state_hash = hashlib.sha256(sig_src.encode("utf-8")).hexdigest()[:10]
@@ -974,7 +1060,12 @@ def read_host_runtime_state(
         "conversation_id": cid,
         "model_raw": model_raw,
         "model_label": model_label,
+        "effort": effort,
+        "effort_label": effort_label,
+        "supported_efforts": supported_efforts,
+        "recommended_lower_effort": recommended_lower_effort,
         "is_heavy_host": is_heavy_host,
+        "is_high_effort_host": is_high_effort_host,
         "is_coordinator": is_coordinator,
         "plan_execute": bool(aflags.get("plan_execute")),
         "run_status": run_status,
@@ -1042,8 +1133,17 @@ def format_host_runtime_block(runtime_state: Optional[Dict[str, Any]]) -> str:
         "Vai trò Bộ não thứ 2: xuất Patch-First/Unified Diff cô đọng kèm lệnh test tối thiểu để tiết kiệm token AGY."
     )
     if runtime_state.get("is_heavy_host"):
+        extra_eff = ""
+        if runtime_state.get("is_high_effort_host"):
+            extra_eff = " (và hạ Thinking effort xuống Medium/Low)"
         guidance += (
             " AGY đang chạy model nặng — nếu tác vụ hiện tại đơn giản hoặc chỉ áp patch sẵn, "
-            "thêm 1 dòng nhắc người dùng hạ model AGY sang Gemini Helium/Hydrogen Medium để tiết kiệm quota Pro."
+            f"thêm 1 dòng nhắc người dùng hạ model AGY sang Gemini Helium/Hydrogen Medium{extra_eff} để tiết kiệm quota Pro."
+        )
+    elif runtime_state.get("is_high_effort_host"):
+        rec_eff = _EFFORT_DISPLAY_EN.get(str(runtime_state.get("recommended_lower_effort") or "medium"), "Medium")
+        guidance += (
+            f" AGY đang chạy Thinking effort ở mức {runtime_state.get('effort_label') or 'Cao'} — "
+            f"nếu chỉ cần Hands áp patch/chạy lệnh, thêm 1 dòng nhắc người dùng hạ Thinking effort AGY xuống {rec_eff}/Low để tiết kiệm quota Pro."
         )
     return f"[BỘ NÃO THỨ 2 · HOST AGY] {' | '.join(parts)}.\n{guidance}"

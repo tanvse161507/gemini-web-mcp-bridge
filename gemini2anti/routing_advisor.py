@@ -62,7 +62,34 @@ _REASONING_PROMPT_INDICATOR_RE = re.compile(
 _HEAVY_ALWAYS_FAMILIES: Set[str] = {"neon", "opus", "carbon", "orchestrator"}
 _HEAVY_HIGH_EFFORT_FAMILIES: Set[str] = {"pro", "argon", "sonnet", "gpt", "claude"}
 _HEAVY_EFFORTS: Set[str] = {"high", "xhigh", "extra"}
-_EFFORT_SUFFIX_RE = re.compile(r"[-_ ](xhigh|extra|high|medium|low)$", re.IGNORECASE)
+_EFFORT_SUFFIX_RE = re.compile(r"[-_ (]+(extra[-_ ]+high|xhigh|extra|high|medium|low)\)?$", re.IGNORECASE)
+_EFFORT_LABELS_VI: Dict[str, str] = {
+    "low": "Thấp",
+    "medium": "Trung bình",
+    "high": "Cao",
+    "xhigh": "Rất cao",
+}
+_EFFORT_DISPLAY_EN: Dict[str, str] = {
+    "low": "Low",
+    "medium": "Medium",
+    "high": "High",
+    "xhigh": "Extra High",
+}
+_EFFORT_ORDER_LIST: Tuple[str, ...] = ("low", "medium", "high", "xhigh")
+_MODEL_EFFORT_PROFILES_ADV: Dict[str, Tuple[str, ...]] = {
+    "neon": ("low", "medium", "high", "xhigh"),
+    "carbon": ("low", "medium", "high"),
+    "helium": ("low", "medium", "high", "xhigh"),
+    "hydrogen": ("low", "medium", "high", "xhigh"),
+    "orchestrator": (),
+    "opus": ("low", "medium", "high"),
+    "sonnet": ("low", "medium", "high"),
+    "claude": ("low", "medium", "high"),
+    "pro": ("low", "medium", "high", "xhigh"),
+    "argon": ("low", "medium", "high", "xhigh"),
+    "gpt": ("low", "medium", "high"),
+    "flash": ("low", "medium", "high"),
+}
 
 _NON_CODE_FENCE_LANGS: Set[str] = {"mermaid", "text", "txt", "markdown", "md"}
 _FENCED_BLOCK_RE = re.compile(r"```([A-Za-z0-9_+-]*)[ \t]*\r?\n([\s\S]*?)```")
@@ -147,16 +174,24 @@ def analyze_reply_patch_readiness(reply_text: str) -> Dict[str, Any]:
     }
 
 
-def _is_heavy_host_mode(hm: Optional[Dict[str, Any]]) -> bool:
+def _normalize_host_effort(raw_effort: Any) -> str:
+    low = re.sub(r"[-_\s]+", " ", str(raw_effort or "").strip().lower())
+    if low in ("xhigh", "extra", "extra high"):
+        return "xhigh"
+    if low in ("high", "medium", "low"):
+        return low
+    return ""
+
+
+def _resolve_host_family_and_effort(hm: Optional[Dict[str, Any]]) -> Tuple[str, str]:
     if not isinstance(hm, dict):
-        return False
-    if "is_heavy_host" in hm:
-        return bool(hm.get("is_heavy_host"))
+        return "", ""
     family = str(hm.get("family") or "").strip().lower()
-    effort = str(hm.get("effort") or "").strip().lower()
+    effort = _normalize_host_effort(hm.get("effort"))
     raw = str(hm.get("raw_model") or hm.get("panel_model") or "").strip().lower()
     if not family and raw:
         for cand in (
+            "orchestrator",
             "neon",
             "carbon",
             "helium",
@@ -168,7 +203,6 @@ def _is_heavy_host_mode(hm: Optional[Dict[str, Any]]) -> bool:
             "opus",
             "claude",
             "gpt",
-            "orchestrator",
         ):
             if cand in raw:
                 family = cand
@@ -176,12 +210,75 @@ def _is_heavy_host_mode(hm: Optional[Dict[str, Any]]) -> bool:
     if not effort and raw:
         em = _EFFORT_SUFFIX_RE.search(raw)
         if em:
-            effort = em.group(1).lower()
+            effort = _normalize_host_effort(em.group(1))
+    return family, effort
+
+
+def _is_heavy_host_mode(hm: Optional[Dict[str, Any]]) -> bool:
+    if not isinstance(hm, dict):
+        return False
+    if "is_heavy_host" in hm:
+        return bool(hm.get("is_heavy_host"))
+    family, effort = _resolve_host_family_and_effort(hm)
     if family in _HEAVY_ALWAYS_FAMILIES:
         return True
     if family in _HEAVY_HIGH_EFFORT_FAMILIES and effort in _HEAVY_EFFORTS:
         return True
     return False
+
+
+def _get_host_effort_info(hm: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if not isinstance(hm, dict):
+        return {
+            "family": "",
+            "effort": "",
+            "effort_label": "",
+            "supported_efforts": [],
+            "supported_efforts_display": "",
+            "lower_effort_options": [],
+            "recommended_lower_effort": "",
+            "is_high_effort_host": False,
+        }
+    family, effort = _resolve_host_family_and_effort(hm)
+    if isinstance(hm.get("supported_efforts"), list):
+        supported = [
+            _normalize_host_effort(e)
+            for e in hm.get("supported_efforts")
+            if _normalize_host_effort(e)
+        ]
+    else:
+        base = list(_MODEL_EFFORT_PROFILES_ADV.get(family, ("low", "medium", "high") if family else ()))
+        if effort and family != "orchestrator" and effort not in base:
+            base.append(effort)
+        rank = {k: i for i, k in enumerate(_EFFORT_ORDER_LIST)}
+        supported = sorted(set(base), key=lambda k: rank.get(k, 99))
+
+    lower_options: List[str] = []
+    if effort and effort in supported:
+        cur_idx = supported.index(effort)
+        lower_options = list(reversed(supported[:cur_idx]))
+
+    recommended_lower = str(hm.get("recommended_lower_effort") or "").strip().lower()
+    if not recommended_lower and effort in ("high", "xhigh") and lower_options:
+        recommended_lower = "medium" if "medium" in lower_options else lower_options[0]
+
+    if "is_high_effort_host" in hm:
+        is_high_effort = bool(hm.get("is_high_effort_host"))
+    else:
+        is_high_effort = bool(effort in _HEAVY_EFFORTS and bool(supported) and bool(lower_options))
+
+    effort_label = str(hm.get("effort_label") or _EFFORT_LABELS_VI.get(effort, ""))
+    supported_display = " / ".join(_EFFORT_DISPLAY_EN.get(e, e) for e in supported)
+    return {
+        "family": family,
+        "effort": effort,
+        "effort_label": effort_label,
+        "supported_efforts": supported,
+        "supported_efforts_display": supported_display,
+        "lower_effort_options": lower_options,
+        "recommended_lower_effort": recommended_lower,
+        "is_high_effort_host": is_high_effort,
+    }
 
 _ERROR_REASON_LABELS: Dict[str, str] = {
     "upstream_refusal": "vừa trả về từ chối rập khuôn (upstream_refusal)",
@@ -781,8 +878,10 @@ def evaluate_routing_risk(
             )
             summary_parts.append("Chưa có Patch/Diff")
 
-    # 10. heavy_host_quota_burn (ONLY for send_agent / forward_agent)
+    # 10. heavy_host_quota_burn & 10b. high_host_thinking_burn (ONLY for send_agent / forward_agent)
+    host_effort_info = _get_host_effort_info(hm)
     has_heavy_host_burn = False
+    has_high_host_thinking_burn = False
     if (
         norm_action in ("send_agent", "forward_agent")
         and hm is not None
@@ -791,6 +890,13 @@ def evaluate_routing_risk(
         and prefs_dict.get("warn_heavy_host_burn", True) is not False
     ):
         has_heavy_host_burn = True
+        effort_hint = ""
+        if host_effort_info["is_high_effort_host"]:
+            sup_str = host_effort_info["supported_efforts_display"]
+            sup_note = f" ({sup_str})" if sup_str else ""
+            effort_hint = (
+                f" Đồng thời hạ Thinking effort của {host_label}{sup_note} xuống Medium hoặc Low."
+            )
         risks.append(
             {
                 "code": "heavy_host_quota_burn",
@@ -799,16 +905,55 @@ def evaluate_routing_risk(
                 "reason": (
                     "Giao Agent lúc này sẽ đốt mạnh quota Antigravity (Google AI Pro). "
                     "Khuyên hạ model Antigravity ở góc dưới trái sang Gemini Helium Medium hoặc Hydrogen Medium "
-                    "để làm Hands (giữ nguyên sức mạnh suy luận trên Gemini Web)."
+                    f"để làm Hands (giữ nguyên sức mạnh suy luận trên Gemini Web).{effort_hint}"
                 ),
                 "meta": {
                     "host_raw_model": host_raw_model,
                     "host_label": host_label,
                     "panel_model": host_panel_model,
+                    "host_effort": host_effort_info["effort"],
+                    "supported_efforts": host_effort_info["supported_efforts"],
+                    "recommended_lower_effort": host_effort_info["recommended_lower_effort"],
+                    "is_high_effort_host": host_effort_info["is_high_effort_host"],
                 },
             }
         )
         summary_parts.append(f"Host nặng ({host_label})")
+    elif (
+        norm_action in ("send_agent", "forward_agent")
+        and hm is not None
+        and host_effort_info["is_high_effort_host"]
+        and not is_host_degraded
+        and prefs_dict.get("warn_heavy_host_burn", True) is not False
+    ):
+        has_high_host_thinking_burn = True
+        eff_lbl = host_effort_info["effort_label"] or "Cao"
+        sup_str = host_effort_info["supported_efforts_display"]
+        sup_note = f" (hỗ trợ {sup_str})" if sup_str else ""
+        rec_en = _EFFORT_DISPLAY_EN.get(
+            host_effort_info["recommended_lower_effort"] or "medium", "Medium"
+        )
+        risks.append(
+            {
+                "code": "high_host_thinking_burn",
+                "severity": "medium",
+                "title": f"Thinking effort của Antigravity đang cao ({host_label} · {eff_lbl})",
+                "reason": (
+                    f"{host_label}{sup_note} đang chạy Thinking effort mức {eff_lbl}, dễ đốt nhiều token suy luận khi làm Hands. "
+                    f"Khuyên hạ Thinking effort ở góc dưới trái Antigravity xuống {rec_en} hoặc Low "
+                    "(giữ nguyên sức mạnh suy luận trên Gemini Web)."
+                ),
+                "meta": {
+                    "host_raw_model": host_raw_model,
+                    "host_label": host_label,
+                    "host_effort": host_effort_info["effort"],
+                    "effort_label": eff_lbl,
+                    "supported_efforts": host_effort_info["supported_efforts"],
+                    "recommended_lower_effort": host_effort_info["recommended_lower_effort"],
+                },
+            }
+        )
+        summary_parts.append(f"Thinking AGY {eff_lbl}")
 
     # 11. web_delegation_gap (ONLY for send_agent when pill_permission == "high")
     has_web_delegation_gap = False
@@ -878,6 +1023,33 @@ def evaluate_routing_risk(
                 }
             )
 
+        can_lower_thinking = (
+            norm_action == "direct_chat"
+            and norm_thinking in ("high", "medium")
+            and (
+                has_long_stream_risk
+                or is_heavy_payload
+                or is_panel_thread_long
+                or has_client_conn_risk
+            )
+        )
+        if can_lower_thinking:
+            next_thinking = "medium" if norm_thinking == "high" else "low"
+            next_thinking_lbl = "Trung bình" if next_thinking == "medium" else "Thấp"
+            options.append(
+                {
+                    "id": "lower_thinking_and_run",
+                    "label": f"Hạ Thinking xuống {next_thinking_lbl} & chạy ngay",
+                    "description": (
+                        f"Giữ nguyên model hiện tại, hạ mức Thinking effort xuống {next_thinking_lbl} "
+                        "để giảm thời gian suy luận và tránh đứt luồng."
+                    ),
+                    "kind": "secondary",
+                    "target_model": "",
+                    "target_thinking": next_thinking,
+                }
+            )
+
         if has_context_risk and has_valid_ctx:
             options.append(
                 {
@@ -901,7 +1073,7 @@ def evaluate_routing_risk(
             )
 
         if norm_action == "forward_agent" and (
-            has_outline_not_patch_ready or has_heavy_host_burn
+            has_outline_not_patch_ready or has_heavy_host_burn or has_high_host_thinking_burn
         ):
             options.append(
                 {
@@ -921,6 +1093,7 @@ def evaluate_routing_risk(
             or has_long_stream_risk
             or is_heavy_payload
             or has_heavy_host_burn
+            or has_high_host_thinking_burn
             or has_web_delegation_gap
         ):
             options.append(
@@ -970,6 +1143,8 @@ def evaluate_routing_risk(
             recommended_option_id = "new_panel_thread_and_run"
         elif "switch_model_and_run" in option_ids:
             recommended_option_id = "switch_model_and_run"
+        elif "lower_thinking_and_run" in option_ids:
+            recommended_option_id = "lower_thinking_and_run"
         else:
             non_ghost = [opt["id"] for opt in options if opt["kind"] != "ghost"]
             recommended_option_id = non_ghost[0] if non_ghost else "keep_and_run"

@@ -197,6 +197,8 @@ class TestUiBundle(unittest.TestCase):
             "request_web_patch_first",
             "outline_not_patch_ready",
             "heavy_host_quota_burn",
+            "high_host_thinking_burn",
+            "lower_thinking_and_run",
             "web_delegation_gap",
             "data-convert-patch",
             "btnTogglePatchFirstPref",
@@ -232,6 +234,11 @@ class TestUiBundle(unittest.TestCase):
 
         self.assertRegex(self.html, r"\.toast\s*\{[^}]*top:\s*48px")
         self.assertNotIn("Trình duyệt chặn clipboard", self.html)
+
+        # Status bar must wrap gracefully on resize without truncating/cutting off text
+        self.assertRegex(self.html, r"\.host-mode-text\s*\{[^}]*white-space:\s*normal")
+        self.assertRegex(self.html, r"\.host-mode-text\s*>\s*svg\s*\{[^}]*flex-shrink:\s*0")
+        self.assertRegex(self.html, r"\.ctx-health-group\s*\{[^}]*flex-wrap:\s*wrap")
 
         # Unicode-escaped Vietnamese label in esbuild output ("Theo dõi Host" -> "Theo d\xF5i Host")
         self.assertRegex(self.html, r"Theo d(?:õ|\\xF5|\\u00[fF]5)i Host")

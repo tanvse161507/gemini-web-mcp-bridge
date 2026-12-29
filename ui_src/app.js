@@ -1419,7 +1419,34 @@ const REASONING_PROMPT_INDICATOR_RE =
 const HEAVY_ALWAYS_FAMILIES_LOCAL = new Set(["neon", "opus", "carbon", "orchestrator"]);
 const HEAVY_HIGH_EFFORT_FAMILIES_LOCAL = new Set(["pro", "argon", "sonnet", "gpt", "claude"]);
 const HEAVY_EFFORTS_LOCAL = new Set(["high", "xhigh", "extra"]);
-const EFFORT_SUFFIX_RE_LOCAL = /[-_ ](xhigh|extra|high|medium|low)$/i;
+const EFFORT_SUFFIX_RE_LOCAL = /[-_ (]+(extra[-_ ]+high|xhigh|extra|high|medium|low)\)?$/i;
+const EFFORT_LABELS_VI_LOCAL = {
+  low: "Thấp",
+  medium: "Trung bình",
+  high: "Cao",
+  xhigh: "Rất cao",
+};
+const EFFORT_DISPLAY_EN_LOCAL = {
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "Extra High",
+};
+const EFFORT_ORDER_LOCAL = ["low", "medium", "high", "xhigh"];
+const MODEL_EFFORT_PROFILES_LOCAL = {
+  neon: ["low", "medium", "high", "xhigh"],
+  carbon: ["low", "medium", "high"],
+  helium: ["low", "medium", "high", "xhigh"],
+  hydrogen: ["low", "medium", "high", "xhigh"],
+  orchestrator: [],
+  opus: ["low", "medium", "high"],
+  sonnet: ["low", "medium", "high"],
+  claude: ["low", "medium", "high"],
+  pro: ["low", "medium", "high", "xhigh"],
+  argon: ["low", "medium", "high", "xhigh"],
+  gpt: ["low", "medium", "high"],
+  flash: ["low", "medium", "high"],
+};
 const NON_CODE_FENCE_LANGS_LOCAL = new Set(["mermaid", "text", "txt", "markdown", "md"]);
 const FENCED_BLOCK_RE_LOCAL = /```([A-Za-z0-9_+-]*)[ \t]*\r?\n([\s\S]*?)```/g;
 const DIFF_HEADERS_RE_LOCAL = /^---\s+\S+[\s\S]*?^\+\+\+\s+\S+/m;
@@ -1491,14 +1518,24 @@ function analyzeReplyPatchReadinessLocal(replyText) {
   };
 }
 
-function isHeavyHostModeLocal(hm) {
-  if (!hm || typeof hm !== "object") return false;
-  if ("is_heavy_host" in hm) return Boolean(hm.is_heavy_host);
+function normalizeHostEffortLocal(rawEffort) {
+  const low = String(rawEffort || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[-_\s]+/g, " ");
+  if (low === "xhigh" || low === "extra" || low === "extra high") return "xhigh";
+  if (low === "high" || low === "medium" || low === "low") return low;
+  return "";
+}
+
+function resolveHostFamilyAndEffortLocal(hm) {
+  if (!hm || typeof hm !== "object") return { family: "", effort: "" };
   let family = String(hm.family || "").trim().toLowerCase();
-  let effort = String(hm.effort || "").trim().toLowerCase();
+  let effort = normalizeHostEffortLocal(hm.effort);
   const raw = String(hm.raw_model || hm.panel_model || "").trim().toLowerCase();
   if (!family && raw) {
     for (const cand of [
+      "orchestrator",
       "neon",
       "carbon",
       "helium",
@@ -1510,7 +1547,6 @@ function isHeavyHostModeLocal(hm) {
       "opus",
       "claude",
       "gpt",
-      "orchestrator",
     ]) {
       if (raw.includes(cand)) {
         family = cand;
@@ -1520,11 +1556,88 @@ function isHeavyHostModeLocal(hm) {
   }
   if (!effort && raw) {
     const em = EFFORT_SUFFIX_RE_LOCAL.exec(raw);
-    if (em) effort = em[1].toLowerCase();
+    if (em) effort = normalizeHostEffortLocal(em[1]);
   }
+  return { family, effort };
+}
+
+function isHeavyHostModeLocal(hm) {
+  if (!hm || typeof hm !== "object") return false;
+  if ("is_heavy_host" in hm) return Boolean(hm.is_heavy_host);
+  const { family, effort } = resolveHostFamilyAndEffortLocal(hm);
   if (HEAVY_ALWAYS_FAMILIES_LOCAL.has(family)) return true;
   if (HEAVY_HIGH_EFFORT_FAMILIES_LOCAL.has(family) && HEAVY_EFFORTS_LOCAL.has(effort)) return true;
   return false;
+}
+
+function getHostEffortInfoLocal(hm) {
+  if (!hm || typeof hm !== "object") {
+    return {
+      family: "",
+      effort: "",
+      effort_label: "",
+      supported_efforts: [],
+      supported_efforts_display: "",
+      lower_effort_options: [],
+      recommended_lower_effort: "",
+      is_high_effort_host: false,
+    };
+  }
+  const { family, effort } = resolveHostFamilyAndEffortLocal(hm);
+  let supported = [];
+  if (Array.isArray(hm.supported_efforts)) {
+    supported = hm.supported_efforts
+      .map((e) => normalizeHostEffortLocal(e))
+      .filter(Boolean);
+  } else {
+    const base = Array.isArray(MODEL_EFFORT_PROFILES_LOCAL[family])
+      ? [...MODEL_EFFORT_PROFILES_LOCAL[family]]
+      : family
+        ? ["low", "medium", "high"]
+        : [];
+    if (effort && family !== "orchestrator" && !base.includes(effort)) {
+      base.push(effort);
+    }
+    supported = [...new Set(base)].sort((a, b) => {
+      const ia = EFFORT_ORDER_LOCAL.indexOf(a);
+      const ib = EFFORT_ORDER_LOCAL.indexOf(b);
+      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+    });
+  }
+
+  let lowerOptions = [];
+  if (effort && supported.includes(effort)) {
+    const curIdx = supported.indexOf(effort);
+    lowerOptions = supported.slice(0, curIdx).reverse();
+  }
+
+  let recommendedLower = String(hm.recommended_lower_effort || "").trim().toLowerCase();
+  if (!recommendedLower && (effort === "high" || effort === "xhigh") && lowerOptions.length) {
+    recommendedLower = lowerOptions.includes("medium") ? "medium" : lowerOptions[0];
+  }
+
+  const isHighEffort =
+    "is_high_effort_host" in hm
+      ? Boolean(hm.is_high_effort_host)
+      : Boolean(HEAVY_EFFORTS_LOCAL.has(effort) && supported.length > 0 && lowerOptions.length > 0);
+  const effortLabel = String(hm.effort_label || EFFORT_LABELS_VI_LOCAL[effort] || "");
+  const supportedDisplay = supported
+    .map((e) => EFFORT_DISPLAY_EN_LOCAL[e] || e)
+    .join(" / ");
+  return {
+    family,
+    effort,
+    effort_label: effortLabel,
+    supported_efforts: supported,
+    supported_efforts_display: supportedDisplay,
+    lower_effort_options: lowerOptions,
+    recommended_lower_effort: recommendedLower,
+    is_high_effort_host: isHighEffort,
+  };
+}
+
+function isHighEffortHostModeLocal(hm) {
+  return getHostEffortInfoLocal(hm).is_high_effort_host;
 }
 
 function normalizeAdvisorModel(modelName) {
@@ -1949,7 +2062,9 @@ function evaluateRoutingRiskLocal({
     }
   }
 
+  const hostEffortInfo = getHostEffortInfoLocal(hm);
   let hasHeavyHostBurn = false;
+  let hasHighHostThinkingBurn = false;
   if (
     (normAction === "send_agent" || normAction === "forward_agent") &&
     hm &&
@@ -1958,19 +2073,59 @@ function evaluateRoutingRiskLocal({
     prefsDict.warn_heavy_host_burn !== false
   ) {
     hasHeavyHostBurn = true;
+    let effortHint = "";
+    if (hostEffortInfo.is_high_effort_host) {
+      const supStr = hostEffortInfo.supported_efforts_display;
+      const supNote = supStr ? ` (${supStr})` : "";
+      effortHint = ` Đồng thời hạ Thinking effort của ${hostLabel}${supNote} xuống Medium hoặc Low.`;
+    }
     risks.push({
       code: "heavy_host_quota_burn",
       severity: "medium",
       title: `Host Antigravity đang chạy model nặng (${hostLabel})`,
       reason:
-        "Giao Agent lúc này sẽ đốt mạnh quota Antigravity (Google AI Pro). Khuyên hạ model Antigravity ở góc dưới trái sang Gemini Helium Medium hoặc Hydrogen Medium để làm Hands (giữ nguyên sức mạnh suy luận trên Gemini Web).",
+        "Giao Agent lúc này sẽ đốt mạnh quota Antigravity (Google AI Pro). Khuyên hạ model Antigravity ở góc dưới trái sang Gemini Helium Medium hoặc Hydrogen Medium để làm Hands (giữ nguyên sức mạnh suy luận trên Gemini Web)." +
+        effortHint,
       meta: {
         host_raw_model: hostRawModel,
         host_label: hostLabel,
         panel_model: hostPanelModel,
+        host_effort: hostEffortInfo.effort,
+        supported_efforts: hostEffortInfo.supported_efforts,
+        recommended_lower_effort: hostEffortInfo.recommended_lower_effort,
+        is_high_effort_host: hostEffortInfo.is_high_effort_host,
       },
     });
     summaryParts.push(`Host nặng (${hostLabel})`);
+  } else if (
+    (normAction === "send_agent" || normAction === "forward_agent") &&
+    hm &&
+    hostEffortInfo.is_high_effort_host &&
+    !isHostDegraded &&
+    prefsDict.warn_heavy_host_burn !== false
+  ) {
+    hasHighHostThinkingBurn = true;
+    const effLbl = hostEffortInfo.effort_label || "Cao";
+    const supStr = hostEffortInfo.supported_efforts_display;
+    const supNote = supStr ? ` (hỗ trợ ${supStr})` : "";
+    const recEn = EFFORT_DISPLAY_EN_LOCAL[hostEffortInfo.recommended_lower_effort || "medium"] || "Medium";
+    risks.push({
+      code: "high_host_thinking_burn",
+      severity: "medium",
+      title: `Thinking effort của Antigravity đang cao (${hostLabel} · ${effLbl})`,
+      reason:
+        `${hostLabel}${supNote} đang chạy Thinking effort mức ${effLbl}, dễ đốt nhiều token suy luận khi làm Hands. ` +
+        `Khuyên hạ Thinking effort ở góc dưới trái Antigravity xuống ${recEn} hoặc Low (giữ nguyên sức mạnh suy luận trên Gemini Web).`,
+      meta: {
+        host_raw_model: hostRawModel,
+        host_label: hostLabel,
+        host_effort: hostEffortInfo.effort,
+        effort_label: effLbl,
+        supported_efforts: hostEffortInfo.supported_efforts,
+        recommended_lower_effort: hostEffortInfo.recommended_lower_effort,
+      },
+    });
+    summaryParts.push(`Thinking AGY ${effLbl}`);
   }
 
   let hasWebDelegationGap = false;
@@ -2030,6 +2185,22 @@ function evaluateRoutingRiskLocal({
         target_thinking: "",
       });
     }
+    const canLowerThinking =
+      normAction === "direct_chat" &&
+      (normThinking === "high" || normThinking === "medium") &&
+      (hasLongStreamRisk || isHeavyPayload || isPanelThreadLong || hasClientConnRisk);
+    if (canLowerThinking) {
+      const nextThinking = normThinking === "high" ? "medium" : "low";
+      const nextThinkingLbl = nextThinking === "medium" ? "Trung bình" : "Thấp";
+      options.push({
+        id: "lower_thinking_and_run",
+        label: `Hạ Thinking xuống ${nextThinkingLbl} & chạy ngay`,
+        description: `Giữ nguyên model hiện tại, hạ mức Thinking effort xuống ${nextThinkingLbl} để giảm thời gian suy luận và tránh đứt luồng.`,
+        kind: "secondary",
+        target_model: "",
+        target_thinking: nextThinking,
+      });
+    }
     if (hasContextRisk && hasValidCtx) {
       options.push({
         id: "handover_new_session_and_run",
@@ -2046,7 +2217,10 @@ function evaluateRoutingRiskLocal({
         kind: "secondary",
       });
     }
-    if (normAction === "forward_agent" && (hasOutlineNotPatchReady || hasHeavyHostBurn)) {
+    if (
+      normAction === "forward_agent" &&
+      (hasOutlineNotPatchReady || hasHeavyHostBurn || hasHighHostThinkingBurn)
+    ) {
       options.push({
         id: "request_web_patch_first",
         label: "Yêu cầu Gemini Web xuất Patch/Diff trước",
@@ -2062,6 +2236,7 @@ function evaluateRoutingRiskLocal({
         hasLongStreamRisk ||
         isHeavyPayload ||
         hasHeavyHostBurn ||
+        hasHighHostThinkingBurn ||
         hasWebDelegationGap)
     ) {
       options.push({
@@ -2104,6 +2279,8 @@ function evaluateRoutingRiskLocal({
       recommendedOptionId = "new_panel_thread_and_run";
     } else if (optIds.has("switch_model_and_run")) {
       recommendedOptionId = "switch_model_and_run";
+    } else if (optIds.has("lower_thinking_and_run")) {
+      recommendedOptionId = "lower_thinking_and_run";
     } else {
       const nonGhost = options.filter((o) => o.kind !== "ghost").map((o) => o.id);
       recommendedOptionId = nonGhost[0] || "keep_and_run";
@@ -3567,6 +3744,15 @@ async function executeAdvisorOption(optionId) {
     state.mirrorMode = false;
     state.prefs.mirror_mode = false;
     await savePrefs(prefUpdates, true);
+    await runDirectAction();
+    return;
+  }
+
+  if (optionId === "lower_thinking_and_run") {
+    const targetThinking = opt.target_thinking || "medium";
+    state.mirrorMode = false;
+    state.prefs.mirror_mode = false;
+    await savePrefs({ thinking_level: targetThinking, mirror_mode: false }, true);
     await runDirectAction();
     return;
   }
@@ -6415,7 +6601,7 @@ function renderSettingsPopover() {
       <span class="setting-state">${state.prefs.patch_first_mode ? "BẬT" : "TẮT"}</span>
     </button>
     <button type="button" id="btnToggleHeavyHostWarn" class="setting-row ${state.prefs.warn_heavy_host_burn !== false ? "on" : ""}">
-      <span>Cảnh báo khi Host chạy model nặng (Neon/Opus)</span>
+      <span>Cảnh báo khi Host chạy model nặng / Thinking cao</span>
       <span class="setting-state">${state.prefs.warn_heavy_host_burn !== false ? "BẬT" : "TẮT"}</span>
     </button>
     ${(() => {
@@ -6497,8 +6683,8 @@ function renderSettingsPopover() {
       renderHostModeBar();
       showToast(
         nextOn
-          ? "Đã bật cảnh báo khi Host chạy model nặng"
-          : "Đã tắt cảnh báo Host nặng"
+          ? "Đã bật cảnh báo khi Host chạy model nặng / Thinking cao"
+          : "Đã tắt cảnh báo Host nặng / Thinking cao"
       );
       renderSettingsPopover();
     };
@@ -6949,15 +7135,38 @@ function renderHostModeBar() {
     heavySteps >= 1 ||
     Boolean(state.sessionTelemetry?.diagnostics?.web_delegation_gap) ||
     Boolean(ch && Number(ch.usage_pct || 0) >= 25);
+  const hostEffInfo = hm ? getHostEffortInfoLocal(hm) : null;
+  const hostIsHeavy = Boolean(hm && isHeavyHostModeLocal(hm));
+  const hostIsHighEffort = Boolean(hostEffInfo && hostEffInfo.is_high_effort_host);
   if (
     isPinned &&
     hm &&
-    isHeavyHostModeLocal(hm) &&
+    hostIsHeavy &&
     state.prefs.warn_heavy_host_burn !== false &&
     hasHeavyHostPressure
   ) {
     riskBadges.push(
       `<span class="risk-pill warn" title="Host Antigravity đang chạy model nặng (${escapeHtml(hm.raw_model || hm.label)}) — khuyên hạ model ở góc dưới trái Antigravity xuống Gemini Helium Medium hoặc Hydrogen Medium để tiết kiệm 70–90% quota Pro (giữ nguyên sức mạnh suy luận trên Gemini Web)">Host nặng · Hạ AGY → Helium/Hydrogen</span>`
+    );
+  }
+  if (
+    isPinned &&
+    hm &&
+    hostIsHighEffort &&
+    state.prefs.warn_heavy_host_burn !== false
+  ) {
+    const effLbl = hostEffInfo.effort_label || "Cao";
+    const supCount = hostEffInfo.supported_efforts.length;
+    const supDisplay = hostEffInfo.supported_efforts_display;
+    const recEn = EFFORT_DISPLAY_EN_LOCAL[hostEffInfo.recommended_lower_effort || "medium"] || "Medium";
+    const lowerTarget = hostEffInfo.lower_effort_options.includes("low") && recEn !== "Low"
+      ? `${recEn}/Low`
+      : recEn;
+    const profileDesc = supDisplay
+      ? `${hm.label} hỗ trợ ${supCount} mức Thinking effort (${supDisplay}). `
+      : "";
+    riskBadges.push(
+      `<span class="risk-pill warn" title="${escapeHtml(profileDesc)}Antigravity đang chạy mức ${escapeHtml(effLbl)} — khuyên hạ Thinking effort ở góc dưới trái Antigravity xuống ${escapeHtml(lowerTarget)} khi làm Hands để tiết kiệm quota Pro (giữ nguyên suy luận sâu trên Gemini Web)">Thinking ${escapeHtml(effLbl)} · Hạ → ${escapeHtml(lowerTarget)}</span>`
     );
   }
   const syncBadge = getActivePillSyncBadge();

@@ -736,6 +736,181 @@ class TestQuotaOptimization(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(py_res["overall_level"], js_res["overall_level"])
         self.assertEqual(py_res["snooze_key"], js_res["snooze_key"])
 
+    def test_per_model_thinking_effort_profiles_and_parsing(self) -> None:
+        # Neon supports 4 efforts including Extra High
+        neon_xh = host_sync.parse_model_id("Gemini Neon (Extra High)")
+        self.assertEqual(neon_xh["family"], "neon")
+        self.assertEqual(neon_xh["effort"], "xhigh")
+        self.assertEqual(neon_xh["effort_label"], "Rất cao")
+        self.assertEqual(neon_xh["supported_efforts"], ["low", "medium", "high", "xhigh"])
+        self.assertTrue(neon_xh["is_heavy_host"])
+        self.assertTrue(neon_xh["is_high_effort_host"])
+        self.assertEqual(neon_xh["recommended_lower_effort"], "medium")
+
+        # Carbon supports 3 efforts (no Extra High)
+        carbon_h = host_sync.parse_model_id("Gemini Carbon (High)")
+        self.assertEqual(carbon_h["family"], "carbon")
+        self.assertEqual(carbon_h["supported_efforts"], ["low", "medium", "high"])
+        self.assertTrue(carbon_h["is_heavy_host"])
+        self.assertTrue(carbon_h["is_high_effort_host"])
+
+        # Helium / Hydrogen are light models, but High/Extra High still flag is_high_effort_host
+        helium_h = host_sync.parse_model_id("gemini-4-helium-high")
+        self.assertEqual(helium_h["family"], "helium")
+        self.assertEqual(helium_h["supported_efforts"], ["low", "medium", "high", "xhigh"])
+        self.assertFalse(helium_h["is_heavy_host"])
+        self.assertTrue(helium_h["is_high_effort_host"])
+
+        hydrogen_xh = host_sync.parse_model_id("Gemini Hydrogen (Extra High)")
+        self.assertEqual(hydrogen_xh["family"], "hydrogen")
+        self.assertEqual(hydrogen_xh["effort"], "xhigh")
+        self.assertFalse(hydrogen_xh["is_heavy_host"])
+        self.assertTrue(hydrogen_xh["is_high_effort_host"])
+
+        # Helium Medium & Neon Low do NOT flag is_high_effort_host
+        self.assertFalse(host_sync.parse_model_id("gemini-helium-medium")["is_high_effort_host"])
+        neon_low = host_sync.parse_model_id("gemini-4-neon-low")
+        self.assertTrue(neon_low["is_heavy_host"])
+        self.assertFalse(neon_low["is_high_effort_host"])
+
+        # Orchestrator detected as orchestrator (not neon) and has no standalone effort menu
+        orch = host_sync.parse_model_id("Orchestrator Gemini Neon High")
+        self.assertEqual(orch["family"], "orchestrator")
+        self.assertTrue(orch["is_heavy_host"])
+        self.assertEqual(orch["supported_efforts"], [])
+        self.assertFalse(orch["is_high_effort_host"])
+
+    def test_high_host_thinking_burn_and_lower_thinking_option_parity(self) -> None:
+        helium_high = host_sync.parse_model_id("gemini-4-helium-high")
+        carbon_high = host_sync.parse_model_id("Gemini Carbon (High)")
+
+        # 1. Light model + High thinking on send_agent/forward_agent -> high_host_thinking_burn (NOT on direct_chat)
+        for action in ("send_agent", "forward_agent"):
+            case = {
+                "action": action,
+                "selected_model": "auto",
+                "thinking_level": "medium",
+                "prompt_text": "```diff\n--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-1\n+2\n```",
+                "host_mode": helium_high,
+            }
+            py_res = routing_advisor.evaluate_routing_risk(**case)
+            js_res = _run_js_advisor(case)
+            self.assertEqual([r["code"] for r in py_res["risks"]], ["high_host_thinking_burn"])
+            self.assertEqual([r["code"] for r in py_res["risks"]], [r["code"] for r in js_res["risks"]])
+            self.assertEqual([o["id"] for o in py_res["options"]], [o["id"] for o in js_res["options"]])
+            self.assertEqual(py_res["recommended_option_id"], js_res["recommended_option_id"])
+            self.assertEqual(py_res["pill_risk_summary"], js_res["pill_risk_summary"])
+            self.assertIn("Low / Medium / High / Extra High", py_res["risks"][0]["reason"])
+
+        # direct_chat must NEVER trigger high_host_thinking_burn
+        dc_res = routing_advisor.evaluate_routing_risk(
+            action="direct_chat",
+            selected_model="auto",
+            thinking_level="medium",
+            prompt_text="Hỏi đáp nhanh",
+            host_mode=helium_high,
+        )
+        self.assertNotIn("high_host_thinking_burn", {r["code"] for r in dc_res["risks"]})
+
+        # Carbon High mentions its exact 3-level profile (no Extra High)
+        carb_res = routing_advisor.evaluate_routing_risk(
+            action="send_agent",
+            selected_model="auto",
+            thinking_level="medium",
+            prompt_text="Áp patch nhỏ",
+            host_mode=carbon_high,
+        )
+        burn = next(r for r in carb_res["risks"] if r["code"] == "heavy_host_quota_burn")
+        self.assertIn("Low / Medium / High)", burn["reason"])
+        self.assertNotIn("Extra High", burn["reason"])
+
+        # 2. Panel Web direct_chat with high thinking under pressure offers lower_thinking_and_run
+        panel_cases = [
+            {
+                "action": "direct_chat",
+                "selected_model": "gemini-helium",
+                "thinking_level": "high",
+                "prompt_text": "Phân tích log dài",
+                "client_health": {"needs_recycle": False, "cookie_rotation_risk": True},
+            },
+            {
+                "action": "direct_chat",
+                "selected_model": "gemini-neon",
+                "thinking_level": "high",
+                "prompt_text": "x" * 2500,
+            },
+        ]
+        for case in panel_cases:
+            py_res = routing_advisor.evaluate_routing_risk(**case)
+            js_res = _run_js_advisor(case)
+            py_opts = [o["id"] for o in py_res["options"]]
+            js_opts = [o["id"] for o in js_res["options"]]
+            self.assertIn("lower_thinking_and_run", py_opts)
+            self.assertEqual(py_opts, js_opts)
+            self.assertEqual(py_res["recommended_option_id"], js_res["recommended_option_id"])
+            if case["selected_model"] == "gemini-helium":
+                self.assertEqual(py_res["recommended_option_id"], "lower_thinking_and_run")
+
+    def test_host_mode_bar_renders_thinking_downgrade_badge_per_model(self) -> None:
+        scenario = """
+const sb = makeHarness();
+vm.runInContext(appCode, sb);
+const out = vm.runInContext(`(() => {
+  const runCase = (hm, heavySteps) => {
+    state.syncTranscript = true;
+    state.pinnedConversationId = "11111111-2222-3333-4444-555555555555";
+    state.hostMode = hm;
+    state.contextHealth = { usage_pct: 43, estimated_tokens: 172000, ceiling_tokens: 400000, active_steps: 12, level: "ok", near_limit: false };
+    state.sessionTelemetry = { transcript_metrics: { heavy_steps: heavySteps }, diagnostics: {} };
+    state.prefs.warn_heavy_host_burn = true;
+    renderHostModeBar();
+    return document.getElementById("hostModeBar").innerHTML;
+  };
+  return {
+    heliumHigh: runCase({ raw_model: "gemini-4-helium-high", family: "helium", label: "Gemini Helium", effort: "high", effort_label: "Cao", panel_model: "gemini-helium", panel_thinking: "high", mapped: true, is_heavy_host: false }, 0),
+    neonXHigh: runCase({ raw_model: "Gemini Neon (Extra High)", family: "neon", label: "Gemini Neon", effort: "xhigh", effort_label: "Rất cao", panel_model: "gemini-neon", panel_thinking: "high", mapped: true, is_heavy_host: true }, 2),
+    carbonHigh: runCase({ raw_model: "Gemini Carbon (High)", family: "carbon", label: "Gemini Carbon", effort: "high", effort_label: "Cao", panel_model: "auto", panel_thinking: "high", mapped: false, is_heavy_host: true }, 2),
+    heliumMedium: runCase({ raw_model: "gemini-4-helium-medium", family: "helium", label: "Gemini Helium", effort: "medium", effort_label: "Trung bình", panel_model: "gemini-helium", panel_thinking: "medium", mapped: true, is_heavy_host: false }, 0),
+  };
+})()`, sb);
+process.stdout.write(JSON.stringify(out));
+"""
+        res = _run_app_js_scenario(scenario)
+        self.assertIn("Thinking Cao · Hạ → Medium/Low", res["heliumHigh"])
+        self.assertIn("4 mức Thinking effort (Low / Medium / High / Extra High)", res["heliumHigh"])
+        self.assertNotIn("Host nặng · Hạ AGY", res["heliumHigh"])
+
+        self.assertIn("Host nặng · Hạ AGY → Helium/Hydrogen", res["neonXHigh"])
+        self.assertIn("Thinking Rất cao · Hạ → Medium/Low", res["neonXHigh"])
+        self.assertIn("4 mức Thinking effort (Low / Medium / High / Extra High)", res["neonXHigh"])
+
+        self.assertIn("3 mức Thinking effort (Low / Medium / High)", res["carbonHigh"])
+        self.assertNotIn("Extra High", res["carbonHigh"])
+
+        self.assertNotIn("Thinking ", res["heliumMedium"])
+        self.assertNotIn("Host nặng", res["heliumMedium"])
+
+        # Also verify second-brain runtime block for light model + High thinking
+        rt = {
+            "conversation_id": self.cid,
+            "model_label": "Gemini Helium (Cao)",
+            "effort": "high",
+            "effort_label": "Cao",
+            "recommended_lower_effort": "medium",
+            "is_heavy_host": False,
+            "is_high_effort_host": True,
+            "is_coordinator": False,
+            "run_status": "IDLE",
+            "has_waiting_steps": False,
+            "context_used_tokens": 40000,
+            "context_remaining_tokens": 360000,
+            "context_ceiling_tokens": 400000,
+            "context_usage_pct": 10.0,
+            "session_tokens_total": {"fresh_input": 1000, "cache_read": 2000, "output": 300, "heavy_steps": 0},
+        }
+        block = host_sync.format_host_runtime_block(rt)
+        self.assertIn("hạ Thinking effort AGY xuống Medium/Low", block)
+
 
 if __name__ == "__main__":
     unittest.main()
